@@ -15,7 +15,7 @@
 | 目录 | 定位 | 暴露的顶层 JS 命名空间 / 类 | 依赖约束 |
 | :--- | :--- | :--- | :--- |
 | `bindings/native/` | 底层内存、动态库符号与 FFI 基础设施 | `Memory`、`Module` | POSIX `dlopen`/`dlsym` + `GumQuickCore` |
-| `bindings/glib/` | 进程、信号、宿主机系统、路径、配置、子进程、编解码与哈希 | `Process`（含 `SignalWatcher`）、`System`、`Path`、`TextEncoder`/`TextDecoder`、`Base64`、`KeyFile`、`Subprocess`、`Checksum`/`Crypto` | `glib-2.0`、`gio-2.0`、`gio-unix-2.0` |
+| `bindings/glib/` | 进程、信号、宿主机系统、路径、配置、XML、子进程、编解码与哈希 | `Process`（含 `SignalWatcher`）、`System`、`Path`、`TextEncoder`/`TextDecoder`、`Base64`、`KeyFile`、`Xml`、`Subprocess`、`Checksum`/`Crypto` | `glib-2.0`、`gio-2.0`、`gio-unix-2.0` |
 | `bindings/io/` | 文件句柄、文件系统、inotify 监控、异步流与套接字 | `File`、`Fs`（含 `Fs.Dir`、`Fs.watch`）、`IOStream` / `Unix*Stream`、`Socket` | POSIX + `gio-2.0`、`gio-unix-2.0`（**零依赖 `bindings/glib/`**） |
 | `bindings/dbus/` | D-Bus 客户端/服务端与类型化 GVariant 编组 | `DBus`、`DBusConnection` | `gio-2.0` + 共享 `gumquickvariant` |
 | `bindings/storage/` | 嵌入式结构化存储（条件编译） | `SqliteDatabase`、`SqliteStatement`、`GumMemoryVfs` | 可选 `sqlite3` (`-DHAVE_SQLITE`) |
@@ -42,7 +42,7 @@
 **当前精确初始化顺序**（`gumqjsscript.c`，注意依赖关系）：
 ```text
 Core -> Memory -> Module -> File -> Checksum(+Crypto) -> Stream -> Socket(依赖 Stream)
-     -> Database(HAVE_SQLITE) -> Glib(Process/Signal/System/Path/Encoding+Base64/KeyFile)
+     -> Database(HAVE_SQLITE) -> Glib(Process/Signal/System/Path/Encoding+Base64/KeyFile/Xml)
      -> Fs(独立顶层 Fs + Fs.Dir) -> FileMonitor(挂 Fs.watch，依赖 Fs)
      -> Subprocess -> DBus -> [外部宿主 GumQjsBindingDef]
 ```
@@ -165,9 +165,10 @@ _gum_quick_module_operation_schedule (op);
 - **挂接点**：`Process.onSignal(sig, cb)`，返回不暴露构造器的 `SignalWatcher` 实例（`isCancelled` 只读属性 + 幂等 `cancel()`）。
 - **实现**：`parse_unix_signal()` 同时支持信号名（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）与数字编号，底层 `g_unix_signal_source_new` attach 到 `js_context`，以原子引用计数结构体登记在 `glib->signal_sources` 哈希集合（纳入 `has_pending_activity` 保活）；回调严格返回 `false` 或调用 `watcher.cancel()` 或 VM `_flush` 时安全解绑。
 
-### 2.6 `KeyFile`（`bindings/glib/gumquickkeyfile.c` + `core.js`）
+### 2.6 `KeyFile` 与 `Xml`（`bindings/glib/gumquickkeyfile.c`、`gumquickxml.c` + `core.js`）
 
-- **挂接点**：`globalThis.KeyFile`（支持 `new KeyFile()`）。`opaque` 存 `GKeyFile *`（保留注释），全部 `get*` 支持可选第 3 参默认值，`set*` 链式返回 `this`；异步 `save(path)` 经 `GumQuickModuleOperation` 调 `g_file_replace_contents_bytes_async` 原子写盘。
+- **`KeyFile` 挂接点**：`globalThis.KeyFile`（支持 `new KeyFile()`）。`opaque` 存 `GKeyFile *`（保留注释），全部 `get*` 支持可选第 3 参默认值，`set*` 链式返回 `this`；异步 `save(path)` 经 `GumQuickModuleOperation` 调 `g_file_replace_contents_bytes_async` 原子写盘。
+- **`Xml` 挂接点**：`globalThis.Xml`（纯 C 命名空间，零外部依赖，直接基于 GLib `GMarkupParseContext`）。提供 `parse`/`parseFile`（树形 `{ name, attributes, children }` 解析，合并相邻文本片段、O(1) 重复属性校验、防 `__proto__` 原型污染与最大深度护栏）、`parseStream`（SAX 风格事件流，支持 `passthrough` 注释/PI 透传与 JS 回调异常无损中止透传）、`stringify`（自动区分叶文本/混合内容/容器缩进与属性控制符转义）、`escape` 及 `find`/`findAll`/`textOf` 查询辅助。
 
 ### 2.7 `Subprocess`（`bindings/glib/gumquicksubprocess.{h,c}` + `core.js`）
 

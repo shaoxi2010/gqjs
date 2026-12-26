@@ -185,6 +185,7 @@ bindings_glib_sources = files(
   'bindings/glib/gumquickencoding.c',
   'bindings/glib/gumquicksignal.c',
   'bindings/glib/gumquickkeyfile.c',
+  'bindings/glib/gumquickxml.c',
   'bindings/glib/gumquicksubprocess.c',
   'bindings/glib/gumquickchecksum.c',
 )
@@ -314,6 +315,7 @@ if get_option('build_tests')
     ['es_runtime',           'tests/engine/test_es_runtime.js'],
     ['promise_exceptions',   'tests/engine/test_promise_exceptions.js'],
     ['glib_keyfile_checksum','tests/engine/test_glib_keyfile_checksum.js'],
+    ['xml',                  'tests/engine/test_xml.js'],
     ['file_fs',              'tests/engine/test_file_fs.js'],
     ['socket_stream',        'tests/engine/test_socket_stream.js'],
     ['subprocess',           'tests/engine/test_subprocess.js'],

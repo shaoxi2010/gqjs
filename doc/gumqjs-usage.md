@@ -12,7 +12,7 @@
 
 | 依赖 | Meson `pkg-config` 名称 | 必需 | 用途 |
 | :--- | :--- | :---: | :--- |
-| GLib / GObject / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、异步 I/O、进程、D-Bus、文件监控、`GVariant` |
+| GLib / GObject / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、异步 I/O、进程、D-Bus、文件监控、`GKeyFile`、`GMarkup` XML、`GVariant` |
 | libffi | `libffi` | 是 | `NativeFunction` / `SystemFunction` / `NativeCallback` |
 | SQLite3 | `sqlite3` | 否 | 可选启用 `SqliteDatabase` 与内存 VFS（`-DHAVE_SQLITE`） |
 | Python 3 + Meson | `meson >= 1.3.0`, `python3` | 构建期 | 编译预内置运行时字节码 `gumqjs-runtime.h` |
@@ -25,7 +25,7 @@
 meson setup build -Dbuild_tests=true
 meson compile -C build
 
-# 运行全部测试套件（engine / library / examples，共 19 项）
+# 运行全部测试套件（engine / library / examples，共 20 项）
 meson test -C build --print-errorlogs
 
 # 如需静态库构建（libgumqjs.a 已完整内嵌 quickjs-ng，无未解析符号）

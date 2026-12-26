@@ -40,7 +40,7 @@
   - **`Process`**：当前进程 PID/TID、工作目录（`getCwd`/`chdir`）、环境变量、**脚本参数与宿主安全退出**（`getArgs` / `getScriptPath` / `exit` / `setExitCode` / `getExitCode`）、**标准流与终端探测**（`getStdin` / `getStdout` / `getStderr` / `isTty`）、`Process.onSignal` 与 systemd `sdNotify`
   - **`System`**：宿主机/用户信息、CPU 核数、`/etc/os-release`、`which`、高精度单调/实时时钟与容量格式化
   - **`Subprocess`**：子进程异步捕获输出（`exec(argv, { cwd, env, clearEnv, stdin })`）、双向管道/信号控制（`spawn(argv, { cwd, env, stdin, stdout, stderr })` + `proc.stdin`/`stdout`/`stderr` 流）以及 `shellQuote` / `parseArgv`
-  - **`KeyFile`**、**`Base64`**、**`Crypto`** / **`Checksum`**：INI 配置原子保存、Base64 编解码、UUIDv4 与流式/一次性哈希（MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512）
+  - **`KeyFile`**、**`Xml`**、**`Base64`**、**`Crypto`** / **`Checksum`**：INI 配置原子保存、基于 GLib `GMarkup` 的零依赖轻量 XML 解析/流式回调/序列化/查询辅助、Base64 编解码、UUIDv4 与流式/一次性哈希（MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512）
   - **`IOStream` / `Unix*Stream` / `Socket`**：异步 IPv4/IPv6/Unix 域套接字与 TLS 客户端
   - **`DBus` / `DBusConnection`**：原生 GDBus 客户端调用、信号订阅/发送、服务名申请与支持 `async` 方法的对象导出
   - **`SqliteDatabase` / `SqliteStatement`**：嵌入式 SQLite3 与内存 VFS（`openInline` / `dump`，随系统 `sqlite3` 自动启用）
@@ -188,7 +188,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 │   └── runtime/          # 预编译内建 JS：Promise 薄包装、Cli.parse、sleep、console、hexdump、error-handler
 ├── bindings/
 │   ├── native/           # 底层内存与动态库：Memory, Module
-│   ├── glib/             # 系统/进程/编解码/子进程：gumquickglib(协调层) + process / signal / system / path / encoding(+Base64) / keyfile / subprocess / checksum(+Crypto)
+│   ├── glib/             # 系统/进程/编解码/配置/子进程：gumquickglib(协调层) + process / signal / system / path / encoding(+Base64) / keyfile / xml / subprocess / checksum(+Crypto)
 │   ├── io/               # I/O 与网络（零依赖 bindings/glib/）：File, Fs (+ Fs.Dir & Fs.watch), Stream, Socket
 │   ├── dbus/             # D-Bus 通信：DBus, DBusConnection（GDBusConnection + 共享 gumquickvariant）
 │   └── storage/          # 可选存储：SqliteDatabase, SqliteStatement, GumMemoryVfs（HAVE_SQLITE）
@@ -208,7 +208,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 | **`gumqjs/core/`** | 1) `gumqjsvm.{h,c}` 暴露外部 C 宿主唯一公开 API<br>2) `gumqjsbackend`/`script`/`scheduler`/`task` 管理上下文、磁盘 ESM/`#!` 与跨线程调度<br>3) `gumquickvalue`/`variant`/`object`/`ffi` 提供共享参数解析、GVariant 编组、异步操作托管与 libffi | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumqjs.h` 及其声明符号 |
 | **`gumqjs/runtime/`** | 编译期经 `quickcompile` 编为字节码嵌入 `gumqjs-runtime.h` | **只放高层薄封装与纯 JS 工具**（`Promise` 包装、`Cli.parse`、`sleep`、`console`、`hexdump`、堆栈美化），**不放热路径编解码或底层 I/O** |
 | **`bindings/native/`** | 原始内存分配/读写与 `dlopen`/`dlsym` 符号解析 | 仅依赖 POSIX `dlopen` 与 `GumQuickCore` |
-| **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`signal`/`system`/`path`/`encoding`/`keyfile`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`）全纯 C 实现 |
+| **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`signal`/`system`/`path`/`encoding`/`keyfile`/`xml`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`、`GMarkup` XML 解析/序列化）全纯 C 实现 |
 | **`bindings/io/`** | 参照 Rust `std::fs::File` / `std::fs` 分离文件句柄（`File`）与文件系统（`Fs` / `Fs.Dir` / `Fs.watch`），并提供 `Stream` 与 `Socket` | **严禁反向依赖 `bindings/glib/`**，保持 I/O 层独立内聚 |
 | **`bindings/dbus/`** | 基于 `GDBusConnection` 的客户端调用、异步服务端对象导出与信号订阅 | 复用 `gumquickvariant` 编组引擎，不维护第二套 `GVariant` 转换逻辑 |
 | **`bindings/storage/`** | 嵌入式 SQLite3 与独立互斥锁保护的内存 VFS（`openInline` / `dump`） | `-DHAVE_SQLITE` 可选编译，无 `sqlite3` 时自动跳过 |

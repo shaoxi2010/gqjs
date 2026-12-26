@@ -21,6 +21,7 @@ _gum_quick_glib_init (GumQuickGlib * self,
   _gum_quick_path_init (self, ns, core);
   _gum_quick_encoding_init (self, ns, core);
   _gum_quick_key_file_init (self, ns, core);
+  _gum_quick_xml_init (self, ns, core);
 }
 
 void

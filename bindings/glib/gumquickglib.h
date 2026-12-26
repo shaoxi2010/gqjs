@@ -43,6 +43,8 @@ G_GNUC_INTERNAL void _gum_quick_encoding_init (GumQuickGlib * self, JSValue ns,
     GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_key_file_init (GumQuickGlib * self, JSValue ns,
     GumQuickCore * core);
+G_GNUC_INTERNAL void _gum_quick_xml_init (GumQuickGlib * self, JSValue ns,
+    GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_signal_init (GumQuickGlib * self,
     JSValue process_obj, GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_signal_flush (GumQuickGlib * self);

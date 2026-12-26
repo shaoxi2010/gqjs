@@ -14,7 +14,7 @@
 3. [64 位整数与原生指针 (`Int64` / `UInt64` / `NativePointer` / `ArrayBuffer`)](#3-64-位整数与原生指针-int64--uint64--nativepointer--arraybuffer-sync)
 4. [原生内存、动态库与 FFI (`Memory` / `Module` / `NativeFunction` / `SystemFunction` / `NativeCallback`)](#4-原生内存动态库与-ffi)
 5. [进程、系统、路径、Base64 与 Crypto (`Process` / `System` / `Path` / `Base64` / `Crypto`)](#5-进程系统路径base64-与-crypto)
-6. [INI 配置文件 (`KeyFile`)](#6-ini-配置文件-keyfile)
+6. [INI 配置文件与轻量 XML (`KeyFile` / `Xml`)](#6-ini-配置文件与轻量-xml-keyfile--xml)
 7. [子进程管理 (`Subprocess`)](#7-子进程管理-subprocess)
 8. [哈希校验 (`Checksum` / `Crypto.hash`)](#8-哈希校验-checksum-sync)
 9. [文件、文件系统与热监控 (`File` / `Fs` / `Fs.Dir` / `Fs.watch`)](#9-文件文件系统与热监控)
@@ -45,6 +45,7 @@
 | **`File`** | **`File.replaceContents(path, data)`** | — | `File.readAllBytes`/`readAllText`/`writeAllBytes`/`writeAllText`/`writeSysfs`/`mmap`、`new File()` 全部流方法 |
 | **`Fs`** | — | **`Fs.watch(path, cb)`**（返回 `FileMonitor`，调 `.cancel()` 停止） | `Fs.exists`/`stat`/`listDir`/`openDir`/`Fs.Dir`/`mkdir`/`mkdtemp`/`rmdir`/`unlink`/`remove`/`rename`/`copyFile`/`chmod`/`symlink`/`readLink` |
 | **`KeyFile`** | **`kf.save(path)`** | — | `new KeyFile`、`loadFromFile`/`loadFromData`/`toData`/`saveSync` 及全部 `get*`/`set*`/`has*`/`remove*` |
+| **`Xml`** | — | `Xml.parseStream`（同步流式事件回调） | `Xml.parse`、`parseFile`、`stringify`、`escape`、`find`、`findAll`、`textOf` |
 | **`Subprocess`** | **`Subprocess.exec(argv, opts?)`**、**`proc.wait()`**（及 `proc.stdin`/`stdout`/`stderr` 流方法） | — | `Subprocess.spawn(argv, opts?)`、`shellQuote`、`parseArgv`、`proc.pid`/`stdin`/`stdout`/`stderr`/`sendSignal`/`forceExit` |
 | **`Stream`** | **`input.read`/`readAll`/`close`**、**`output.write`/`writeAll`/`writeMemoryRegion`/`close`**、**`io.close`** | — | `new UnixInputStream`/`UnixOutputStream`、`io.input`/`io.output` |
 | **`Socket`** | **`Socket.listen`**、**`Socket.connect`**、**`listener.accept`/`close`**、**`conn.setNoDelay`** | — | `Socket.type`/`localAddress`/`peerAddress`、`listener.port`/`path` |
@@ -450,7 +451,9 @@ const sig = Process.onSignal('SIGUSR1', () => {
 
 ---
 
-## 6. INI 配置文件 (`KeyFile`)
+## 6. INI 配置文件与轻量 XML (`KeyFile` / `Xml`)
+
+### 6.1 INI 配置文件 (`KeyFile`)
 
 直接挂在 `globalThis.KeyFile`，用于读写 INI / `.desktop` / systemd unit 风格配置文件（保留注释）；除 `kf.save(path)` 为 **`[async]`** 外，其余方法均为 **`[sync]`**：
 
@@ -488,6 +491,63 @@ await kf.save('/tmp/app.ini');
 const loaded = new KeyFile().loadFromFile('/tmp/app.ini');
 console.log(loaded.getInteger('display', 'brightness', 50)); // 80
 console.log(loaded.getString('display', 'missing', 'fallback')); // 'fallback'
+```
+
+### 6.2 轻量 XML 解析与序列化 (`Xml`) `[sync]`
+
+直接挂在 `globalThis.Xml`，基于 GLib `GMarkup` 纯 C 实现（**零新增外部依赖，天然免疫 XXE 实体扩展**），适用于 D-Bus Introspection XML、polkit/fontconfig/XDG/设备配置文件与规整 UTF-8 XML 数据交换。
+
+> **能力边界**：`GMarkup` 是 UTF-8 轻量 XML 子集，支持标准预定义实体（`&amp;`/`&lt;`/`&gt;`/`&quot;`/`&apos;` 及数字字符引用 `&#...;`/`&#x...;`）、CDATA、注释与处理指令透传；不支持 DTD 自定义实体、XPath/XSLT 与非 UTF-8 编码。
+
+节点统一采用普通 JS 对象结构（可直接 `console.log`、解构或手写字面量传入 `Xml.stringify`）：
+
+```ts
+interface XmlElement {
+  name: string;
+  attributes: Record<string, string>;
+  children: Array<XmlElement | string>;
+}
+```
+
+- **解析与流式事件**：
+  - `Xml.parse(text: string, options?): XmlElement` — 解析完整 UTF-8 XML 文档并返回根元素（禁止多根元素、重复属性、空文档与嵌入 NUL；相邻文本与实体自动合并为单个字符串）。
+  - `Xml.parseFile(path: string, options?): XmlElement` — 直接从磁盘读取并解析 UTF-8 XML 文件。
+  - `Xml.parseStream(text: string, handlers, options?): void` — SAX 风格流式解析。`handlers` 支持可选回调 `startElement(name, attrs)`、`endElement(name)`、`text(content)`、`passthrough(raw)`（接收注释、`<?...?>` 处理指令与未展开的 CDATA）；任意回调中 `throw` 都会立即中止解析并原样透传该 JS 异常。
+  - `options`（可选，三者通用）：
+    - `preserveWhitespace?: boolean`（默认 `false`：跳过仅由空白组成的缩进节点，保留非空白文本与混合内容的原始空格）
+    - `treatCdataAsText?: boolean`（默认 `true`：将 `<![CDATA[...]]>` 解包并入文本；设为 `false` 时交由 `passthrough`）
+    - `ignoreQualified?: boolean`（默认 `false`：设为 `true` 时忽略带 `ns:` 前缀的标签和属性）
+    - `maxDepth?: number`（默认 `256`，上限 `4096`）
+- **序列化与转义**：
+  - `Xml.stringify(node: XmlElement, options?): string` — 将元素树序列化为 XML 字符串（自动校验合法标签/属性名、转义文本与属性中的特殊字符及换行/制表符、并防止循环引用）。
+    - `options.indent?: number | string`（默认紧凑不缩进；传 `2` 或 `'\t'` 启用缩进，且仅对纯元素容器换行缩进，不破坏叶文本与混合内容）
+    - `options.declaration?: boolean`（默认 `false`；设为 `true` 在顶部输出 `<?xml version="1.0" encoding="UTF-8"?>`）
+    - `options.selfClosing?: boolean`（默认 `true`：空元素输出 `<tag/>`，设为 `false` 输出 `<tag></tag>`）
+    - `options.maxDepth?: number`（默认 `256`）
+  - `Xml.escape(text: string): string` — 转义 `& < > " '` 为 XML 实体（基于 `g_markup_escape_text`）。
+- **树查询辅助**：
+  - `Xml.find(node: XmlElement, name: string): XmlElement | null` — 返回第一个标签名为 `name` 的直接子元素。
+  - `Xml.findAll(node: XmlElement, name?: string): XmlElement[]` — 返回匹配的直接子元素数组（省略 `name` 时返回全部直接子元素对象，自动过滤文本节点）。
+  - `Xml.textOf(node: XmlElement | string): string` — 递归提取节点及其后代拼接后的纯文本内容。
+
+```js
+// 解析 D-Bus Introspection XML
+const doc = Xml.parse(
+  '<node name="/org/demo"><interface name="org.demo.Echo"><method name="Ping"/></interface></node>'
+);
+const iface = Xml.find(doc, 'interface');
+console.log(iface.attributes.name, Xml.findAll(iface, 'method').map(m => m.attributes.name));
+
+// 生成格式化配置 XML
+const out = Xml.stringify({
+  name: 'config',
+  attributes: { version: 1 },
+  children: [
+    { name: 'host', children: ['127.0.0.1'] },
+    { name: 'port', children: [8080] },
+    { name: 'tls', attributes: { enabled: true } },
+  ],
+}, { indent: 2, declaration: true });
 ```
 
 ---
