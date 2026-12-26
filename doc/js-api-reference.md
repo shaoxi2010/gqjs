@@ -632,9 +632,9 @@ console.log('最终摘要:', cs.getString());
 - **静态常量**：`File.SEEK_SET`、`File.SEEK_CUR`、`File.SEEK_END`
 - **静态方法**：
   - `[sync]` `File.readAllBytes(path): ArrayBuffer`（零拷贝封装）
-  - `[sync]` `File.readAllText(path): string`（严格 UTF-8 校验）
+  - `[sync]` `File.readAllText(path): string`（RFC 3629 严格 UTF-8 校验，允许 `/proc/<pid>/cmdline` 等含嵌入式 `\0` 的文本）
   - `[sync]` `File.writeAllBytes(path, bytes): void`（原子写，`bytes` 须为二进制类型，不接受 `string`）
-  - `[sync]` `File.writeAllText(path, text): void`（原子写 UTF-8 文本）
+  - `[sync]` `File.writeAllText(path, text): void`（原子写完整 UTF-8 文本，保留嵌入式 `\0`）
   - **`[async]`** `File.replaceContents(path, data): Promise<void>`（异步原子替换写，需 `await`，`data` 支持字符串或二进制）
   - `[sync]` `File.writeSysfs(path, data): number`（直写 `open/write/close`，专为 `/sys`、`/proc` 虚拟文件设计，返回写入字节数）
   - `[sync]` `File.mmap(path): ArrayBuffer`（内存映射返回 `ArrayBuffer`：可写文件零拷贝映射；只读文件自动降级为可写内存副本以避免写入触发段错误；0 字节文件返回空 `ArrayBuffer`）

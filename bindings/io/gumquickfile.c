@@ -165,6 +165,24 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_all_bytes)
   return ab;
 }
 
+static JSValue
+gum_file_bytes_to_utf8_string (JSContext * ctx,
+                               const gchar * data,
+                               gsize len)
+{
+  const guint8 * end = NULL;
+
+  if (_gum_quick_utf8_validate ((const guint8 *) data, len,
+      GUM_UTF8_VALIDATE_DEFAULT, &end))
+  {
+    return JS_NewStringLen (ctx, data, len);
+  }
+
+  return _gum_quick_throw (ctx,
+      "can't decode byte 0x%02x in position %" G_GSIZE_FORMAT,
+      *end, (gsize) (end - (const guint8 *) data));
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_file_read_all_text)
 {
   JSValue result;
@@ -172,7 +190,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_all_text)
   gchar * contents;
   gsize length;
   GError * error = NULL;
-  const gchar * end;
 
   if (!_gum_quick_args_parse (args, "s", &filename))
     return JS_EXCEPTION;
@@ -180,18 +197,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_all_text)
   if (!g_file_get_contents (filename, &contents, &length, &error))
     return _gum_quick_throw_error (ctx, &error);
 
-  if (g_utf8_validate (contents, length, &end))
-  {
-    result = JS_NewStringLen (ctx, contents, length);
-  }
-  else
-  {
-    result = _gum_quick_throw (ctx, "can't decode byte 0x%02x in position %u",
-        (guint8) *end, (guint) (end - contents));
-  }
-
+  result = gum_file_bytes_to_utf8_string (ctx, contents, length);
   g_free (contents);
-
   return result;
 }
 
@@ -217,15 +224,35 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_write_all_bytes)
 
 GUMJS_DEFINE_FUNCTION (gumjs_file_write_all_text)
 {
-  const gchar * filename, * text;
+  const gchar * filename;
+  JSValue text_val;
+  const char * text;
+  size_t len = 0;
   GError * error = NULL;
 
-  if (!_gum_quick_args_parse (args, "ss", &filename, &text))
+  if (!_gum_quick_args_parse (args, "sv", &filename, &text_val))
+    return JS_EXCEPTION;
+  if (!JS_IsString (text_val))
+    return _gum_quick_throw_literal (ctx, "expected a string");
+
+  text = JS_ToCStringLen (ctx, &len, text_val);
+  if (text == NULL)
     return JS_EXCEPTION;
 
-  if (!g_file_set_contents (filename, text, -1, &error))
-    return _gum_quick_throw_error (ctx, &error);
+  if (!_gum_quick_utf8_validate ((const guint8 *) text, len,
+      GUM_UTF8_VALIDATE_DEFAULT, NULL))
+  {
+    JS_FreeCString (ctx, text);
+    return _gum_quick_throw_literal (ctx, "invalid UTF-8 string");
+  }
 
+  if (!g_file_set_contents (filename, text, (gssize) len, &error))
+  {
+    JS_FreeCString (ctx, text);
+    return _gum_quick_throw_error (ctx, &error);
+  }
+
+  JS_FreeCString (ctx, text);
   return JS_UNDEFINED;
 }
 
@@ -396,7 +423,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_text)
   gsize n;
   gchar * data;
   size_t num_bytes_read;
-  const gchar * end;
 
   if (!gum_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
@@ -424,16 +450,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_text)
     return _gum_quick_throw_literal (ctx, g_strerror (saved));
   }
 
-  if (g_utf8_validate (data, num_bytes_read, &end))
-  {
-    result = JS_NewStringLen (ctx, data, num_bytes_read);
-  }
-  else
-  {
-    result = _gum_quick_throw (ctx, "can't decode byte 0x%02x in position %u",
-        (guint8) *end, (guint) (end - data));
+  result = gum_file_bytes_to_utf8_string (ctx, data, num_bytes_read);
+  if (JS_IsException (result))
     fseeko (self->handle, -((off_t) num_bytes_read), SEEK_CUR);
-  }
 
   g_free (data);
 
@@ -446,7 +465,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_line)
   GumFile * self;
   gsize offset, capacity;
   GString * buffer;
-  const gchar * end;
 
   if (!gum_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
@@ -487,16 +505,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_line)
 
   g_string_set_size (buffer, offset);
 
-  if (g_utf8_validate (buffer->str, buffer->len, &end))
-  {
-    result = JS_NewStringLen (ctx, buffer->str, buffer->len);
-  }
-  else
-  {
-    result = _gum_quick_throw (ctx, "can't decode byte 0x%02x in position %u",
-        (guint8) *end, (guint) (end - buffer->str));
+  result = gum_file_bytes_to_utf8_string (ctx, buffer->str, buffer->len);
+  if (JS_IsException (result))
     fseeko (self->handle, -((off_t) buffer->len), SEEK_CUR);
-  }
 
   g_string_free (buffer, TRUE);
 

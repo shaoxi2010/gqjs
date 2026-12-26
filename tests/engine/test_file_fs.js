@@ -301,6 +301,53 @@
     }
   });
 
+  T.test('RFC 3629 UTF-8 SWAR validation: procfs NUL files, writeAllText symmetry, and invalid offsets', () => {
+    /* Linux procfs NUL-delimited virtual files work directly with File.readAllText */
+    if (Fs.exists('/proc/self/cmdline')) {
+      const cmdline = File.readAllText('/proc/self/cmdline');
+      T.ok(cmdline.includes('\0'));
+      const argv = cmdline.split('\0').filter(Boolean);
+      T.ok(argv.length >= 1 && argv[0].includes('gqjs'));
+    }
+    if (Fs.exists('/proc/self/environ')) {
+      const environ = File.readAllText('/proc/self/environ');
+      T.ok(environ.length > 0 && environ.includes('='));
+    }
+
+    /* writeAllText / readAllText / readText preserve embedded NUL & mixed CJK across SWAR boundaries */
+    const symPath = Path.join(workDir, 'nul_roundtrip.txt');
+    const payload = '0123456789abcdef\0你好🚀\0abcdefg中文尾';
+    File.writeAllText(symPath, payload);
+    T.eq(File.readAllText(symPath), payload);
+    const rf = new File(symPath, 'rb');
+    try {
+      T.eq(rf.readText(), payload);
+    } finally {
+      rf.close();
+    }
+    T.throws(() => File.writeAllText(symPath, 123));
+    T.throws(() => File.writeAllText(symPath, 'bad\uD800surrogate'), /invalid UTF-8/i);
+
+    /* Invalid UTF-8 at every byte lane (0..7) and after 8-byte SWAR ASCII prefix reports exact byte/offset */
+    const badPath = Path.join(workDir, 'bad_utf8_swar.bin');
+    for (let lane = 0; lane < 8; lane++) {
+      const buf = new Uint8Array(16).fill(0x61);
+      buf[8 + lane] = 0xff;
+      File.writeAllBytes(badPath, buf.buffer);
+      T.throws(() => File.readAllText(badPath), new RegExp(`0xff.*position ${8 + lane}`));
+    }
+    const badCases = [
+      { bytes: [0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0xc0, 0x80], re: /0xc0.*position 9/ },
+      { bytes: [0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0xed, 0xa0, 0x80], re: /0xed.*position 8/ },
+      { bytes: [0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0xf4, 0x90, 0x80, 0x80], re: /0xf4.*position 8/ },
+      { bytes: [0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0xe4, 0xb8], re: /0xe4.*position 8/ },
+    ];
+    for (const c of badCases) {
+      File.writeAllBytes(badPath, new Uint8Array(c.bytes).buffer);
+      T.throws(() => File.readAllText(badPath), c.re);
+    }
+  });
+
   try {
     await T.run('test_file_fs');
   } finally {
