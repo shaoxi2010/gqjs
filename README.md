@@ -59,7 +59,7 @@
 
 ### 1. 依赖与构建
 
-必需依赖：`glib-2.0 >= 2.66`、`gobject-2.0`、`gio-2.0`、`gio-unix-2.0`、`json-glib-1.0`（仅库内部 SourceMap 解析，宿主无需依赖）、`libffi`、`meson >= 1.3.0`、`python3`（可选：`sqlite3`、`dbus-run-session`）。
+必需依赖：`glib-2.0 >= 2.66`、`gobject-2.0`、`gio-2.0`、`gio-unix-2.0`、`libffi`、`meson >= 1.3.0`、`python3`（可选：`sqlite3`、`dbus-run-session`）。
 
 ```bash
 meson setup build -Dbuild_tests=true

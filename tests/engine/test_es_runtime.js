@@ -347,5 +347,69 @@
     console.debug(Symbol('sym-log-ok'));
   });
 
+  T.test('SourceMap v3 parsing via built-in QuickJS JSON (without json-glib)', () => {
+    const validWithNames = JSON.stringify({
+      version: 3,
+      sources: ['src/app.ts'],
+      names: ['greet'],
+      mappings: 'AAAA,IAAIA;AACAA',
+    });
+    const sm1 = new SourceMap(validWithNames);
+    T.deepEq(sm1.resolve({ line: 1, column: 0 }), {
+      source: 'src/app.ts', line: 1, column: 0, name: null,
+    });
+    T.deepEq(sm1.resolve({ line: 1, column: 4 }), {
+      source: 'src/app.ts', line: 1, column: 4, name: 'greet',
+    });
+    T.deepEq(sm1.resolve({ line: 2, column: 0 }), {
+      source: 'src/app.ts', line: 2, column: 4, name: 'greet',
+    });
+    T.eq(sm1.resolve({ line: 99, column: 0 }), null);
+
+    /* Optional 'names' omitted or non-string degrades cleanly without poisoning ctx */
+    const validNoNames = JSON.stringify({
+      version: 3,
+      sources: ['src/only.js'],
+      mappings: 'AAAA',
+    });
+    const sm2 = new SourceMap(validNoNames);
+    T.deepEq(sm2.resolve({ line: 1, column: 0 }), {
+      source: 'src/only.js', line: 1, column: 0, name: null,
+    });
+    const smBadNames = new SourceMap(JSON.stringify({
+      version: 3,
+      sources: ['src/only.js'],
+      names: [123],
+      mappings: 'AAAA',
+    }));
+    T.deepEq(smBadNames.resolve({ line: 1, column: 0 }), {
+      source: 'src/only.js', line: 1, column: 0, name: null,
+    });
+
+    /* Invalid JSON, malformed SourceMap objects, and bad VLQ must throw cleanly */
+    T.throws(() => new SourceMap('{not valid json'), /invalid source map/i);
+    T.throws(() => new SourceMap('null'), /invalid source map/i);
+    T.throws(() => new SourceMap('[]'), /invalid source map/i);
+    T.throws(() => new SourceMap('123'), /invalid source map/i);
+    T.throws(() => new SourceMap('{"mappings":"AAAA"}'), /invalid source map/i);
+    T.throws(() => new SourceMap('{"sources":[123],"mappings":"AAAA"}'), /invalid source map/i);
+    T.throws(() => new SourceMap('{"sources":["a.js"]}'), /invalid source map/i);
+    T.throws(() => new SourceMap('{"sources":["a.js"],"mappings":42}'), /invalid source map/i);
+    T.throws(() => new SourceMap('{"sources":["a.js"],"mappings":"!!!"}'), /invalid source map/i);
+
+    /* Inline base64 SourceMap extraction & stack trace resolution */
+    const b64 = Base64.encode(validWithNames);
+    const err = (() => {
+      try {
+        Script.evaluate('bundle.js', `throw new Error('boom');\n//# sourceMappingURL=data:application/json;base64,${b64}`);
+      } catch (e) {
+        return e;
+      }
+      return null;
+    })();
+    T.ok(err instanceof Error);
+    T.match(String(err.stack), /src\/app\.ts:1/);
+  });
+
   await T.run('test_es_runtime');
 })();

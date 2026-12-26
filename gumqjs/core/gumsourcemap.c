@@ -6,7 +6,7 @@
 
 #include "gumsourcemap.h"
 
-#include <json-glib/json-glib.h>
+#include <string.h>
 
 typedef struct _GumSourceMapping GumSourceMapping;
 
@@ -31,7 +31,8 @@ struct _GumSourceMapping
 };
 
 static void gum_source_map_finalize (GObject * object);
-static gboolean gum_source_map_load (GumSourceMap * self, const gchar * json);
+static gboolean gum_source_map_load (GumSourceMap * self, JSContext * ctx,
+    const gchar * json);
 static gboolean gum_source_map_load_mappings (GumSourceMap * self,
     const gchar * encoded_mappings);
 
@@ -42,8 +43,9 @@ static gint gum_find_closest_in_range (gint low, gint high,
 static gint gum_source_mapping_compare (const GumSourceMapping * a,
     const GumSourceMapping * b);
 
-static gboolean gum_read_string_array (JsonReader * reader,
+static gboolean gum_read_string_array (JSContext * ctx, JSValueConst root,
     const gchar * member_name, GPtrArray * array);
+static void gum_clear_pending_exception (JSContext * ctx);
 
 static gboolean gum_parse_segment (const gchar ** cursor, gint * segment,
     guint * segment_length);
@@ -83,13 +85,14 @@ gum_source_map_finalize (GObject * object)
 }
 
 GumSourceMap *
-gum_source_map_new (const gchar * json)
+gum_source_map_new (JSContext * ctx,
+                    const gchar * json)
 {
   GumSourceMap * map;
 
   map = g_object_new (GUM_TYPE_SOURCE_MAP, NULL);
 
-  if (!gum_source_map_load (map, json))
+  if (!gum_source_map_load (map, ctx, json))
   {
     g_object_unref (map);
     return NULL;
@@ -100,40 +103,46 @@ gum_source_map_new (const gchar * json)
 
 static gboolean
 gum_source_map_load (GumSourceMap * self,
+                     JSContext * ctx,
                      const gchar * json)
 {
-  JsonNode * root;
-  JsonReader * reader;
-  const gchar * mappings;
+  gboolean ok = FALSE;
+  JSValue root = JS_UNDEFINED;
+  JSValue mappings_val = JS_UNDEFINED;
+  const char * mappings = NULL;
 
-  root = json_from_string (json, NULL);
-  if (root == NULL)
-    return FALSE;
-  reader = json_reader_new (root);
+  root = JS_ParseJSON (ctx, json, strlen (json), "<sourcemap>");
+  if (JS_IsException (root))
+    goto beach;
 
-  if (!gum_read_string_array (reader, "sources", self->sources))
-    goto error;
+  if (!JS_IsObject (root) || JS_IsArray (root))
+    goto beach;
 
-  gum_read_string_array (reader, "names", self->names);
+  if (!gum_read_string_array (ctx, root, "sources", self->sources))
+    goto beach;
 
-  json_reader_read_member (reader, "mappings");
-  mappings = json_reader_get_string_value (reader);
+  if (!gum_read_string_array (ctx, root, "names", self->names) &&
+      JS_HasException (ctx))
+    goto beach;
+
+  mappings_val = JS_GetPropertyStr (ctx, root, "mappings");
+  if (JS_IsException (mappings_val) || !JS_IsString (mappings_val))
+    goto beach;
+
+  mappings = JS_ToCString (ctx, mappings_val);
   if (mappings == NULL)
-    goto error;
-  if (!gum_source_map_load_mappings (self, mappings))
-    goto error;
-  json_reader_end_member (reader);
+    goto beach;
 
-  g_object_unref (reader);
-  json_node_unref (root);
-  return TRUE;
+  ok = gum_source_map_load_mappings (self, mappings);
 
-error:
-  {
-    g_object_unref (reader);
-    json_node_unref (root);
-    return FALSE;
-  }
+beach:
+  if (mappings != NULL)
+    JS_FreeCString (ctx, mappings);
+  JS_FreeValue (ctx, mappings_val);
+  JS_FreeValue (ctx, root);
+  if (!ok)
+    gum_clear_pending_exception (ctx);
+  return ok;
 }
 
 static gboolean
@@ -334,52 +343,75 @@ gum_source_mapping_compare (const GumSourceMapping * a,
 }
 
 static gboolean
-gum_read_string_array (JsonReader * reader,
+gum_read_string_array (JSContext * ctx,
+                       JSValueConst root,
                        const gchar * member_name,
                        GPtrArray * array)
 {
-  gint num_elements, element_index;
+  gboolean ok = FALSE;
+  JSValue arr = JS_UNDEFINED;
+  JSValue len_val = JS_UNDEFINED;
+  uint32_t num_elements = 0;
 
-  if (!json_reader_read_member (reader, member_name))
-    goto member_error;
+  arr = JS_GetPropertyStr (ctx, root, member_name);
+  if (JS_IsException (arr) || !JS_IsArray (arr))
+    goto beach;
 
-  num_elements = json_reader_count_elements (reader);
-  if (num_elements == -1)
-    goto member_error;
+  len_val = JS_GetPropertyStr (ctx, arr, "length");
+  if (JS_IsException (len_val) ||
+      JS_ToUint32 (ctx, &num_elements, len_val) < 0)
+    goto beach;
 
   g_ptr_array_set_size (array, num_elements);
 
-  for (element_index = 0; element_index != num_elements; element_index++)
+  for (uint32_t i = 0; i < num_elements; i++)
   {
-    const gchar * element;
+    JSValue elem = JS_GetPropertyUint32 (ctx, arr, i);
+    const char * str;
 
-    json_reader_read_element (reader, element_index);
+    if (JS_IsException (elem) || !JS_IsString (elem))
+    {
+      JS_FreeValue (ctx, elem);
+      goto beach;
+    }
 
-    element = json_reader_get_string_value (reader);
-    if (element == NULL)
-      goto element_error;
+    str = JS_ToCString (ctx, elem);
+    if (str == NULL)
+    {
+      JS_FreeValue (ctx, elem);
+      goto beach;
+    }
 
-    g_ptr_array_index (array, element_index) = g_strdup (element);
-
-    json_reader_end_element (reader);
+    g_ptr_array_index (array, i) = g_strdup (str);
+    JS_FreeCString (ctx, str);
+    JS_FreeValue (ctx, elem);
   }
 
-  json_reader_end_member (reader);
+  ok = TRUE;
 
-  return TRUE;
-
-element_error:
+beach:
+  JS_FreeValue (ctx, len_val);
+  JS_FreeValue (ctx, arr);
+  if (!ok)
   {
-    json_reader_end_element (reader);
-  }
-member_error:
-  {
-    json_reader_end_member (reader);
-
     g_ptr_array_set_size (array, 0);
-
-    return FALSE;
+    gum_clear_pending_exception (ctx);
   }
+  return ok;
+}
+
+static void
+gum_clear_pending_exception (JSContext * ctx)
+{
+  if (!JS_HasException (ctx))
+    return;
+
+  /* Preserve uncatchable interrupts/terminations instead of masking them. */
+  JSValue exc = JS_GetException (ctx);
+  if (JS_IsUncatchableError (ctx, exc))
+    JS_Throw (ctx, exc);
+  else
+    JS_FreeValue (ctx, exc);
 }
 
 static gboolean

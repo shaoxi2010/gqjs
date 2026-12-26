@@ -3782,7 +3782,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_source_map_construct)
   if (JS_IsException (wrapper))
     goto propagate_exception;
 
-  map = gum_source_map_new (json);
+  map = gum_source_map_new (ctx, json);
   if (map == NULL)
     goto invalid_source_map;
 
@@ -3792,7 +3792,8 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_source_map_construct)
 
 invalid_source_map:
   {
-    _gum_quick_throw_literal (ctx, "invalid source map");
+    if (!JS_HasException (ctx))
+      _gum_quick_throw_literal (ctx, "invalid source map");
     goto propagate_exception;
   }
 propagate_exception:
