@@ -41,6 +41,18 @@ G_GNUC_INTERNAL GBytes * _gum_quick_args_steal_bytes (GumQuickArgs * self,
 G_GNUC_INTERNAL GVariant * _gum_quick_args_steal_variant (GumQuickArgs * self,
     GVariant * variant);
 
+#define GUM_UTF8_HIGH_BIT_MASK 0x8080808080808080ULL
+#define GUM_UTF8_LOW_BIT_MASK  0x0101010101010101ULL
+
+typedef enum
+{
+  GUM_UTF8_VALIDATE_DEFAULT = 0,      /* RFC 3629 / WHATWG: allows embedded NUL */
+  GUM_UTF8_VALIDATE_NO_NUL  = 1 << 0, /* C-string / XML / GVariant: rejects 0x00 */
+} GumUtf8ValidateFlags;
+
+G_GNUC_INTERNAL gboolean _gum_quick_utf8_validate (const guint8 * data,
+    gsize len, GumUtf8ValidateFlags flags, const guint8 ** out_end);
+
 G_GNUC_INTERNAL gboolean _gum_quick_string_get (JSContext * ctx,
     JSValueConst val, const char ** str);
 

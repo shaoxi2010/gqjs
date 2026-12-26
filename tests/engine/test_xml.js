@@ -195,6 +195,12 @@
   T.test('Xml.stringify & Xml.escape: formatting, declaration, round-trip, and validation', () => {
     T.eq(Xml.escape('a < b & "c" \'d\' > e'), 'a &lt; b &amp; &quot;c&quot; &apos;d&apos; &gt; e');
     T.throws(() => Xml.escape('a\x00b'), /NUL/i);
+    /* Verify SWAR NO_NUL detection across all 8 byte lanes and boundary ASCII bytes 0x01/0x7f */
+    for (let lane = 0; lane < 8; lane++) {
+      const s = 'a'.repeat(8 + lane) + '\x00' + 'b'.repeat(8 - lane);
+      T.throws(() => Xml.escape(s), /NUL/i);
+    }
+    T.ok(Xml.escape('\x01\x7f'.repeat(8)).length > 0);
 
     const tree = {
       name: 'config',

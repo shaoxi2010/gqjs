@@ -6,6 +6,8 @@
 
 #include "gumsourcemap.h"
 
+#include "gumquickvalue.h"
+
 #include <string.h>
 
 typedef struct _GumSourceMapping GumSourceMapping;
@@ -559,7 +561,8 @@ gum_source_map_try_extract_inline (const gchar * source)
     decoded = g_base64_decode (data_encoded, &decoded_size);
 
     if (decoded != NULL &&
-        g_utf8_validate ((const gchar *) decoded, decoded_size, NULL))
+        _gum_quick_utf8_validate (decoded, decoded_size,
+            GUM_UTF8_VALIDATE_NO_NUL, NULL))
     {
       g_free (result);
       result = g_strndup ((const gchar *) decoded, decoded_size);

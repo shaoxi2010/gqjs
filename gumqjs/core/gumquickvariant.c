@@ -19,6 +19,24 @@
 #define GUM_QJS_MAX_SAFE_INT_D    9007199254740991.0
 
 static gboolean
+variant_validate_utf8_no_nul (const char * s,
+                              size_t len,
+                              const gchar * nul_msg,
+                              const gchar * utf8_msg,
+                              GError ** error)
+{
+  const guint8 * end = NULL;
+
+  if (_gum_quick_utf8_validate ((const guint8 *) s, len,
+      GUM_UTF8_VALIDATE_NO_NUL, &end))
+    return TRUE;
+
+  g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+      (*end == '\0') ? nul_msg : utf8_msg);
+  return FALSE;
+}
+
+static gboolean
 variant_type_is_string_like (const GVariantType * t)
 {
   return g_variant_type_equal (t, G_VARIANT_TYPE_STRING) ||
@@ -288,18 +306,10 @@ js_to_variant_depth (JSContext * ctx,
       variant_set_js_exception_error (ctx, "failed to read JS string", error);
       return NULL;
     }
-    if (memchr (s, '\0', len) != NULL)
+    if (!variant_validate_utf8_no_nul (s, len,
+        "string contains embedded NUL byte", "invalid UTF-8 string", error))
     {
       JS_FreeCString (ctx, s);
-      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "string contains embedded NUL byte");
-      return NULL;
-    }
-    if (!g_utf8_validate (s, (gssize) len, NULL))
-    {
-      JS_FreeCString (ctx, s);
-      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "invalid UTF-8 string");
       return NULL;
     }
     v = g_variant_ref_sink (g_variant_new_string (s));
@@ -427,8 +437,8 @@ js_to_variant_depth (JSContext * ctx,
               error);
           return NULL;
         }
-        if (memchr (k, '\0', klen) != NULL ||
-            !g_utf8_validate (k, (gssize) klen, NULL))
+        if (!_gum_quick_utf8_validate ((const guint8 *) k, klen,
+            GUM_UTF8_VALIDATE_NO_NUL, NULL))
         {
           JS_FreeCString (ctx, k);
           JS_FreePropertyEnum (ctx, props, count);
@@ -502,15 +512,10 @@ js_to_variant_string_like (JSContext * ctx,
     return NULL;
   }
 
-  if (memchr (s, '\0', len) != NULL)
+  if (!variant_validate_utf8_no_nul (s, len,
+      "string contains embedded NUL byte", "invalid UTF-8 string", error))
   {
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-        "string contains embedded NUL byte");
-  }
-  else if (!g_utf8_validate (s, (gssize) len, NULL))
-  {
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-        "invalid UTF-8 string");
+    /* error already populated */
   }
   else if (g_variant_type_equal (t, G_VARIANT_TYPE_OBJECT_PATH))
   {

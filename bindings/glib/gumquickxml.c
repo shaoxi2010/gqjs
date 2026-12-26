@@ -180,7 +180,8 @@ gum_xml_is_valid_name (const gchar * name,
   const gchar * p;
   const gchar * end;
 
-  if (len == 0 || !g_utf8_validate (name, (gssize) len, NULL))
+  if (len == 0 || !_gum_quick_utf8_validate ((const guint8 *) name, len,
+      GUM_UTF8_VALIDATE_NO_NUL, NULL))
     return FALSE;
 
   p = name;
@@ -1170,8 +1171,8 @@ gum_xml_stringify_scalar (JSContext * ctx,
   if (s == NULL)
     return FALSE;
 
-  /* g_utf8_validate rejects both embedded NULs and lone UTF-16 surrogates. */
-  if (!g_utf8_validate (s, (gssize) len, NULL))
+  if (!_gum_quick_utf8_validate ((const guint8 *) s, len,
+      GUM_UTF8_VALIDATE_NO_NUL, NULL))
   {
     JS_FreeCString (ctx, s);
     _gum_quick_throw_literal (ctx,
@@ -1478,7 +1479,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_escape)
   if (text == NULL)
     return JS_EXCEPTION;
 
-  if (!g_utf8_validate (text, (gssize) len, NULL))
+  if (!_gum_quick_utf8_validate ((const guint8 *) text, len,
+      GUM_UTF8_VALIDATE_NO_NUL, NULL))
   {
     JS_FreeCString (ctx, text);
     return _gum_quick_throw_literal (ctx,

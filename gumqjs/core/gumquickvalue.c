@@ -1930,3 +1930,79 @@ _gum_quick_throw_error (JSContext * ctx,
   return JS_Throw (ctx,
       _gum_quick_error_new_take_error (ctx, error, JS_GetContextOpaque (ctx)));
 }
+
+/* RFC 3629 / WHATWG UTF-8 validation with 64-bit SWAR ASCII fast path. */
+gboolean
+_gum_quick_utf8_validate (const guint8 * data,
+                          gsize len,
+                          GumUtf8ValidateFlags flags,
+                          const guint8 ** out_end)
+{
+  gboolean no_nul = (flags & GUM_UTF8_VALIDATE_NO_NUL) != 0;
+  gsize i = 0;
+
+  while (i < len)
+  {
+    if (data[i] < 0x80)
+    {
+      while (i + sizeof (guint64) <= len)
+      {
+        guint64 word;
+        memcpy (&word, data + i, sizeof (word));
+        if ((word & GUM_UTF8_HIGH_BIT_MASK) != 0 ||
+            (no_nul && ((word - GUM_UTF8_LOW_BIT_MASK) & GUM_UTF8_HIGH_BIT_MASK) != 0))
+          break;
+        i += sizeof (guint64);
+      }
+
+      while (i < len && data[i] < 0x80)
+      {
+        if (no_nul && data[i] == 0x00)
+          goto invalid;
+        i++;
+      }
+
+      if (i >= len)
+        break;
+    }
+
+    guint8 b0 = data[i];
+    if (b0 >= 0xC2 && b0 <= 0xDF)
+    {
+      if (i + 1 >= len || (data[i + 1] & 0xC0) != 0x80)
+        goto invalid;
+      i += 2;
+    }
+    else if (b0 >= 0xE0 && b0 <= 0xEF)
+    {
+      guint8 lo = (b0 == 0xE0) ? 0xA0 : 0x80;
+      guint8 hi = (b0 == 0xED) ? 0x9F : 0xBF;
+      if (i + 2 >= len || data[i + 1] < lo || data[i + 1] > hi ||
+          (data[i + 2] & 0xC0) != 0x80)
+        goto invalid;
+      i += 3;
+    }
+    else if (b0 >= 0xF0 && b0 <= 0xF4)
+    {
+      guint8 lo = (b0 == 0xF0) ? 0x90 : 0x80;
+      guint8 hi = (b0 == 0xF4) ? 0x8F : 0xBF;
+      if (i + 3 >= len || data[i + 1] < lo || data[i + 1] > hi ||
+          (data[i + 2] & 0xC0) != 0x80 || (data[i + 3] & 0xC0) != 0x80)
+        goto invalid;
+      i += 4;
+    }
+    else
+    {
+      goto invalid;
+    }
+  }
+
+  if (out_end != NULL)
+    *out_end = (len > 0) ? (data + len) : data;
+  return TRUE;
+
+invalid:
+  if (out_end != NULL)
+    *out_end = data + i;
+  return FALSE;
+}

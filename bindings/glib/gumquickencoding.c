@@ -11,8 +11,7 @@
 
 #include <string.h>
 
-#define GUM_UTF8_HIGH_BIT_MASK 0x8080808080808080ULL
-#define GUM_UTF8_STACK_MERGE   256
+#define GUM_UTF8_STACK_MERGE 256
 
 typedef struct _GumTextDecoder GumTextDecoder;
 
@@ -111,64 +110,6 @@ gumjs_get_parent_module (GumQuickCore * core)
   return _gum_quick_core_load_module_data (core, "glib");
 }
 
-/* WHATWG UTF-8 validation with 64-bit SWAR ASCII fast path (allows NUL & nonchars). */
-static gboolean
-utf8_bytes_are_valid (const guint8 * data,
-                      gsize len)
-{
-  gsize i = 0;
-
-  while (i < len)
-  {
-    while (i + sizeof (guint64) <= len)
-    {
-      guint64 word;
-      memcpy (&word, data + i, sizeof (word));
-      if ((word & GUM_UTF8_HIGH_BIT_MASK) != 0)
-        break;
-      i += sizeof (guint64);
-    }
-
-    if (i >= len)
-      break;
-
-    guint8 b0 = data[i];
-    if (b0 < 0x80)
-    {
-      i++;
-    }
-    else if (b0 >= 0xC2 && b0 <= 0xDF)
-    {
-      if (i + 1 >= len || (data[i + 1] & 0xC0) != 0x80)
-        return FALSE;
-      i += 2;
-    }
-    else if (b0 >= 0xE0 && b0 <= 0xEF)
-    {
-      guint8 lo = (b0 == 0xE0) ? 0xA0 : 0x80;
-      guint8 hi = (b0 == 0xED) ? 0x9F : 0xBF;
-      if (i + 2 >= len || data[i + 1] < lo || data[i + 1] > hi ||
-          (data[i + 2] & 0xC0) != 0x80)
-        return FALSE;
-      i += 3;
-    }
-    else if (b0 >= 0xF0 && b0 <= 0xF4)
-    {
-      guint8 lo = (b0 == 0xF0) ? 0x90 : 0x80;
-      guint8 hi = (b0 == 0xF4) ? 0x8F : 0xBF;
-      if (i + 3 >= len || data[i + 1] < lo || data[i + 1] > hi ||
-          (data[i + 2] & 0xC0) != 0x80 || (data[i + 3] & 0xC0) != 0x80)
-        return FALSE;
-      i += 4;
-    }
-    else
-    {
-      return FALSE;
-    }
-  }
-  return TRUE;
-}
-
 /* Trailing incomplete UTF-8 prefix length (0..3 bytes) for streaming chunks. */
 static guint8
 utf8_trailing_incomplete_len (const guint8 * data,
@@ -233,7 +174,7 @@ utf8_decode_bytes (JSContext * ctx,
   if (len == 0)
     return JS_NewStringLen (ctx, "", 0);
 
-  if (utf8_bytes_are_valid (data, len))
+  if (_gum_quick_utf8_validate (data, len, GUM_UTF8_VALIDATE_DEFAULT, NULL))
     return JS_NewStringLen (ctx, (const char *) data, len);
 
   if (fatal)
@@ -522,7 +463,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode)
   if (str == NULL)
     return JS_EXCEPTION;
 
-  if (utf8_bytes_are_valid ((const guint8 *) str, len))
+  if (_gum_quick_utf8_validate ((const guint8 *) str, len,
+      GUM_UTF8_VALIDATE_DEFAULT, NULL))
   {
     u8 = JS_NewUint8ArrayCopy (ctx, (const uint8_t *) str, len);
     JS_FreeCString (ctx, str);

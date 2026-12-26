@@ -158,7 +158,7 @@ _gum_quick_module_operation_schedule (op);
   - `Process`（`bindings/glib/gumquickprocess.c`）：`getPid`/`getTid`/`getCwd`/`chdir`/`getName`/`setName`/`getenv`/`setenv`/`unsetenv`/`listenv`/`sdNotify`、`getArgs`/`getScriptPath`、宿主安全退出 `exit`/`setExitCode`/`getExitCode`（使用 `JS_SetUncatchableError` + 退出通知，绝不调用 libc `exit()`）、`isTty`（以及由 `gumquicksignal.c` 挂接的 `onSignal`、`core.js` 挂接的 `getStdin`/`getStdout`/`getStderr`）；
   - `System`（`bindings/glib/gumquicksystem.c`）：`getHostName`/`getUserName`/`getRealName`/`getCpuCount`/`getOsInfo`/`which`/`getMonotonicTime`/`getRealTime`/`formatSize`；
   - `Path`（`bindings/glib/gumquickpath.c`）：`join`/`basename`/`dirname`/`isAbsolute`/`canonicalize` 与 8 个标准/XDG `get*Dir(s)` 方法；
-  - `TextEncoder` / `TextDecoder` / `Base64`（`bindings/glib/gumquickencoding.c`）：纯 C 原生类实现 WHATWG UTF-8 编解码（64 位 SWAR ASCII 批扫、零拷贝输入视图、`encodeInto` 直接写入 `Uint8Array` 与 3 字节内联流式缓冲，兼容嵌入式 `\0` 与 Unicode 非字符）及 `Base64.{encode,decode}`。
+  - `TextEncoder` / `TextDecoder` / `Base64`（`bindings/glib/gumquickencoding.c`）：纯 C 原生类实现 WHATWG UTF-8 编解码（复用 `gumqjs/core/gumquickvalue.c` 统一的 64 位 SWAR `_gum_quick_utf8_validate` 校验引擎、零拷贝输入视图、`encodeInto` 直接写入 `Uint8Array` 与 3 字节内联流式缓冲，兼容嵌入式 `\0` 与 Unicode 非字符）及 `Base64.{encode,decode}`。
 
 ### 2.5 Unix 信号 `SignalWatcher`（`bindings/glib/gumquicksignal.c`）
 
