@@ -1,0 +1,95 @@
+GumQJS / gqjs — Copyright & Third-Party Notices
+===============================================
+
+This project (`gqjs` / `libgumqjs`) is a standalone QuickJS-NG + GLib/GIO +
+libffi scripting runtime derived from the QuickJS backend (GumJS) of `frida-gum`,
+with dynamic instrumentation subsystems removed and additional Linux/GLib/GIO/D-Bus
+system scripting bindings added.
+
+This project is an independent derivative work and is not affiliated with,
+sponsored by, or endorsed by Frida or NowSecure.
+
+--------------------------------------------------------------------------------
+1. Project License
+--------------------------------------------------------------------------------
+
+Except for the third-party components noted below, the source code in this
+repository is licensed under the **wxWindows Library Licence, Version 3.1**
+(SPDX: `LGPL-2.0-or-later WITH WxWindows-exception-3.1`). See the root `LICENSE`
+file for the full license text and binary distribution exception.
+
+--------------------------------------------------------------------------------
+2. Upstream Derivative Component: Frida (`frida-gum`)
+--------------------------------------------------------------------------------
+
+- Upstream project: https://github.com/frida/frida-gum
+- License: wxWindows Library Licence, Version 3.1
+  (`LGPL-2.0-or-later WITH WxWindows-exception-3.1`)
+- Scope:
+  - `gumqjs/core/` (QuickJS backend, script lifecycle, scheduler, task runner,
+    value/object/FFI helpers, SourceMap, `gumquickcompile.c`)
+  - `gumqjs/runtime/` (`entrypoint.js`, `core.js`,
+    `error-handler.js`, `console.js`, `hexdump.js`, `generate-runtime.py`)
+  - `bindings/native/` (`gumquickmemory.{h,c}`, `gumquickmodule.{h,c}`)
+  - `bindings/io/` (`gumquickfile.{h,c}`, `gumquickstream.{h,c}`,
+    `gumquicksocket.{h,c}`)
+  - `bindings/glib/gumquickchecksum.{h,c}`
+  - `bindings/storage/` (`gummemoryvfs.{h,c}`, `gumquickdatabase.{h,c}`)
+- Original copyright holders (preserved in individual file headers):
+  - Copyright (C) 2015-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+  - Copyright (C) 2019 Jon Wilson <jonwilson@zepler.net>
+  - Copyright (C) 2020-2022 Francesco Tamagni <mrmacete@protonmail.ch>
+  - Copyright (C) 2020 Marcus Mengs <mame8282@googlemail.com>
+  - Copyright (C) 2021 Abdelrahman Eid <hot3eed@gmail.com>
+  - Copyright (C) 2024 Simon Zuckerbraun <Simon_Zuckerbraun@trendmicro.com>
+  - Copyright (C) 2026 Thanos Petsas <thanpetsas@gmail.com>
+  - Copyright (C) 2026 Håvard Sørbø <havard@hsorbo.no>
+- Summary of modifications from upstream `frida-gum`:
+  - Removed dynamic instrumentation, process injection, and mobile/kernel
+    subsystems (`Interceptor`, `Stalker`, `CModule`, `Process`, `Kernel`,
+    `ObjC`, `Java`, `Worker`, etc.).
+  - Replaced full `libfrida-gum` dependency with a minimal standalone shim
+    (`gumqjs/core/gum.{h,c}`, `gum-init.h`, `gumdefs.h`).
+  - Adapted QuickJS integration to unmodified upstream `quickjs-ng` v0.9.0.
+  - Added Linux/GLib/GIO/D-Bus system scripting bindings, standalone `gqjs` CLI,
+    bug fixes, and hardened memory/concurrency handling.
+
+--------------------------------------------------------------------------------
+3. Bundled Third-Party Component: quickjs-ng
+--------------------------------------------------------------------------------
+
+- Location: `gumqjs/quickjs/` (unmodified upstream snapshot; see
+  `gumqjs/quickjs/UPSTREAM.md` for SHA-256 checksums)
+- Upstream project: https://github.com/quickjs-ng/quickjs
+- Version: `v0.9.0` (`670492dd342dace0bb7bd6fbfbde8f0bc5651224`)
+- License: MIT License (full text in `gumqjs/quickjs/LICENSE`)
+- Copyright holders:
+  - Copyright (c) 2017-2024 Fabrice Bellard
+  - Copyright (c) 2017-2024 Charlie Gordon
+  - Copyright (c) 2023-2025 Ben Noordhuis
+  - Copyright (c) 2023-2025 Saúl Ibarra Corretgé
+
+--------------------------------------------------------------------------------
+4. Source Map Support Attribution
+--------------------------------------------------------------------------------
+
+- Location: `gumqjs/runtime/error-handler.js` (adapted via `frida-gum`)
+- Based on: https://github.com/evanw/node-source-map-support
+- License: MIT License
+- Copyright (c) 2014 Evan Wallace
+
+--------------------------------------------------------------------------------
+5. Project Extensions (Original to GumQJS / gqjs)
+--------------------------------------------------------------------------------
+
+Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
+- `gumqjs/core/{gum.h,gum.c,gum-init.h,gumdefs.h,gumqjsvm.h,gumqjsvm.c,
+  gumquickvariant.h,gumquickvariant.c}`
+- `gumqjs/runtime/cli.js`
+- `bindings/glib/{gumquickglib.h,gumquickglib.c,gumquickprocess.c,
+  gumquicksystem.c,gumquickpath.c,gumquickencoding.c,gumquicksignal.c,
+  gumquickkeyfile.c,gumquicksubprocess.h,gumquicksubprocess.c}`
+- `bindings/io/{gumquickfs.h,gumquickfs.c,gumquickfilemonitor.h,
+  gumquickfilemonitor.c}`
+- `bindings/dbus/{gumquickdbus.h,gumquickdbus.c}`
+- `tools/gqjs.c`, `meson.build`, `examples/`, `tests/`, `doc/`

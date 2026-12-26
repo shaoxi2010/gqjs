@@ -1,0 +1,311 @@
+/* Comprehensive File, Fs, Fs.Dir, Process.chdir, and Fs.watch (GFileMonitor) test suite */
+
+(async () => {
+  const testDir = Process.getenv('GQJS_TEST_DIR') || 'tests/engine';
+  const T = await Script.load('/assert.js', File.readAllText(testDir + '/assert.js'));
+
+  const workDir = Fs.mkdtemp('gqjs-filefs-XXXXXX');
+
+  T.test('File static API: readAllText/writeAllText (incl. truncation & UTF-8), readAllBytes/writeAllBytes', () => {
+    const fText = Path.join(workDir, 'sample.txt');
+    const fBin = Path.join(workDir, 'sample.bin');
+
+    const sample = 'Hello 世界 🚀\nLine 2\n';
+    File.writeAllText(fText, sample);
+    T.eq(File.readAllText(fText), sample);
+
+    /* Regression: overwriting longer file with shorter content must truncate cleanly (GLib 2.66 #2325) */
+    File.writeAllText(fText, 'short');
+    T.eq(File.readAllText(fText), 'short');
+
+    const bytes = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) bytes[i] = i;
+    File.writeAllBytes(fBin, bytes.buffer);
+    T.bufEq(File.readAllBytes(fBin), bytes);
+    File.writeAllBytes(fBin, new Uint8Array([1, 2, 3]).buffer);
+    T.bufEq(File.readAllBytes(fBin), [1, 2, 3]);
+
+    File.writeAllBytes(fBin, new Uint8Array([0xff, 0xfe, 0x80]).buffer);
+    T.throws(() => File.readAllText(fBin), /decode byte/i);
+    T.throws(() => File.readAllText('/nonexistent_gqjs_file_xyz'));
+    T.throws(() => File.readAllBytes('/nonexistent_gqjs_file_xyz'));
+    T.throws(() => File.writeAllText('/nonexistent_dir_gqjs_xyz/a', 'x'));
+    T.throws(() => File.writeAllBytes('/nonexistent_dir_gqjs_xyz/a', [1]));
+  });
+
+  T.test('File.replaceContents atomic async write, writeSysfs direct write, and File.mmap zero-copy', async () => {
+    const fAtomic = Path.join(workDir, 'atomic.dat');
+    const fSysfs = Path.join(workDir, 'sysfs.val');
+
+    await File.replaceContents(fAtomic, 'FIRST_VERSION_LONG');
+    T.eq(File.readAllText(fAtomic), 'FIRST_VERSION_LONG');
+    await File.replaceContents(fAtomic, 'SHORT');
+    T.eq(File.readAllText(fAtomic), 'SHORT');
+
+    const payload = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]);
+    await File.replaceContents(fAtomic, payload.buffer);
+    const mapped = File.mmap(fAtomic);
+    T.bufEq(mapped, payload);
+
+    T.eq(File.writeSysfs(fSysfs, '128'), 3);
+    T.eq(File.readAllText(fSysfs), '128');
+    T.eq(File.writeSysfs(fSysfs, new Uint8Array([0x39, 0x39]).buffer), 2);
+    T.eq(File.readAllText(fSysfs), '99');
+
+    await T.rejects(() => File.replaceContents('/nonexistent_dir_gqjs_xyz/f', 'x'));
+    T.throws(() => File.writeSysfs('/nonexistent_dir_gqjs_xyz/brightness', '1'));
+    T.throws(() => File.mmap('/nonexistent_gqjs_mmap_xyz'));
+  });
+
+  T.test('Streaming new File(): write/flush/seek/tell, >256B readLine, readBytes/Text remainder, UTF-8 rewind, closed errors', () => {
+    const fStream = Path.join(workDir, 'stream.txt');
+    const longLine = 'L'.repeat(600);
+
+    const wf = new File(fStream, 'wb');
+    wf.write(`line1\n\nline2\r\n${longLine}\nlastline`);
+    wf.flush();
+    const expectedTotal = 6 + 1 + 7 + 601 + 8;
+    T.eq(wf.tell(), expectedTotal);
+    wf.close();
+
+    T.throws(() => wf.tell(), /closed/i);
+    T.throws(() => wf.seek(0), /closed/i);
+    T.throws(() => wf.readBytes(1), /closed/i);
+    T.throws(() => wf.readText(1), /closed/i);
+    T.throws(() => wf.readLine(), /closed/i);
+    T.throws(() => wf.write('x'), /closed/i);
+    T.throws(() => wf.flush(), /closed/i);
+    T.throws(() => wf.close(), /closed/i);
+
+    const rf = new File(fStream, 'rb');
+    T.eq(rf.readLine(), 'line1\n');
+    T.eq(rf.readLine(), '\n');
+    T.eq(rf.readLine(), 'line2\r\n');
+    T.eq(rf.readLine(), longLine + '\n');
+    T.eq(rf.readLine(), 'lastline');
+    T.eq(rf.readLine(), '');
+
+    T.eq(rf.seek(0, File.SEEK_SET), 0);
+    T.eq(rf.readText(5), 'line1');
+    T.eq(rf.tell(), 5);
+    T.eq(rf.seek(2, File.SEEK_CUR), 0);
+    T.eq(rf.tell(), 7);
+    T.bufEq(rf.readBytes(5), [0x6c, 0x69, 0x6e, 0x65, 0x32]);
+    T.eq(rf.seek(-8, File.SEEK_END), 0);
+    T.eq(rf.readText(), 'lastline');
+    T.eq(rf.readBytes().byteLength, 0);
+    rf.close();
+
+    const fBad = Path.join(workDir, 'bad_utf8.bin');
+    File.writeAllBytes(fBad, new Uint8Array([0xff, 0xfe, 0x0a]).buffer);
+    const bf = new File(fBad, 'rb');
+    T.throws(() => bf.readText(3), /decode byte/i);
+    T.eq(bf.tell(), 0, 'readText UTF-8 error must rewind cursor');
+    T.throws(() => bf.readLine(), /decode byte/i);
+    T.eq(bf.tell(), 0, 'readLine UTF-8 error must rewind cursor');
+    T.bufEq(bf.readBytes(), [0xff, 0xfe, 0x0a]);
+    bf.close();
+
+    T.throws(() => new File('/nonexistent_gqjs_stream_xyz', 'rb'));
+  });
+
+  T.test('Fs.Dir, Fs.openDir, listDir, mkdir, mkdtemp, rmdir, Process.chdir, and error paths', () => {
+    const dirRoot = Fs.mkdtemp('gqjs-dir-XXXXXX');
+    T.eq(Fs.exists(dirRoot), true);
+    T.eq(Fs.isDir(dirRoot), true);
+
+    const nested = Path.join(dirRoot, 'sub', 'deep');
+    Fs.mkdir(nested, 0o755);
+    T.eq(Fs.isDir(nested), true);
+
+    File.writeAllText(Path.join(dirRoot, 'alpha.txt'), 'A');
+    File.writeAllText(Path.join(dirRoot, 'beta.txt'), 'B');
+
+    T.deepEq(Fs.listDir(dirRoot).sort(), ['alpha.txt', 'beta.txt', 'sub']);
+
+    const dir = new Fs.Dir(dirRoot);
+    const firstPass = [];
+    for (let name = dir.readName(); name !== null; name = dir.readName())
+      firstPass.push(name);
+    T.deepEq(firstPass.sort(), ['alpha.txt', 'beta.txt', 'sub']);
+
+    dir.rewind();
+    T.deepEq(Array.from(dir).sort(), ['alpha.txt', 'beta.txt', 'sub']);
+
+    dir.close();
+    dir.close();
+    T.throws(() => dir.readName(), /closed/);
+    T.throws(() => dir.rewind(), /closed/);
+
+    const dir2 = Fs.Dir.open(dirRoot);
+    T.eq(Array.from(dir2).length, 3);
+    dir2.close();
+
+    const dir3 = Fs.openDir(dirRoot);
+    T.eq(Array.from(dir3).length, 3);
+    dir3.close();
+
+    T.throws(() => new Fs.Dir('/nonexistent_gqjs_dir_xyz'));
+    T.throws(() => Fs.Dir.open('/nonexistent_gqjs_dir_xyz'));
+    T.throws(() => Fs.listDir('/nonexistent_gqjs_dir_xyz'));
+    T.throws(() => Fs.rmdir(dirRoot));
+    T.throws(() => Process.chdir('/nonexistent_gqjs_dir_xyz'));
+
+    const origCwd = Process.getCwd();
+    try {
+      Process.chdir(nested);
+      T.eq(Process.getCwd(), nested);
+    } finally {
+      Process.chdir(origCwd);
+    }
+    T.eq(Process.getCwd(), origCwd);
+
+    Fs.unlink(Path.join(dirRoot, 'alpha.txt'));
+    Fs.unlink(Path.join(dirRoot, 'beta.txt'));
+    Fs.rmdir(nested);
+    Fs.rmdir(Path.join(dirRoot, 'sub'));
+    Fs.rmdir(dirRoot);
+    T.eq(Fs.exists(dirRoot), false);
+    T.throws(() => Fs.rmdir(dirRoot));
+  });
+
+  T.test('Fs: stat/lstat, symlink/readLink, chmod, copyFile, rename, remove & error paths', () => {
+    const fsDir = Fs.mkdtemp('gqjs-fs-XXXXXX');
+    const f1 = Path.join(fsDir, 'orig.txt');
+    const f2 = Path.join(fsDir, 'copy.txt');
+    const f3 = Path.join(fsDir, 'moved.txt');
+    const link = Path.join(fsDir, 'sym.txt');
+
+    File.writeAllText(f1, 'HELLO_GQJS');
+    T.eq(Fs.exists(f1), true);
+    T.eq(Fs.isFile(f1), true);
+    T.eq(Fs.isDir(f1), false);
+    T.eq(Fs.isSymlink(f1), false);
+
+    Fs.chmod(f1, 0o755);
+    T.eq(Fs.isExecutable(f1), true);
+
+    const st = Fs.stat(f1);
+    T.eq(st.size, 10);
+    T.eq(st.isFile, true);
+    T.eq(st.isDir, false);
+    T.eq(st.isSymlink, false);
+    T.eq(st.mode & 0o777, 0o755);
+    T.ok(st.mtime > 1577836800);
+
+    Fs.symlink(f1, link);
+    T.eq(Fs.isSymlink(link), true);
+    T.eq(Fs.readLink(link), f1);
+    T.eq(Fs.stat(link, false).isSymlink, true);
+    T.eq(Fs.stat(link, true).isFile, true);
+    T.eq(Fs.stat(link, true).size, 10);
+
+    Fs.copyFile(f1, f2, false);
+    T.eq(File.readAllText(f2), 'HELLO_GQJS');
+    T.throws(() => Fs.copyFile(f1, f2, false));
+    File.writeAllText(f1, 'UPDATED');
+    Fs.copyFile(f1, f2, true);
+    T.eq(File.readAllText(f2), 'UPDATED');
+
+    Fs.rename(f2, f3);
+    T.eq(Fs.exists(f2), false);
+    T.eq(File.readAllText(f3), 'UPDATED');
+
+    T.throws(() => Fs.readLink(f1));
+    T.throws(() => Fs.symlink(f1, link));
+    T.throws(() => Fs.unlink('/nonexistent_gqjs_unlink_xyz'));
+    T.throws(() => Fs.remove('/nonexistent_gqjs_remove_xyz'));
+    T.throws(() => Fs.rename('/nonexistent_gqjs_src_xyz', f2));
+    T.throws(() => Fs.chmod('/nonexistent_gqjs_chmod_xyz', 0o644));
+    T.throws(() => Fs.copyFile('/nonexistent_gqjs_src_xyz', f2, true));
+
+    Fs.remove(link);
+    Fs.remove(f1);
+    Fs.remove(f3);
+    Fs.remove(fsDir);
+    T.eq(Fs.exists(fsDir), false);
+    T.throws(() => Fs.stat(f1));
+  });
+
+  T.test('Fs.watch (GFileMonitor) detects async create/change/delete and cancels cleanly', async () => {
+    const wdir = Fs.mkdtemp('gqjs-watch-XXXXXX');
+    const target = Path.join(wdir, 'watched.cfg');
+    const events = [];
+
+    let resolveDone;
+    const seen = new Promise(resolve => { resolveDone = resolve; });
+
+    const mon = Fs.watch(wdir, (ev, path) => {
+      events.push({ ev, path });
+      if (events.some(e => e.ev === 'created' || e.ev === 'changed') &&
+          events.some(e => e.ev === 'deleted')) {
+        resolveDone();
+      }
+    });
+    T.eq(mon.isCancelled, false);
+
+    setTimeout(() => {
+      File.writeAllText(target, 'v1');
+      setTimeout(() => Fs.unlink(target), 30);
+    }, 30);
+
+    let watchTimer;
+    try {
+      await Promise.race([
+        seen,
+        new Promise((_, rej) => {
+          watchTimer = setTimeout(
+            () => rej(new Error('Fs.watch timed out: ' + JSON.stringify(events))), 2000
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(watchTimer);
+    }
+
+    mon.cancel();
+    mon.cancel();
+    T.eq(mon.isCancelled, true);
+    Fs.rmdir(wdir);
+    T.ok(events.some(e => e.path === target));
+  });
+
+  T.test('File hardening regressions (NUL readLine, past-EOF readBytes, 0-byte & RO mmap)', () => {
+    const nulPath = Path.join(workDir, 'leading_nul.bin');
+    File.writeAllBytes(nulPath, new Uint8Array([0x00, 0x41, 0x0a]).buffer);
+    const nf = new File(nulPath, 'rb');
+    T.eq(nf.readLine(), '');
+    nf.close();
+
+    const sf = new File(nulPath, 'rb');
+    sf.seek(1024, File.SEEK_SET);
+    T.eq(sf.readBytes().byteLength, 0);
+    sf.close();
+
+    const emptyPath = Path.join(workDir, 'empty_mmap.bin');
+    File.writeAllBytes(emptyPath, new ArrayBuffer(0));
+    const emptyBuf = File.mmap(emptyPath);
+    T.eq(emptyBuf.byteLength, 0);
+
+    const roPath = Path.join(workDir, 'readonly_mmap.bin');
+    File.writeAllText(roPath, 'ABCD');
+    Fs.chmod(roPath, 0o444);
+    try {
+      const roBuf = File.mmap(roPath);
+      const view = new Uint8Array(roBuf);
+      T.eq(view.length, 4);
+      view[0] = 0x5a;
+      T.eq(view[0], 0x5a);
+    } finally {
+      Fs.chmod(roPath, 0o644);
+    }
+  });
+
+  try {
+    await T.run('test_file_fs');
+  } finally {
+    for (const name of Fs.listDir(workDir))
+      Fs.remove(Path.join(workDir, name));
+    Fs.rmdir(workDir);
+  }
+})();

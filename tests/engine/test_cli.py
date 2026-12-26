@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+
+GQJS = sys.argv[1]
+
+
+def run_gqjs(*args, timeout=10):
+    return subprocess.run(
+        [GQJS, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def main():
+    # 1. --help returns 0
+    r = run_gqjs("--help")
+    assert r.returncode == 0, r.stderr
+
+    # 2. Missing args returns non-zero
+    r = run_gqjs()
+    assert r.returncode != 0
+
+    # 3. eval sync + stdout/stderr routing
+    r = run_gqjs("eval", 'console.log("OUT_1"); console.error("ERR_1"); console.warn("WARN_1");')
+    assert r.returncode == 0, r.stderr
+    assert "OUT_1" in r.stdout
+    assert "ERR_1" in r.stderr
+    assert "WARN_1" in r.stderr
+
+    # 4. eval async Timer keepalive
+    r = run_gqjs("eval", 'setTimeout(() => console.log("ASYNC_TIMER_DONE"), 25);')
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "ASYNC_TIMER_DONE"
+
+    # 5. eval async Promise keepalive
+    r = run_gqjs(
+        "eval",
+        '(async () => { const x = await Subprocess.exec(["/bin/echo", "PROMISE_CLI_OK"]); console.log(x.stdout.trim()); })();',
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "PROMISE_CLI_OK"
+
+    # 6. Script.pin/unpin keepalive
+    r = run_gqjs(
+        "eval",
+        'Script.pin(); setTimeout(() => { console.log("UNPIN_OK"); Script.unpin(); }, 20);',
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "UNPIN_OK"
+
+    # 7. Fs.watch keepalive exits once cancelled
+    r = run_gqjs(
+        "eval",
+        'const d = Fs.mkdtemp("gqjs-cli-w-XXXXXX"); '
+        'const m = Fs.watch(d, () => {}); '
+        'setTimeout(() => { m.cancel(); Fs.rmdir(d); console.log("WATCH_KEEPALIVE_OK"); }, 20);',
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "WATCH_KEEPALIVE_OK"
+
+    # 8. Process.onSignal keepalive exits once signal handled & auto-cancelled
+    proc_sig = subprocess.Popen(
+        [
+            GQJS,
+            "eval",
+            'Process.onSignal("SIGUSR1", () => { console.log("USR1_OK"); return false; }); '
+            'console.log("SIG_ARMED");',
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = proc_sig.stdout.readline().strip()
+        assert ready == "SIG_ARMED", f"unexpected stdout: {ready!r}"
+        proc_sig.send_signal(signal.SIGUSR1)
+        out, err = proc_sig.communicate(timeout=5)
+        assert proc_sig.returncode == 0, f"rc={proc_sig.returncode}, err={err}"
+        assert "USR1_OK" in out
+    finally:
+        if proc_sig.poll() is None:
+            proc_sig.kill()
+            proc_sig.wait()
+
+    # 9. Sync uncaught exception -> exit code 1 + stack trace on stderr
+    r = run_gqjs("eval", 'function boomFn() { throw new Error("SYNC_CLI_BOOM"); } boomFn();')
+    assert r.returncode == 1
+    assert "SYNC_CLI_BOOM" in r.stderr
+    assert "boomFn" in r.stderr
+
+    # 10. Non-Error throw & unhandled async Promise rejection -> exit code 1
+    r = run_gqjs("eval", 'throw "RAW_STR_ERR";')
+    assert r.returncode == 1
+    assert "RAW_STR_ERR" in r.stderr
+
+    r = run_gqjs("eval", '(async function asyncBoom() { await Promise.resolve(); throw new Error("ASYNC_CLI_BOOM"); })();')
+    assert r.returncode == 1
+    assert "ASYNC_CLI_BOOM" in r.stderr
+    assert "asyncBoom" in r.stderr
+
+    # 11. Syntax error & missing file -> exit code 1
+    assert run_gqjs("eval", "function (").returncode == 1
+    assert run_gqjs("run", "/nonexistent_gqjs_cli_script.js").returncode == 1
+
+    # 12. compile + run .qjs bytecode with async timer
+    with tempfile.TemporaryDirectory(prefix="gqjs_cli_") as td:
+        src = os.path.join(td, "app.js")
+        bc = os.path.join(td, "app.qjs")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write('setTimeout(() => console.log("BYTECODE_CLI_OK", 6 * 7), 15);\n')
+
+        r = run_gqjs("run", src)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == "BYTECODE_CLI_OK 42"
+
+        r = run_gqjs("compile", src, "-o", bc)
+        assert r.returncode == 0, r.stderr
+        assert os.path.getsize(bc) > 0
+
+        r = run_gqjs("run", bc)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == "BYTECODE_CLI_OK 42"
+
+    # 13. SIGTERM cleanly terminates a long-running setInterval daemon script
+    proc = subprocess.Popen(
+        [GQJS, "eval", 'setInterval(() => {}, 100); console.log("DAEMON_READY");'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        assert line == "DAEMON_READY", f"unexpected stdout: {line!r}"
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5)
+        assert rc == 0, f"expected clean exit 0 on SIGTERM, got {rc}, stderr={proc.stderr.read()}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    # 13b. SIGINT interrupts a tight synchronous JS loop cleanly without hanging
+    proc = subprocess.Popen(
+        [GQJS, "eval", 'console.log("LOOP_READY"); while (true) {}'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        assert line == "LOOP_READY", f"unexpected stdout: {line!r}"
+        proc.send_signal(signal.SIGINT)
+        rc = proc.wait(timeout=5)
+        assert rc == 0, f"expected clean exit 0 on SIGINT tight loop, got {rc}, stderr={proc.stderr.read()}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    # 14. --version / -V and strict -o restriction to compile mode
+    r = run_gqjs("--version")
+    assert r.returncode == 0 and r.stdout.strip().startswith("gqjs "), r.stdout
+    r = run_gqjs("-V")
+    assert r.returncode == 0 and r.stdout.strip().startswith("gqjs "), r.stdout
+    r = run_gqjs("run", "-o", "/tmp/unused.qjs", "foo.js")
+    assert r.returncode == 2
+
+    # 15. eval argument forwarding via `--`
+    r = run_gqjs(
+        "eval",
+        'console.log(JSON.stringify(Process.getArgs()));',
+        "--",
+        "-h",
+        "--flag=42",
+        "pos",
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == '["-h","--flag=42","pos"]', r.stdout
+
+    # 16. Process.exit(code) (uncatchable, stops timers, clean stderr) & Process.setExitCode(code)
+    r = run_gqjs(
+        "eval",
+        'setTimeout(() => console.log("LATE_TIMER"), 50); '
+        'try { Process.exit(42); } catch (e) { console.log("CAUGHT"); } '
+        'console.log("AFTER_EXIT");',
+    )
+    assert r.returncode == 42, f"expected rc=42, got {r.returncode}, stderr={r.stderr}"
+    assert r.stdout.strip() == "" and r.stderr.strip() == "", f"out={r.stdout!r}, err={r.stderr!r}"
+
+    r = run_gqjs(
+        "eval",
+        'setTimeout(() => console.log("NEVER"), 200); '
+        'setTimeout(() => Process.exit(7), 15);',
+    )
+    assert r.returncode == 7, f"expected rc=7, got {r.returncode}, stderr={r.stderr}"
+    assert r.stdout.strip() == "" and r.stderr.strip() == ""
+
+    r = run_gqjs("eval", 'Process.setExitCode(9); console.log("SET_CODE_OK");')
+    assert r.returncode == 9, f"expected rc=9, got {r.returncode}, stderr={r.stderr}"
+    assert r.stdout.strip() == "SET_CODE_OK"
+
+    # 17. Direct Linux shebang execution (`#!/usr/bin/env gqjs`), Cli.parse, line numbers & compile
+    with tempfile.TemporaryDirectory(prefix="gqjs_shebang_") as td:
+        tool = os.path.join(td, "mytool.js")
+        helper = os.path.join(td, "helper.js")
+        bc = os.path.join(td, "mytool.qjs")
+        with open(helper, "w", encoding="utf-8") as f:
+            f.write('export function greet(name, n) { return `${name}:${n}`; }\n')
+        with open(tool, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env gqjs\n"
+                'import { greet } from "./helper.js";\n'
+                "const parsed = Cli.parse({\n"
+                '  name: "mytool",\n'
+                '  version: "0.9.0",\n'
+                "  options: {\n"
+                '    count: { short: "n", type: "integer", default: 1 },\n'
+                '    boom: { type: "boolean" },\n'
+                "  },\n"
+                '  positionals: [{ name: "target", required: true }],\n'
+                "});\n"
+                'if (parsed.values.boom) throw new Error("LINE_CHECK");\n'
+                'console.log(greet(parsed.namedPositionals.target, parsed.values.count), '
+                'Path.basename(Process.getScriptPath()), import.meta.dirname);\n'
+            )
+        os.chmod(tool, 0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = os.path.dirname(GQJS) + os.pathsep + env.get("PATH", "")
+
+        # Direct kernel shebang invocation with flags that gqjs itself must NOT eat
+        r = subprocess.run([tool, "-n", "3", "linux"], capture_output=True, text=True, env=env, timeout=10)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == f"linux:3 mytool.js {os.path.realpath(td)}", r.stdout
+
+        # Script's own --help and --version (must NOT trigger gqjs's --help)
+        r = subprocess.run([tool, "--help"], capture_output=True, text=True, env=env, timeout=10)
+        assert r.returncode == 0 and "Usage: mytool" in r.stdout, r.stdout
+        r = subprocess.run([tool, "--version"], capture_output=True, text=True, env=env, timeout=10)
+        assert r.returncode == 0 and r.stdout.strip() == "mytool 0.9.0", r.stdout
+
+        # Invalid option -> Cli.parse prints error to stderr & exits 2
+        r = subprocess.run([tool, "--no-such-opt", "x"], capture_output=True, text=True, env=env, timeout=10)
+        assert r.returncode == 2 and "unknown option" in r.stderr, r.stderr
+
+        # Shebang line-number preservation (throw is on line 12)
+        r = subprocess.run([tool, "--boom", "x"], capture_output=True, text=True, env=env, timeout=10)
+        assert r.returncode == 1 and "LINE_CHECK" in r.stderr and ":12" in r.stderr, r.stderr
+
+        # Shebang script with gqjs compile
+        shebang_plain = os.path.join(td, "plain.js")
+        with open(shebang_plain, "w", encoding="utf-8") as f:
+            f.write('#!/usr/bin/env gqjs\nconsole.log("SHEBANG_BC:" + Process.getArgs().join(","));\n')
+        r = run_gqjs("compile", shebang_plain, "-o", bc)
+        assert r.returncode == 0, r.stderr
+        r = run_gqjs("run", bc, "x", "y")
+        assert r.returncode == 0 and r.stdout.strip() == "SHEBANG_BC:x,y", r.stdout
+
+    # 18. Unix pipeline stdin -> stdout using Process.getStdin()/getStdout() + TextEncoder/TextDecoder
+    pipe_script = (
+        "(async () => {\n"
+        "  const dec = new TextDecoder();\n"
+        "  const enc = new TextEncoder();\n"
+        "  const stdin = Process.getStdin();\n"
+        "  let text = '';\n"
+        "  while (true) {\n"
+        "    const buf = await stdin.read(64);\n"
+        "    if (buf.byteLength === 0) break;\n"
+        "    text += dec.decode(buf, { stream: true });\n"
+        "  }\n"
+        "  text += dec.decode();\n"
+        "  await Process.getStdout().writeAll(enc.encode(text.toUpperCase()));\n"
+        "})();\n"
+    )
+    r = subprocess.run(
+        [GQJS, "eval", pipe_script],
+        input="hello unix pipe\n",
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == "HELLO UNIX PIPE\n", repr(r.stdout)
+
+    print("PASS [test_cli] 18/18 CLI end-to-end tests")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+build*/
+*.qjs
+*.qjsc
+*.o
+*.so
+*.a
+.DS_Store

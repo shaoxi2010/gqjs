@@ -1,0 +1,86 @@
+/*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ *
+ * GumQJS / gqjs — standalone QuickJS-NG + GLib/GIO scripting runtime
+ * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
+ */
+
+#include "gumquickglib.h"
+
+void
+_gum_quick_glib_init (GumQuickGlib * self,
+                      JSValue ns,
+                      GumQuickCore * core)
+{
+  self->core = core;
+  _gum_quick_core_store_module_data (core, "glib", self);
+  _gum_quick_object_manager_init (&self->objects, self, core);
+
+  _gum_quick_process_init (self, ns, core);
+  _gum_quick_system_init (self, ns, core);
+  _gum_quick_path_init (self, ns, core);
+  _gum_quick_encoding_init (self, ns, core);
+  _gum_quick_key_file_init (self, ns, core);
+}
+
+void
+_gum_quick_glib_flush (GumQuickGlib * self)
+{
+  _gum_quick_signal_flush (self);
+  _gum_quick_object_manager_flush (&self->objects);
+}
+
+void
+_gum_quick_glib_dispose (GumQuickGlib * self)
+{
+  _gum_quick_signal_flush (self);
+}
+
+void
+_gum_quick_glib_finalize (GumQuickGlib * self)
+{
+  _gum_quick_signal_finalize (self);
+  _gum_quick_object_manager_free (&self->objects);
+}
+
+JSValue
+_gum_quick_define_namespace (JSContext * ctx,
+                             JSValue ns,
+                             const gchar * name,
+                             const JSCFunctionListEntry * entries,
+                             int count)
+{
+  JSValue obj = JS_NewObject (ctx);
+  JS_SetPropertyFunctionList (ctx, obj, entries, count);
+  JS_DefinePropertyValueStr (ctx, ns, name, JS_DupValue (ctx, obj),
+      JS_PROP_C_W_E);
+  return obj;
+}
+
+JSValue
+_gum_quick_strv_to_js_array (JSContext * ctx,
+                             const gchar * const * strv,
+                             gssize length)
+{
+  JSValue arr = JS_NewArray (ctx);
+  if (strv == NULL)
+    return arr;
+
+  if (length < 0)
+  {
+    for (guint32 i = 0; strv[i] != NULL; i++)
+    {
+      JS_DefinePropertyValueUint32 (ctx, arr, i, JS_NewString (ctx, strv[i]),
+          JS_PROP_C_W_E);
+    }
+  }
+  else
+  {
+    for (gssize i = 0; i < length; i++)
+    {
+      JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i,
+          JS_NewString (ctx, strv[i]), JS_PROP_C_W_E);
+    }
+  }
+  return arr;
+}

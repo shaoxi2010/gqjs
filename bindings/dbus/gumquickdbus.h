@@ -1,0 +1,41 @@
+/*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ *
+ * GumQJS / gqjs — standalone QuickJS-NG + GLib/GIO scripting runtime
+ * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
+ */
+
+#ifndef __GUM_QUICK_DBUS_H__
+#define __GUM_QUICK_DBUS_H__
+
+#include "gumquickobject.h"
+
+G_BEGIN_DECLS
+
+typedef struct _GumQuickDBus GumQuickDBus;
+
+struct _GumQuickDBus
+{
+  GumQuickCore * core;
+
+  GumQuickObjectManager objects;
+
+  JSClassID connection_class;
+  JSClassID async_inv_box_class;
+
+  GPtrArray * exports;
+  guint next_export_id;
+  GPtrArray * subscriptions;
+  GPtrArray * owned_names;
+  gboolean flushing;
+};
+
+G_GNUC_INTERNAL void _gum_quick_dbus_init (GumQuickDBus * self, JSValue ns,
+    GumQuickCore * core);
+G_GNUC_INTERNAL void _gum_quick_dbus_flush (GumQuickDBus * self);
+G_GNUC_INTERNAL void _gum_quick_dbus_dispose (GumQuickDBus * self);
+G_GNUC_INTERNAL void _gum_quick_dbus_finalize (GumQuickDBus * self);
+
+G_END_DECLS
+
+#endif

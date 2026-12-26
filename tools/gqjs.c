@@ -1,0 +1,246 @@
+/*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ *
+ * GumQJS / gqjs — standalone QuickJS-NG + GLib/GIO scripting runtime
+ * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
+ */
+
+#include <gumqjs.h>
+#include <glib-unix.h>
+
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    GumQjsVm *vm;
+    GMainContext *ctx;
+    GSource *sigint_src;
+    GSource *sigterm_src;
+    GThread *thread;
+    gint stop;      /* atomic */
+    gint received;  /* atomic */
+} CliSignalWatcher;
+
+static gboolean on_unix_signal(gpointer ud) {
+    CliSignalWatcher *sw = (CliSignalWatcher *)ud;
+    g_atomic_int_set(&sw->received, TRUE);
+    gum_qjs_vm_quit(sw->vm);
+    gum_qjs_vm_interrupt(sw->vm);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer cli_signal_thread(gpointer ud) {
+    CliSignalWatcher *sw = (CliSignalWatcher *)ud;
+    g_main_context_push_thread_default(sw->ctx);
+    while (!g_atomic_int_get(&sw->stop))
+        g_main_context_iteration(sw->ctx, TRUE);
+    g_main_context_pop_thread_default(sw->ctx);
+    return NULL;
+}
+
+static void cli_signal_watcher_start(CliSignalWatcher *sw, GumQjsVm *vm) {
+    memset(sw, 0, sizeof(*sw));
+    sw->vm = vm;
+    sw->ctx = g_main_context_new();
+    /* Attach sources on main thread before JS runs so early signals are never missed. */
+    sw->sigint_src = g_unix_signal_source_new(SIGINT);
+    sw->sigterm_src = g_unix_signal_source_new(SIGTERM);
+    g_source_set_callback(sw->sigint_src, on_unix_signal, sw, NULL);
+    g_source_set_callback(sw->sigterm_src, on_unix_signal, sw, NULL);
+    g_source_attach(sw->sigint_src, sw->ctx);
+    g_source_attach(sw->sigterm_src, sw->ctx);
+    sw->thread = g_thread_new("gqjs-signal", cli_signal_thread, sw);
+}
+
+static void cli_signal_watcher_stop(CliSignalWatcher *sw) {
+    if (sw->thread != NULL) {
+        g_atomic_int_set(&sw->stop, TRUE);
+        g_main_context_wakeup(sw->ctx);
+        g_thread_join(sw->thread);
+        sw->thread = NULL;
+    }
+    if (sw->sigint_src != NULL) {
+        g_source_destroy(sw->sigint_src);
+        g_source_unref(sw->sigint_src);
+        sw->sigint_src = NULL;
+    }
+    if (sw->sigterm_src != NULL) {
+        g_source_destroy(sw->sigterm_src);
+        g_source_unref(sw->sigterm_src);
+        sw->sigterm_src = NULL;
+    }
+    g_clear_pointer(&sw->ctx, g_main_context_unref);
+}
+
+static void on_log(GumQjsLogLevel level, const gchar *text, gpointer ud) {
+    (void)ud;
+    FILE *out = (level == GUM_QJS_LOG_ERROR || level == GUM_QJS_LOG_WARNING)
+        ? stderr : stdout;
+    fprintf(out, "%s\n", text);
+    fflush(out);
+}
+
+static void on_error(const GumQjsErrorInfo *info, gpointer ud) {
+    int *error_count = (int *)ud;
+    const char *text = (info->stack != NULL && info->stack[0] != '\0')
+        ? info->stack : info->message;
+    fprintf(stderr, "%s\n", text != NULL ? text : "JavaScript error");
+    (*error_count)++;
+}
+
+static void print_usage(FILE *out) {
+    fprintf(out,
+            "Usage:\n"
+            "  gqjs [run] <script.js|script.qjs> [args...]\n"
+            "  gqjs eval \"<code>\" [--] [args...]\n"
+            "  gqjs compile <input.js> -o <output.qjs>\n"
+            "  gqjs --version | --help\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        print_usage(stderr);
+        return 2;
+    }
+
+    const char *mode = "run";
+    const char *target = NULL;
+    const char *out_path = NULL;
+    gboolean is_eval = FALSE;
+    gboolean is_compile = FALSE;
+    gboolean end_of_opts = FALSE;
+    int script_argc = 0;
+    const char * const *script_argv = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (i == 1 && (g_strcmp0(argv[i], "run") == 0 ||
+                       g_strcmp0(argv[i], "eval") == 0 ||
+                       g_strcmp0(argv[i], "compile") == 0)) {
+            mode = argv[i];
+            is_eval = (g_strcmp0(mode, "eval") == 0);
+            is_compile = (g_strcmp0(mode, "compile") == 0);
+        } else if (!end_of_opts && target == NULL &&
+                   (g_strcmp0(argv[i], "-h") == 0 || g_strcmp0(argv[i], "--help") == 0)) {
+            print_usage(stdout);
+            return 0;
+        } else if (!end_of_opts && target == NULL &&
+                   (g_strcmp0(argv[i], "-V") == 0 || g_strcmp0(argv[i], "--version") == 0)) {
+            fprintf(stdout, "gqjs %s\n", GQJS_VERSION);
+            return 0;
+        } else if (!end_of_opts && target == NULL &&
+                   g_strcmp0(argv[i], "--") == 0) {
+            end_of_opts = TRUE;
+        } else if (!end_of_opts && is_compile && g_strcmp0(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "gqjs: option '-o' requires an argument\n");
+                print_usage(stderr);
+                return 2;
+            }
+            out_path = argv[++i];
+        } else if (!end_of_opts && target == NULL && !is_eval &&
+                   argv[i][0] == '-' && argv[i][1] != '\0') {
+            fprintf(stderr, "gqjs: unknown option '%s'\n", argv[i]);
+            print_usage(stderr);
+            return 2;
+        } else if (target == NULL) {
+            target = argv[i];
+            if (!is_compile) {
+                int arg_start = i + 1;
+                if (is_eval && arg_start < argc &&
+                    g_strcmp0(argv[arg_start], "--") == 0) {
+                    arg_start++;
+                }
+                script_argc = argc - arg_start;
+                script_argv = (const char * const *)&argv[arg_start];
+                break;
+            }
+        } else {
+            fprintf(stderr, "gqjs: unexpected argument '%s'\n", argv[i]);
+            print_usage(stderr);
+            return 2;
+        }
+    }
+
+    if (target == NULL || (is_compile && out_path == NULL)) {
+        print_usage(stderr);
+        return 2;
+    }
+
+    GError *err = NULL;
+    GumQjsVm *vm = gum_qjs_vm_new(&err);
+    int rc = 0;
+
+    if (vm == NULL) {
+        fprintf(stderr, "gqjs: %s\n", err ? err->message : "failed to initialize VM");
+        g_clear_error(&err);
+        gum_deinit_embedded();
+        return 1;
+    }
+
+    if (is_compile) {
+        char *src = NULL;
+        if (!g_file_get_contents(target, &src, NULL, &err)) {
+            fprintf(stderr, "gqjs compile: %s\n", err ? err->message : "failed to read file");
+            rc = 1;
+            goto beach;
+        }
+        char *base = g_path_get_basename(target);
+        GBytes *bc = gum_qjs_vm_compile(vm, src, base, &err);
+        g_free(base);
+        g_free(src);
+        if (bc == NULL) {
+            fprintf(stderr, "gqjs compile: %s\n", err ? err->message : "compilation failed");
+            rc = 1;
+            goto beach;
+        }
+        gsize len = 0;
+        const char *data = (const char *)g_bytes_get_data(bc, &len);
+        if (!g_file_set_contents(out_path, data, (gssize)len, &err)) {
+            fprintf(stderr, "gqjs compile: %s\n", err ? err->message : "failed to write output");
+            rc = 1;
+        }
+        g_bytes_unref(bc);
+        goto beach;
+    }
+
+    int error_count = 0;
+    CliSignalWatcher sig_watcher = { 0 };
+    gum_qjs_vm_set_log_handler(vm, on_log, NULL, NULL);
+    gum_qjs_vm_set_error_handler(vm, on_error, &error_count, NULL);
+    gum_qjs_vm_set_args(vm, script_argc, script_argv);
+
+    /* Dedicated signal thread interrupts tight JS loops AND cleanly exits vm_run(). */
+    cli_signal_watcher_start(&sig_watcher, vm);
+
+    gboolean ok = is_eval
+        ? gum_qjs_vm_exec(vm, target, "eval", &err)
+        : gum_qjs_vm_dofile(vm, target, &err);
+
+    if (!ok) {
+        if (!g_atomic_int_get(&sig_watcher.received)) {
+            fprintf(stderr, "%s\n", err ? err->message : "execution failed");
+            error_count++;
+        }
+        g_clear_error(&err);
+    } else if (!g_atomic_int_get(&sig_watcher.received)) {
+        gum_qjs_vm_run(vm, TRUE);
+    }
+
+    cli_signal_watcher_stop(&sig_watcher);
+
+    gboolean has_exited = FALSE;
+    gint exit_code = gum_qjs_vm_get_exit_code(vm, &has_exited);
+    if (has_exited)
+        rc = exit_code;
+    else if (error_count > 0)
+        rc = (exit_code != 0) ? exit_code : 1;
+    else
+        rc = exit_code;
+
+beach:
+    gum_qjs_vm_close(vm);
+    g_clear_error(&err);
+    gum_deinit_embedded();
+    return rc;
+}
