@@ -456,8 +456,8 @@ if ('SocketListener' in globalThis) {
   };
 
   const _acceptListener = SocketListener.prototype._accept;
-  SocketListener.prototype.accept = function () {
-    return promisify(_acceptListener, this);
+  SocketListener.prototype.accept = function (options) {
+    return promisifyCancelable(_acceptListener, this, options, null);
   };
 }
 
@@ -465,6 +465,41 @@ if ('SocketConnection' in globalThis) {
   const _setNoDelay = SocketConnection.prototype._setNoDelay;
   SocketConnection.prototype.setNoDelay = function (noDelay = true) {
     return promisify(_setNoDelay, this, noDelay);
+  };
+}
+
+if ('DatagramSocket' in globalThis) {
+  const _closeDatagram = DatagramSocket.prototype._close;
+  DatagramSocket.prototype.close = function () {
+    const sock = this;
+    return new Promise(resolve => {
+      _closeDatagram.call(sock, resolve);
+    });
+  };
+
+  const _sendDatagram = DatagramSocket.prototype._send;
+  DatagramSocket.prototype.send = function (data, targetOrHost, portOrOptions, maybeOptions) {
+    let host = null;
+    let port = 0;
+    let type = null;
+    let path = null;
+    let options = null;
+
+    if (targetOrHost !== null && typeof targetOrHost === 'object') {
+      ({ host = null, port = 0, type = null, path = null } = targetOrHost);
+      options = portOrOptions ?? null;
+    } else {
+      host = targetOrHost ?? null;
+      port = portOrOptions ?? 0;
+      options = maybeOptions ?? null;
+    }
+
+    return promisifyCancelable(_sendDatagram, this, options, null, data, host, port, type, path);
+  };
+
+  const _receiveDatagram = DatagramSocket.prototype._receive;
+  DatagramSocket.prototype.receive = function (maxSize = 65536, options = null) {
+    return promisifyCancelable(_receiveDatagram, this, options, null, maxSize);
   };
 }
 
@@ -480,8 +515,10 @@ if ('Socket' in globalThis) {
           type = null,
           path = null,
           backlog = 10,
+          tls = null,
         } = options;
-        return promisify(Socket._listen, Socket, family, host, port, type, path, backlog);
+        return promisifyCancelable(Socket._listen, Socket, options, null,
+          family, host, port, type, path, backlog, tls);
       },
     },
     connect: {
@@ -494,8 +531,29 @@ if ('Socket' in globalThis) {
           type = null,
           path = null,
           tls = false,
+          keepAlive = false,
         } = options;
-        return promisify(Socket._connect, Socket, family, host, port, type, path, tls);
+        return promisifyCancelable(Socket._connect, Socket, options, null,
+          family, host, port, type, path, tls, keepAlive);
+      },
+    },
+    bind: {
+      enumerable: true,
+      value: function (options = {}) {
+        const {
+          family = null,
+          host = null,
+          port = 0,
+          type = null,
+          path = null,
+          reuseAddress = true,
+          broadcast = false,
+          multicastLoopback = true,
+          multicastTtl = 1,
+        } = options;
+        return promisifyCancelable(Socket._bind, Socket, options, null,
+          family, host, port, type, path,
+          reuseAddress, broadcast, multicastLoopback, multicastTtl);
       },
     },
   });

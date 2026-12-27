@@ -197,6 +197,8 @@ bindings_io_sources = files(
   'bindings/io/gumquickfilemonitor.c',
   'bindings/io/gumquickstream.c',
   'bindings/io/gumquicksocket.c',
+  'bindings/io/gumquicktls.c',
+  'bindings/io/gumquickdatagram.c',
 )
 
 bindings_dbus_sources = files(

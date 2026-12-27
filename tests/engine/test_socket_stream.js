@@ -261,6 +261,193 @@
     await T.rejects(() => Socket.connect({ family: 'unix' }));
   });
 
+  T.test('SocketConnection metadata/options & per-operation AbortSignal/timeout isolation', async () => {
+    const listener = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+
+    /* Cancelling one accept() via timeout must NOT poison the listener for subsequent accept() */
+    const accTimeoutErr = await T.rejects(() => listener.accept({ timeout: 25 }));
+    T.ok(accTimeoutErr instanceof Error && accTimeoutErr.name === 'TimeoutError');
+
+    /* Cancelling accept() via AbortController */
+    const accAc = new AbortController();
+    setTimeout(() => accAc.abort('cancel-accept'), 20);
+    const accAbortErr = await T.rejects(() => listener.accept({ signal: accAc.signal }));
+    T.eq(accAbortErr, 'cancel-accept');
+
+    /* Listener is still healthy and accepts the next real connection */
+    const accP = listener.accept();
+    const client = await Socket.connect({
+      family: 'ipv4',
+      host: '127.0.0.1',
+      port: listener.port,
+      keepAlive: true,
+    });
+    const server = await accP;
+
+    T.ok(client.fd >= 0);
+    T.eq(client.peerAddress.port, listener.port);
+    T.eq(client.peerAddress.ip, '127.0.0.1');
+    T.ok(client.localAddress.port > 0);
+    client.setKeepAlive(false);
+    client.setKeepAlive(true);
+    client.setTimeout(500);
+    client.setTimeout(0);
+
+    /* Single read() timeout must NOT poison the InputStream for subsequent reads */
+    const readTimeoutErr = await T.rejects(() => server.input.read(64, { timeout: 25 }));
+    T.ok(readTimeoutErr instanceof Error && readTimeoutErr.name === 'TimeoutError');
+
+    /* Stream still delivers data cleanly after a timed-out read */
+    await client.output.writeAll([1, 2, 3, 4]);
+    const got = await server.input.readAll(4, { timeout: 1000 });
+    T.bufEq(got, [1, 2, 3, 4]);
+
+    /* readAll() aborted mid-stream preserves partialData on DOMException */
+    await client.output.writeAll([0xde, 0xad]);
+    const partialErr = await T.rejects(() => server.input.readAll(10, { timeout: 40 }));
+    T.ok(partialErr instanceof Error && partialErr.name === 'TimeoutError');
+    T.bufEq(partialErr.partialData, [0xde, 0xad]);
+
+    /* Pre-aborted connect & write reject immediately with signal.reason */
+    const preErr = await T.rejects(() => Socket.connect({
+      family: 'ipv4', host: '127.0.0.1', port: listener.port, signal: AbortSignal.abort('no-conn'),
+    }));
+    T.eq(preErr, 'no-conn');
+
+    await client.close();
+    await server.close();
+    await listener.close();
+  });
+
+  T.test('UDP & Unix DatagramSocket: send/receive, options, AbortSignal/timeout & close', async () => {
+    T.throws(() => new DatagramSocket(), /Socket\.bind/i);
+
+    const a = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0, broadcast: true, multicastTtl: 2 });
+    const b = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    T.ok(a.port > 0 && b.port > 0 && a.fd >= 0);
+    T.eq(a.localAddress.ip, '127.0.0.1');
+    T.eq(a.localAddress.port, a.port);
+    T.eq(a.path, null);
+
+    a.setBroadcast(false);
+    a.setMulticastTtl(1);
+    a.setMulticastLoopback(true);
+
+    /* Object target form + Uint8Array payload */
+    const rxP = b.receive(1024, { timeout: 1000 });
+    const sent = await a.send(new Uint8Array([0x11, 0x22, 0x33, 0x44]), { host: '127.0.0.1', port: b.port });
+    T.eq(sent, 4);
+    const pkt = await rxP;
+    T.bufEq(pkt.data, [0x11, 0x22, 0x33, 0x44]);
+    T.eq(pkt.address.ip, '127.0.0.1');
+    T.eq(pkt.address.port, a.port);
+
+    /* Positional (data, host, port) form + string payload */
+    const rxP2 = a.receive(1024, { timeout: 1000 });
+    const sent2 = await b.send('hello-udp', '127.0.0.1', a.port);
+    T.eq(sent2, 9);
+    const pkt2 = await rxP2;
+    T.eq(new TextDecoder().decode(pkt2.data), 'hello-udp');
+    T.eq(pkt2.address.port, b.port);
+
+    /* receive() timeout & AbortController cancellation do NOT poison DatagramSocket */
+    const udpTimeout = await T.rejects(() => b.receive(128, { timeout: 25 }));
+    T.ok(udpTimeout instanceof Error && udpTimeout.name === 'TimeoutError');
+
+    const udpAc = new AbortController();
+    setTimeout(() => udpAc.abort('stop-udp'), 20);
+    const udpAborted = await T.rejects(() => b.receive(128, { signal: udpAc.signal }));
+    T.eq(udpAborted, 'stop-udp');
+
+    /* Socket still receives cleanly after cancelled receive() */
+    const rxP3 = b.receive(64, { timeout: 1000 });
+    await a.send('still-ok', '127.0.0.1', b.port);
+    const pkt3 = await rxP3;
+    T.eq(new TextDecoder().decode(pkt3.data), 'still-ok');
+
+    /* Closing socket cancels pending receive() */
+    const pendingRx = b.receive(64);
+    const rxCancelled = T.rejects(() => pendingRx, /cancelled/i);
+    await b.close();
+    await rxCancelled;
+    await a.close();
+
+    /* Unix domain datagram socket */
+    const uPathA = Path.join(workDir, 'dgram_a.sock');
+    const uPathB = Path.join(workDir, 'dgram_b.sock');
+    const ua = await Socket.bind({ family: 'unix', path: uPathA });
+    const ub = await Socket.bind({ family: 'unix', path: uPathB });
+    T.eq(ua.path, uPathA);
+    T.eq(ua.port, null);
+    const urxP = ub.receive(256, { timeout: 1000 });
+    await ua.send('unix-dgram', { path: uPathB });
+    const upkt = await urxP;
+    T.eq(new TextDecoder().decode(upkt.data), 'unix-dgram');
+    T.eq(upkt.address.path, uPathA);
+    await T.rejects(() => ua.send('bad', { host: '127.0.0.1', port: 1234 }), /path/i);
+    await ua.close();
+    await ub.close();
+  });
+
+  T.test('Socket TLS options validation & live GIO TLS handshake (when glib-networking present)', async () => {
+    T.eq(typeof Socket.tlsSupported, 'boolean');
+
+    /* Option validation errors work regardless of glib-networking */
+    await T.rejects(() => Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0, tls: true }), /cert/i);
+    await T.rejects(() => Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0, tls: {} }), /cert/i);
+    await T.rejects(() => Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0, tls: { cert: 'a', certFile: 'b' } }), /both/i);
+    await T.rejects(() => Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0, tls: { cert: 'a', authMode: 'bogus' } }), /authMode/i);
+    await T.rejects(() => Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: 1, tls: 123 }), /boolean or object/i);
+    await T.rejects(() => Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: 1, tls: { rejectUnauthorized: 'nope' } }), /boolean/i);
+    await T.rejects(() => Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: 1, tls: { key: 'orphan-key' } }), /requires tls\.cert/i);
+
+    if (Socket.tlsSupported) {
+      const certFile = Path.join(workDir, 'srv.crt');
+      const keyFile = Path.join(workDir, 'srv.key');
+      const gen = await Subprocess.exec([
+        'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', keyFile, '-out', certFile, '-days', '1',
+        '-subj', '/CN=localhost',
+      ]);
+      T.eq(gen.exitCode, 0);
+
+      const tlsListener = await Socket.listen({
+        family: 'ipv4', host: '127.0.0.1', port: 0,
+        tls: { certFile, keyFile },
+      });
+
+      /* 1. Client with matching caFile succeeds */
+      const acc1 = tlsListener.accept({ timeout: 5000 });
+      const cli1 = await Socket.connect({
+        family: 'ipv4', host: '127.0.0.1', port: tlsListener.port,
+        tls: { caFile: certFile, serverName: 'localhost' },
+        timeout: 5000,
+      });
+      const srv1 = await acc1;
+      const [w1, r1] = await Promise.all([
+        cli1.output.writeAll(new TextEncoder().encode('tls-ok')),
+        srv1.input.readAll(6),
+      ]);
+      T.eq(w1, 6);
+      T.eq(new TextDecoder().decode(r1), 'tls-ok');
+      await cli1.close();
+      await srv1.close();
+
+      /* 2. Client with rejectUnauthorized: false succeeds */
+      const acc2 = tlsListener.accept({ timeout: 5000 });
+      const cli2 = await Socket.connect({
+        family: 'ipv4', host: '127.0.0.1', port: tlsListener.port,
+        tls: { rejectUnauthorized: false },
+        timeout: 5000,
+      });
+      const srv2 = await acc2;
+      await cli2.close();
+      await srv2.close();
+
+      await tlsListener.close();
+    }
+  });
+
   try {
     await T.run('test_socket_stream');
   } finally {
