@@ -636,26 +636,26 @@ gum_quick_vm_create_class (GumQuickVm * self,
 
 void
 gum_quick_vm_create_subclass (GumQuickVm * self,
-                            const JSClassDef * def,
-                            JSClassID parent_class,
-                            JSValue parent_proto,
-                            JSClassID * out_class_id,
-                            JSValue * out_proto)
+                              const JSClassDef * def,
+                              JSClassID parent_class,
+                              JSValueConst parent_proto,
+                              JSClassID * out_class_id,
+                              JSValue * out_proto)
 {
   GumQuickCore * core;
 
   g_return_if_fail (GUM_IS_QUICK_VM (self) && _gum_quick_vm_is_live_in_scope (self));
   core = &self->core;
-  _gum_quick_create_subclass (core->ctx, def, parent_class, parent_proto,
-      core, out_class_id, out_proto);
+  _gum_quick_create_subclass (core->ctx, def, parent_class,
+      (JSValue) parent_proto, core, out_class_id, out_proto);
 }
 
 void
 gum_quick_vm_define_funcs (GumQuickVm * self,
-                         JSValue target,
-                         const GumQuickFuncDef * funcs,
-                         gpointer user_data,
-                         GDestroyNotify destroy)
+                           JSValueConst target,
+                           const GumQuickFuncDef * funcs,
+                           gpointer user_data,
+                           GDestroyNotify destroy)
 {
   GumQuickCore * core;
 
@@ -667,17 +667,17 @@ gum_quick_vm_define_funcs (GumQuickVm * self,
     return;
   }
   core = &self->core;
-  gum_quick_vm_define_funcs_locked (self, core->ctx, target, funcs, user_data,
-      destroy);
+  gum_quick_vm_define_funcs_locked (self, core->ctx, (JSValue) target, funcs,
+      user_data, destroy);
 }
 
 JSValue
 gum_quick_vm_new_constructor (GumQuickVm * self,
-                            const gchar * name,
-                            GumQuickFunc ctor,
-                            gint length,
-                            JSValue proto,
-                            gpointer user_data)
+                              const gchar * name,
+                              GumQuickFunc ctor,
+                              gint length,
+                              JSValueConst proto,
+                              gpointer user_data)
 {
   GumQuickCore * core;
   JSContext * ctx;
@@ -702,7 +702,7 @@ gum_quick_vm_new_constructor (GumQuickVm * self,
 
   JS_SetOpaque (fn, e);
   JS_SetConstructorBit (ctx, fn, true);
-  JS_SetConstructor (ctx, fn, proto);
+  JS_SetConstructor (ctx, fn, (JSValue) proto);
   {
     JSValue name_val = JS_NewString (ctx, name);
     if (JS_IsException (name_val) ||
@@ -1671,12 +1671,20 @@ gum_quick_instantiate_native_module (GumQuickVm * self,
                                      JSContext * ctx,
                                      const gchar * canon_path,
                                      const GumQuickModuleDef * def,
+                                     gboolean * out_fresh,
+                                     GumQuickBindingEntry ** out_binding,
                                      GError ** error)
 {
   JSValue * existing;
   JSValue exports;
   gpointer user_data = NULL;
   GError * init_err = NULL;
+  GumQuickBindingEntry * added_binding = NULL;
+
+  if (out_fresh != NULL)
+    *out_fresh = FALSE;
+  if (out_binding != NULL)
+    *out_binding = NULL;
 
   existing = g_hash_table_lookup (self->native_module_exports, canon_path);
   if (existing != NULL)
@@ -1718,16 +1726,16 @@ gum_quick_instantiate_native_module (GumQuickVm * self,
   if (def->flush != NULL || def->dispose != NULL ||
       def->finalize != NULL || def->has_pending_activity != NULL)
   {
-    GumQuickBindingEntry * entry = g_new0 (GumQuickBindingEntry, 1);
-    entry->def.name = def->name;
-    entry->def.flush = def->flush;
-    entry->def.dispose = def->dispose;
-    entry->def.finalize = def->finalize;
-    entry->def.has_pending_activity = def->has_pending_activity;
-    entry->user_data = user_data;
+    added_binding = g_new0 (GumQuickBindingEntry, 1);
+    added_binding->def.name = def->name;
+    added_binding->def.flush = def->flush;
+    added_binding->def.dispose = def->dispose;
+    added_binding->def.finalize = def->finalize;
+    added_binding->def.has_pending_activity = def->has_pending_activity;
+    added_binding->user_data = user_data;
 
     g_mutex_lock (&self->state_mutex);
-    g_ptr_array_add (self->bindings, entry);
+    g_ptr_array_add (self->bindings, added_binding);
     g_mutex_unlock (&self->state_mutex);
   }
 
@@ -1743,7 +1751,52 @@ gum_quick_instantiate_native_module (GumQuickVm * self,
     }
   }
 
+  if (out_fresh != NULL)
+    *out_fresh = TRUE;
+  if (out_binding != NULL)
+    *out_binding = added_binding;
+
   return exports;
+}
+
+static void
+gum_quick_rollback_native_module (GumQuickVm * self,
+                                  JSContext * ctx,
+                                  const gchar * canon_path,
+                                  const GumQuickModuleDef * def,
+                                  GumQuickBindingEntry * binding)
+{
+  JSValue * stored = g_hash_table_lookup (self->native_module_exports,
+      canon_path);
+  if (stored != NULL)
+  {
+    JS_FreeValue (ctx, *stored);
+    g_slice_free (JSValue, stored);
+    g_hash_table_remove (self->native_module_exports, canon_path);
+  }
+
+  {
+    const gchar * alias_target = g_hash_table_lookup (
+        self->native_module_aliases, def->name);
+    if (alias_target != NULL && g_strcmp0 (alias_target, canon_path) == 0)
+      g_hash_table_remove (self->native_module_aliases, def->name);
+  }
+
+  if (binding != NULL)
+  {
+    gboolean removed;
+    g_mutex_lock (&self->state_mutex);
+    removed = g_ptr_array_remove (self->bindings, binding);
+    g_mutex_unlock (&self->state_mutex);
+    if (removed)
+    {
+      if (binding->def.flush != NULL)
+        binding->def.flush (self, ctx, binding->user_data);
+      if (binding->def.dispose != NULL)
+        binding->def.dispose (self, ctx, binding->user_data);
+      _gum_quick_binding_entry_free (binding);
+    }
+  }
 }
 
 static int
@@ -1754,6 +1807,8 @@ gum_quick_native_module_js_init (JSContext * ctx,
   GumQuickVm * vm = (core != NULL) ? core->vm : NULL;
   GumQuickNativeReg * reg;
   GError * err = NULL;
+  gboolean fresh = FALSE;
+  GumQuickBindingEntry * binding = NULL;
   JSValue exports;
 
   if (vm == NULL)
@@ -1770,7 +1825,7 @@ gum_quick_native_module_js_init (JSContext * ctx,
   }
 
   exports = gum_quick_instantiate_native_module (vm, ctx, reg->canon_path,
-      reg->def, &err);
+      reg->def, &fresh, &binding, &err);
   if (JS_IsException (exports))
   {
     if (!JS_HasException (ctx))
@@ -1791,23 +1846,29 @@ gum_quick_native_module_js_init (JSContext * ctx,
 
       prop = JS_GetPropertyStr (ctx, exports, *p);
       if (JS_IsException (prop))
-      {
-        JS_FreeValue (ctx, exports);
-        return -1;
-      }
+        goto export_fail;
 
       if (JS_SetModuleExport (ctx, m, *p, prop) < 0)
-      {
-        JS_FreeValue (ctx, exports);
-        return -1;
-      }
+        goto export_fail;
     }
   }
 
   if (JS_SetModuleExport (ctx, m, "default", exports) < 0)
+  {
+    if (fresh)
+      gum_quick_rollback_native_module (vm, ctx, reg->canon_path, reg->def,
+          binding);
     return -1;
+  }
 
   return 0;
+
+export_fail:
+  JS_FreeValue (ctx, exports);
+  if (fresh)
+    gum_quick_rollback_native_module (vm, ctx, reg->canon_path, reg->def,
+        binding);
+  return -1;
 }
 
 gchar *
@@ -1939,6 +2000,59 @@ gum_quick_vm_set_native_module_policy (GumQuickVm * self,
   g_mutex_unlock (&self->state_mutex);
 }
 
+static gchar *
+gum_quick_canonicalize_dir_with_parents (const gchar * dir_path)
+{
+  gchar * canon = gum_quick_canonicalize_existing_path (dir_path);
+  gchar * abs_path;
+  gchar * cur;
+  GPtrArray * tail_parts;
+
+  if (canon != NULL)
+    return canon;
+
+  /* Resolve symlinked ancestors even when the leaf allowlist directory does not yet exist. */
+  abs_path = g_canonicalize_filename (dir_path, NULL);
+  cur = g_strdup (abs_path);
+  tail_parts = g_ptr_array_new_with_free_func (g_free);
+
+  while (cur != NULL && cur[0] != '\0' && g_strcmp0 (cur, "/") != 0)
+  {
+    gchar * resolved = gum_quick_canonicalize_existing_path (cur);
+    if (resolved != NULL)
+    {
+      GString * out = g_string_new (resolved);
+      g_free (resolved);
+      for (gint i = (gint) tail_parts->len - 1; i >= 0; i--)
+      {
+        if (out->len == 0 || out->str[out->len - 1] != '/')
+          g_string_append_c (out, '/');
+        g_string_append (out, g_ptr_array_index (tail_parts, (guint) i));
+      }
+      g_ptr_array_unref (tail_parts);
+      g_free (cur);
+      g_free (abs_path);
+      return g_string_free (out, FALSE);
+    }
+
+    g_ptr_array_add (tail_parts, g_path_get_basename (cur));
+    {
+      gchar * parent = g_path_get_dirname (cur);
+      if (g_strcmp0 (parent, cur) == 0)
+      {
+        g_free (parent);
+        break;
+      }
+      g_free (cur);
+      cur = parent;
+    }
+  }
+
+  g_ptr_array_unref (tail_parts);
+  g_free (cur);
+  return abs_path;
+}
+
 void
 gum_quick_vm_add_native_module_dir (GumQuickVm * self,
                                     const gchar * dir_path)
@@ -1949,9 +2063,7 @@ gum_quick_vm_add_native_module_dir (GumQuickVm * self,
   if (dir_path == NULL || dir_path[0] == '\0')
     return;
 
-  canon = gum_quick_canonicalize_existing_path (dir_path);
-  if (canon == NULL)
-    canon = g_canonicalize_filename (dir_path, NULL);
+  canon = gum_quick_canonicalize_dir_with_parents (dir_path);
 
   g_mutex_lock (&self->state_mutex);
   gboolean dup = FALSE;
@@ -2021,7 +2133,7 @@ gum_quick_vm_do_load_native_module (GumQuickVm * self,
   _gum_quick_scope_enter (&scope, core);
 
   exports = gum_quick_instantiate_native_module (self, core->ctx, canon, def,
-      &op->error);
+      NULL, NULL, &op->error);
   if (JS_IsException (exports))
   {
     if (JS_HasException (core->ctx))

@@ -227,6 +227,17 @@ _gum_quick_stream_init (GumQuickStream * self,
   JS_DefinePropertyValueStr (ctx, ns, gumjs_unix_output_stream_def.class_name,
       ctor, JS_PROP_C_W_E);
 
+  {
+    JSValue sym_in = JS_NewSymbol (ctx, "gumqjs.cachedInput", false);
+    JSValue sym_out = JS_NewSymbol (ctx, "gumqjs.cachedOutput", false);
+    self->cached_input_atom = !JS_IsException (sym_in)
+        ? JS_ValueToAtom (ctx, sym_in) : JS_ATOM_NULL;
+    self->cached_output_atom = !JS_IsException (sym_out)
+        ? JS_ValueToAtom (ctx, sym_out) : JS_ATOM_NULL;
+    JS_FreeValue (ctx, sym_in);
+    JS_FreeValue (ctx, sym_out);
+  }
+
   _gum_quick_object_manager_init (&self->objects, self, core);
 }
 
@@ -242,6 +253,17 @@ _gum_quick_stream_dispose (GumQuickStream * self)
   JSContext * ctx = self->core->ctx;
 
   _gum_quick_object_manager_free (&self->objects);
+
+  if (self->cached_input_atom != JS_ATOM_NULL)
+  {
+    JS_FreeAtom (ctx, self->cached_input_atom);
+    self->cached_input_atom = JS_ATOM_NULL;
+  }
+  if (self->cached_output_atom != JS_ATOM_NULL)
+  {
+    JS_FreeAtom (ctx, self->cached_output_atom);
+    self->cached_output_atom = JS_ATOM_NULL;
+  }
 
   JS_FreeValue (ctx, self->io_stream_proto);
 }
@@ -335,12 +357,15 @@ gum_quick_io_stream_get_substream (JSContext * ctx,
     return JS_EXCEPTION;
 
   cache_atom = is_output
-      ? GUM_QUICK_CORE_ATOM (core, cachedOutput)
-      : GUM_QUICK_CORE_ATOM (core, cachedInput);
+      ? parent->cached_output_atom
+      : parent->cached_input_atom;
 
-  wrapper = JS_GetProperty (ctx, this_val, cache_atom);
-  if (JS_IsException (wrapper) || !JS_IsUndefined (wrapper))
-    return wrapper;
+  if (cache_atom != JS_ATOM_NULL)
+  {
+    wrapper = JS_GetProperty (ctx, this_val, cache_atom);
+    if (JS_IsException (wrapper) || !JS_IsUndefined (wrapper))
+      return wrapper;
+  }
 
   handle = is_output
       ? (gpointer) g_io_stream_get_output_stream (self->handle)
@@ -360,8 +385,11 @@ gum_quick_io_stream_get_substream (JSContext * ctx,
   _gum_quick_object_manager_add (&parent->objects, ctx, wrapper,
       g_object_ref (handle));
 
-  JS_DefinePropertyValue (ctx, this_val, cache_atom,
-      JS_DupValue (ctx, wrapper), 0);
+  if (cache_atom != JS_ATOM_NULL)
+  {
+    JS_DefinePropertyValue (ctx, this_val, cache_atom,
+        JS_DupValue (ctx, wrapper), 0);
+  }
 
   return wrapper;
 }

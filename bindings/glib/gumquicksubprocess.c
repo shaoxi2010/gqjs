@@ -248,6 +248,208 @@ parse_stdio_mode (JSContext * ctx,
 }
 
 static gboolean
+apply_launcher_stdio (JSContext * ctx,
+                      JSValueConst opts_val,
+                      gboolean allow_stdio,
+                      GSubprocessFlags * flags,
+                      GBytes ** out_stdin_bytes)
+{
+  if (allow_stdio)
+  {
+    gchar * in_mode = NULL, * out_mode = NULL, * err_mode = NULL;
+
+    if (!parse_stdio_mode (ctx, opts_val, "stdin", "null", FALSE, &in_mode) ||
+        !parse_stdio_mode (ctx, opts_val, "stdout", "inherit", FALSE, &out_mode) ||
+        !parse_stdio_mode (ctx, opts_val, "stderr", "inherit", TRUE, &err_mode))
+    {
+      g_free (in_mode);
+      g_free (out_mode);
+      g_free (err_mode);
+      return FALSE;
+    }
+
+    if (strcmp (in_mode, "pipe") == 0)
+      *flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
+    else if (strcmp (in_mode, "inherit") == 0)
+      *flags |= G_SUBPROCESS_FLAGS_STDIN_INHERIT;
+
+    if (strcmp (out_mode, "pipe") == 0)
+      *flags |= G_SUBPROCESS_FLAGS_STDOUT_PIPE;
+    else if (strcmp (out_mode, "null") == 0)
+      *flags |= G_SUBPROCESS_FLAGS_STDOUT_SILENCE;
+
+    if (strcmp (err_mode, "pipe") == 0)
+      *flags |= G_SUBPROCESS_FLAGS_STDERR_PIPE;
+    else if (strcmp (err_mode, "null") == 0)
+      *flags |= G_SUBPROCESS_FLAGS_STDERR_SILENCE;
+    else if (strcmp (err_mode, "merge") == 0)
+      *flags |= G_SUBPROCESS_FLAGS_STDERR_MERGE;
+
+    g_free (in_mode);
+    g_free (out_mode);
+    g_free (err_mode);
+    return TRUE;
+  }
+
+  if (out_stdin_bytes == NULL)
+    return TRUE;
+
+  {
+    JSValue in_val = JS_GetPropertyStr (ctx, opts_val, "stdin");
+    if (JS_IsException (in_val))
+      return FALSE;
+
+    if (!JS_IsUndefined (in_val) && !JS_IsNull (in_val))
+    {
+      if (JS_IsString (in_val))
+      {
+        size_t slen = 0;
+        const char * s = JS_ToCStringLen (ctx, &slen, in_val);
+        JS_FreeValue (ctx, in_val);
+        if (s == NULL)
+          return FALSE;
+        *out_stdin_bytes = g_bytes_new (s, slen);
+        JS_FreeCString (ctx, s);
+      }
+      else if (_gum_quick_buffer_view_get (ctx, in_val, out_stdin_bytes))
+      {
+        JS_FreeValue (ctx, in_val);
+      }
+      else
+      {
+        JS_FreeValue (ctx, in_val);
+        if (!JS_HasException (ctx))
+        {
+          JS_ThrowTypeError (ctx,
+              "options.stdin must be a string, ArrayBuffer, or ArrayBufferView");
+        }
+        return FALSE;
+      }
+      *flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
+    }
+    else
+    {
+      JS_FreeValue (ctx, in_val);
+    }
+  }
+
+  return TRUE;
+}
+
+static gboolean
+apply_launcher_env (JSContext * ctx,
+                    JSValueConst opts_val,
+                    GSubprocessLauncher * launcher)
+{
+  JSValue clear_val, env_val;
+  JSPropertyEnum * props = NULL;
+  uint32_t prop_count = 0;
+
+  clear_val = JS_GetPropertyStr (ctx, opts_val, "clearEnv");
+  if (JS_IsException (clear_val))
+    return FALSE;
+  if (JS_ToBool (ctx, clear_val) > 0)
+  {
+    gchar * empty_env[] = { NULL };
+    g_subprocess_launcher_set_environ (launcher, empty_env);
+  }
+  JS_FreeValue (ctx, clear_val);
+
+  env_val = JS_GetPropertyStr (ctx, opts_val, "env");
+  if (JS_IsException (env_val))
+    return FALSE;
+  if (JS_IsUndefined (env_val) || JS_IsNull (env_val))
+  {
+    JS_FreeValue (ctx, env_val);
+    return TRUE;
+  }
+
+  if (!JS_IsObject (env_val) || JS_IsArray (env_val) ||
+      JS_IsFunction (ctx, env_val))
+  {
+    JS_FreeValue (ctx, env_val);
+    JS_ThrowTypeError (ctx, "options.env must be a plain object");
+    return FALSE;
+  }
+
+  if (JS_GetOwnPropertyNames (ctx, &props, &prop_count, env_val,
+      JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+  {
+    JS_FreeValue (ctx, env_val);
+    return FALSE;
+  }
+
+  for (uint32_t i = 0; i < prop_count; i++)
+  {
+    JSValue key_val = JS_AtomToString (ctx, props[i].atom);
+    size_t key_len = 0;
+    const char * key = NULL;
+    JSValue val = JS_UNDEFINED;
+
+    if (!JS_IsException (key_val))
+      key = JS_ToCStringLen (ctx, &key_len, key_val);
+    JS_FreeValue (ctx, key_val);
+    if (key != NULL)
+      val = JS_GetProperty (ctx, env_val, props[i].atom);
+    if (key == NULL || JS_IsException (val))
+    {
+      if (key != NULL)
+        JS_FreeCString (ctx, key);
+      JS_FreeValue (ctx, val);
+      JS_FreePropertyEnum (ctx, props, prop_count);
+      JS_FreeValue (ctx, env_val);
+      return FALSE;
+    }
+    if (key_len == 0 || memchr (key, '\0', key_len) != NULL ||
+        memchr (key, '=', key_len) != NULL)
+    {
+      JS_ThrowTypeError (ctx, "invalid environment variable name '%s'", key);
+      JS_FreeCString (ctx, key);
+      JS_FreeValue (ctx, val);
+      JS_FreePropertyEnum (ctx, props, prop_count);
+      JS_FreeValue (ctx, env_val);
+      return FALSE;
+    }
+    if (JS_IsNull (val) || JS_IsUndefined (val))
+    {
+      g_subprocess_launcher_unsetenv (launcher, key);
+    }
+    else
+    {
+      size_t vlen = 0;
+      const char * sval = JS_ToCStringLen (ctx, &vlen, val);
+      if (sval == NULL)
+      {
+        JS_FreeCString (ctx, key);
+        JS_FreeValue (ctx, val);
+        JS_FreePropertyEnum (ctx, props, prop_count);
+        JS_FreeValue (ctx, env_val);
+        return FALSE;
+      }
+      if (memchr (sval, '\0', vlen) != NULL)
+      {
+        JS_FreeCString (ctx, sval);
+        JS_FreeCString (ctx, key);
+        JS_FreeValue (ctx, val);
+        JS_FreePropertyEnum (ctx, props, prop_count);
+        JS_FreeValue (ctx, env_val);
+        JS_ThrowTypeError (ctx,
+            "environment variable value must not contain NUL bytes");
+        return FALSE;
+      }
+      g_subprocess_launcher_setenv (launcher, key, sval, TRUE);
+      JS_FreeCString (ctx, sval);
+    }
+    JS_FreeCString (ctx, key);
+    JS_FreeValue (ctx, val);
+  }
+
+  JS_FreePropertyEnum (ctx, props, prop_count);
+  JS_FreeValue (ctx, env_val);
+  return TRUE;
+}
+
+static gboolean
 build_subprocess_launcher (JSContext * ctx,
                            JSValueConst opts_val,
                            GSubprocessFlags base_flags,
@@ -268,86 +470,15 @@ build_subprocess_launcher (JSContext * ctx,
       return FALSE;
     }
 
-    if (allow_stdio)
-    {
-      gchar * in_mode = NULL, * out_mode = NULL, * err_mode = NULL;
-      if (!parse_stdio_mode (ctx, opts_val, "stdin", "null", FALSE, &in_mode) ||
-          !parse_stdio_mode (ctx, opts_val, "stdout", "inherit", FALSE, &out_mode) ||
-          !parse_stdio_mode (ctx, opts_val, "stderr", "inherit", TRUE, &err_mode))
-      {
-        g_free (in_mode);
-        g_free (out_mode);
-        g_free (err_mode);
-        return FALSE;
-      }
-
-      if (strcmp (in_mode, "pipe") == 0)
-        flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
-      else if (strcmp (in_mode, "inherit") == 0)
-        flags |= G_SUBPROCESS_FLAGS_STDIN_INHERIT;
-
-      if (strcmp (out_mode, "pipe") == 0)
-        flags |= G_SUBPROCESS_FLAGS_STDOUT_PIPE;
-      else if (strcmp (out_mode, "null") == 0)
-        flags |= G_SUBPROCESS_FLAGS_STDOUT_SILENCE;
-
-      if (strcmp (err_mode, "pipe") == 0)
-        flags |= G_SUBPROCESS_FLAGS_STDERR_PIPE;
-      else if (strcmp (err_mode, "null") == 0)
-        flags |= G_SUBPROCESS_FLAGS_STDERR_SILENCE;
-      else if (strcmp (err_mode, "merge") == 0)
-        flags |= G_SUBPROCESS_FLAGS_STDERR_MERGE;
-
-      g_free (in_mode);
-      g_free (out_mode);
-      g_free (err_mode);
-    }
-    else if (out_stdin_bytes != NULL)
-    {
-      JSValue in_val = JS_GetPropertyStr (ctx, opts_val, "stdin");
-      if (JS_IsException (in_val))
-        return FALSE;
-
-      if (!JS_IsUndefined (in_val) && !JS_IsNull (in_val))
-      {
-        if (JS_IsString (in_val))
-        {
-          size_t slen = 0;
-          const char * s = JS_ToCStringLen (ctx, &slen, in_val);
-          JS_FreeValue (ctx, in_val);
-          if (s == NULL)
-            return FALSE;
-          stdin_bytes = g_bytes_new (s, slen);
-          JS_FreeCString (ctx, s);
-        }
-        else if (_gum_quick_buffer_view_get (ctx, in_val, &stdin_bytes))
-        {
-          JS_FreeValue (ctx, in_val);
-        }
-        else
-        {
-          JS_FreeValue (ctx, in_val);
-          if (!JS_HasException (ctx))
-          {
-            JS_ThrowTypeError (ctx,
-                "options.stdin must be a string, ArrayBuffer, or ArrayBufferView");
-          }
-          return FALSE;
-        }
-        flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
-      }
-      else
-      {
-        JS_FreeValue (ctx, in_val);
-      }
-    }
+    if (!apply_launcher_stdio (ctx, opts_val, allow_stdio, &flags,
+        out_stdin_bytes != NULL ? &stdin_bytes : NULL))
+      return FALSE;
   }
 
   launcher = g_subprocess_launcher_new (flags);
 
   if (!JS_IsUndefined (opts_val) && !JS_IsNull (opts_val))
   {
-    /* cwd */
     JSValue cwd_val = JS_GetPropertyStr (ctx, opts_val, "cwd");
     if (JS_IsException (cwd_val))
       goto fail;
@@ -380,109 +511,8 @@ build_subprocess_launcher (JSContext * ctx,
       JS_FreeValue (ctx, cwd_val);
     }
 
-    /* clearEnv */
-    JSValue clear_val = JS_GetPropertyStr (ctx, opts_val, "clearEnv");
-    if (JS_IsException (clear_val))
+    if (!apply_launcher_env (ctx, opts_val, launcher))
       goto fail;
-    if (JS_ToBool (ctx, clear_val) > 0)
-    {
-      gchar * empty_env[] = { NULL };
-      g_subprocess_launcher_set_environ (launcher, empty_env);
-    }
-    JS_FreeValue (ctx, clear_val);
-
-    /* env */
-    JSValue env_val = JS_GetPropertyStr (ctx, opts_val, "env");
-    if (JS_IsException (env_val))
-      goto fail;
-    if (!JS_IsUndefined (env_val) && !JS_IsNull (env_val))
-    {
-      JSPropertyEnum * props = NULL;
-      uint32_t prop_count = 0;
-
-      if (!JS_IsObject (env_val) || JS_IsArray (env_val) ||
-          JS_IsFunction (ctx, env_val))
-      {
-        JS_FreeValue (ctx, env_val);
-        JS_ThrowTypeError (ctx, "options.env must be a plain object");
-        goto fail;
-      }
-
-      if (JS_GetOwnPropertyNames (ctx, &props, &prop_count, env_val,
-          JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
-      {
-        JS_FreeValue (ctx, env_val);
-        goto fail;
-      }
-
-      for (uint32_t i = 0; i < prop_count; i++)
-      {
-        JSValue key_val = JS_AtomToString (ctx, props[i].atom);
-        size_t key_len = 0;
-        const char * key = NULL;
-        JSValue val = JS_UNDEFINED;
-
-        if (!JS_IsException (key_val))
-          key = JS_ToCStringLen (ctx, &key_len, key_val);
-        JS_FreeValue (ctx, key_val);
-        if (key != NULL)
-          val = JS_GetProperty (ctx, env_val, props[i].atom);
-        if (key == NULL || JS_IsException (val))
-        {
-          if (key != NULL)
-            JS_FreeCString (ctx, key);
-          JS_FreeValue (ctx, val);
-          JS_FreePropertyEnum (ctx, props, prop_count);
-          JS_FreeValue (ctx, env_val);
-          goto fail;
-        }
-        if (key_len == 0 || memchr (key, '\0', key_len) != NULL ||
-            memchr (key, '=', key_len) != NULL)
-        {
-          JS_ThrowTypeError (ctx, "invalid environment variable name '%s'", key);
-          JS_FreeCString (ctx, key);
-          JS_FreeValue (ctx, val);
-          JS_FreePropertyEnum (ctx, props, prop_count);
-          JS_FreeValue (ctx, env_val);
-          goto fail;
-        }
-        if (JS_IsNull (val) || JS_IsUndefined (val))
-        {
-          g_subprocess_launcher_unsetenv (launcher, key);
-        }
-        else
-        {
-          size_t vlen = 0;
-          const char * sval = JS_ToCStringLen (ctx, &vlen, val);
-          if (sval == NULL)
-          {
-            JS_FreeCString (ctx, key);
-            JS_FreeValue (ctx, val);
-            JS_FreePropertyEnum (ctx, props, prop_count);
-            JS_FreeValue (ctx, env_val);
-            goto fail;
-          }
-          if (memchr (sval, '\0', vlen) != NULL)
-          {
-            JS_FreeCString (ctx, sval);
-            JS_FreeCString (ctx, key);
-            JS_FreeValue (ctx, val);
-            JS_FreePropertyEnum (ctx, props, prop_count);
-            JS_FreeValue (ctx, env_val);
-            JS_ThrowTypeError (ctx,
-                "environment variable value must not contain NUL bytes");
-            goto fail;
-          }
-          g_subprocess_launcher_setenv (launcher, key, sval, TRUE);
-          JS_FreeCString (ctx, sval);
-        }
-        JS_FreeCString (ctx, key);
-        JS_FreeValue (ctx, val);
-      }
-
-      JS_FreePropertyEnum (ctx, props, prop_count);
-    }
-    JS_FreeValue (ctx, env_val);
   }
 
   *out_launcher = launcher;

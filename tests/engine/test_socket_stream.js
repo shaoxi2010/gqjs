@@ -535,6 +535,20 @@
     T.throws(() => new UnixInputStream(NaN));
     const stdinWrap = new UnixInputStream(0, null);
     T.ok(!Object.getOwnPropertyNames(stdinWrap).includes('$r'));
+
+    /* IOStream caches substreams via private symbols (no $i / $o / $r string props) */
+    const srv = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const [peer, cli] = await Promise.all([
+      srv.accept({ timeout: 2000 }),
+      Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: srv.port, timeout: 2000 }),
+    ]);
+    T.eq(cli.input, cli.input);
+    T.eq(cli.output, cli.output);
+    const props = Object.getOwnPropertyNames(cli);
+    T.ok(!props.includes('$i') && !props.includes('$o') && !props.includes('$r'));
+    await cli.close();
+    await peer.close();
+    await srv.close();
   });
 
   try {

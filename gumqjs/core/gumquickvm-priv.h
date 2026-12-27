@@ -138,12 +138,6 @@ G_GNUC_INTERNAL gboolean _gum_quick_vm_run_sync (GumQuickVm * self,
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_entered (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_left (GumQuickVm * self);
 
-G_GNUC_INTERNAL gchar ** _gum_quick_vm_dup_args (GumQuickVm * self);
-G_GNUC_INTERNAL gchar * _gum_quick_vm_dup_script_path (GumQuickVm * self);
-G_GNUC_INTERNAL void _gum_quick_vm_set_exit_code (GumQuickVm * self, gint code);
-G_GNUC_INTERNAL void _gum_quick_vm_request_exit (GumQuickVm * self, gint code);
-G_GNUC_INTERNAL gboolean _gum_quick_vm_is_exit_requested (GumQuickVm * self);
-
 /* ── Internal hooks provided by gumquickeval.c ───────────────────────────── */
 
 G_GNUC_INTERNAL void _gum_quick_eval_register_classes (JSRuntime * rt,

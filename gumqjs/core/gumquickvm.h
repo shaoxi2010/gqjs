@@ -177,14 +177,14 @@ GUM_API gboolean gum_quick_vm_register_binding (GumQuickVm * self,
 GUM_API void gum_quick_vm_create_class (GumQuickVm * self, const JSClassDef * def,
     JSClassID * out_class_id, JSValue * out_proto);
 GUM_API void gum_quick_vm_create_subclass (GumQuickVm * self,
-    const JSClassDef * def, JSClassID parent_class, JSValue parent_proto,
+    const JSClassDef * def, JSClassID parent_class, JSValueConst parent_proto,
     JSClassID * out_class_id, JSValue * out_proto);
 /* Define GumQuickFuncDef methods onto an arbitrary JS object (e.g. class prototype). */
-GUM_API void gum_quick_vm_define_funcs (GumQuickVm * self, JSValue target,
+GUM_API void gum_quick_vm_define_funcs (GumQuickVm * self, JSValueConst target,
     const GumQuickFuncDef * funcs, gpointer user_data, GDestroyNotify destroy);
 /* Create a JS constructor backed by a GumQuickFunc (enforces `new`) and wire it to @proto. */
 GUM_API JSValue gum_quick_vm_new_constructor (GumQuickVm * self, const gchar * name,
-    GumQuickFunc ctor, gint length, JSValue proto, gpointer user_data);
+    GumQuickFunc ctor, gint length, JSValueConst proto, gpointer user_data);
 /* Allocate an instance of @class_id honoring ES6 subclass new.target.prototype. */
 GUM_API JSValue gum_quick_call_new_instance (GumQuickCall * call,
     JSClassID class_id);

@@ -7,7 +7,6 @@
 
 #include "gumquickglib.h"
 
-#include "gumquickvm-priv.h"
 #include "gumquickmacros.h"
 
 #include <errno.h>

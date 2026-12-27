@@ -76,8 +76,6 @@ struct _GumQuickCore
     JSAtom G_PASTE (atom_for_, id)
 
   GUM_DECLARE_ATOM (autoClose);
-  GUM_DECLARE_ATOM (cachedInput);
-  GUM_DECLARE_ATOM (cachedOutput);
   GUM_DECLARE_ATOM (ip);
   GUM_DECLARE_ATOM (length);
   GUM_DECLARE_ATOM (path);
@@ -135,6 +133,12 @@ G_GNUC_INTERNAL gboolean _gum_quick_scope_call_void (GumQuickScope * self,
 G_GNUC_INTERNAL void _gum_quick_scope_catch_and_emit (GumQuickScope * self);
 G_GNUC_INTERNAL void _gum_quick_scope_perform_pending_io (GumQuickScope * self);
 G_GNUC_INTERNAL void _gum_quick_scope_leave (GumQuickScope * self);
+
+G_GNUC_INTERNAL gchar ** _gum_quick_vm_dup_args (GumQuickVm * self);
+G_GNUC_INTERNAL gchar * _gum_quick_vm_dup_script_path (GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_vm_set_exit_code (GumQuickVm * self, gint code);
+G_GNUC_INTERNAL void _gum_quick_vm_request_exit (GumQuickVm * self, gint code);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_is_exit_requested (GumQuickVm * self);
 
 G_END_DECLS
 

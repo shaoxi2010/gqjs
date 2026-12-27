@@ -1418,8 +1418,6 @@ gum_quick_core_setup_atoms (GumQuickCore * self)
     GUM_QUICK_CORE_ATOM (self, id) = JS_NewAtom (ctx, name)
 
   GUM_SETUP_ATOM (autoClose);
-  GUM_SETUP_ATOM_NAMED (cachedInput, "$i");
-  GUM_SETUP_ATOM_NAMED (cachedOutput, "$o");
   GUM_SETUP_ATOM (ip);
   GUM_SETUP_ATOM (length);
   GUM_SETUP_ATOM (path);
@@ -1440,8 +1438,6 @@ gum_quick_core_teardown_atoms (GumQuickCore * self)
     GUM_QUICK_CORE_ATOM (self, id) = JS_ATOM_NULL
 
   GUM_TEARDOWN_ATOM (autoClose);
-  GUM_TEARDOWN_ATOM (cachedInput);
-  GUM_TEARDOWN_ATOM (cachedOutput);
   GUM_TEARDOWN_ATOM (ip);
   GUM_TEARDOWN_ATOM (length);
   GUM_TEARDOWN_ATOM (path);

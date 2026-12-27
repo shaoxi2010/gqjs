@@ -25,6 +25,8 @@ struct _GumQuickStream
   JSClassID output_stream_class;
   JSClassID native_input_stream_class;
   JSClassID native_output_stream_class;
+  JSAtom cached_input_atom;
+  JSAtom cached_output_atom;
 };
 
 G_GNUC_INTERNAL void _gum_quick_stream_init (GumQuickStream * self,
