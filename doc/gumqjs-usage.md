@@ -2,7 +2,7 @@
 
 本文档面向两类使用者：
 1. **CLI 独立脚本用户**：使用 `gqjs` 命令行执行、求值或预编译 JavaScript 脚本；
-2. **嵌入式 C/C++ 宿主开发者**：链接 `libgumqjs`，通过 **显式事件循环/线程绑定 + 统一 GumJS 原语（`GumQjsVm` / `GumQjsCall` / `GumQjsBindingDef`）** 将 QuickJS-NG + GLib/GIO + libffi 运行时嵌入到守护进程、HMI、GTK/Qt 应用或多线程工作池中。
+2. **嵌入式 C/C++ 宿主开发者**：链接 `libgumqjs`，通过 **显式事件循环/线程绑定 + 统一 GumJS 原语（`GumQjsVm` / `GumQjsCall` / `GumQjsBindingDef`）** 将 QuickJS-NG + GLib/GIO 运行时嵌入到守护进程、HMI、GTK/Qt 应用或多线程工作池中。
 
 ---
 
@@ -13,7 +13,6 @@
 | 依赖 | Meson `pkg-config` 名称 | 必需 | 用途 |
 | :--- | :--- | :---: | :--- |
 | GLib / GObject / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、异步 I/O、进程、D-Bus、文件监控、`GKeyFile`、`GMarkup` XML、`GVariant` |
-| libffi | `libffi` | 是 | `NativeFunction` / `SystemFunction` / `NativeCallback` |
 | SQLite3 | `sqlite3` | 否 | 可选启用 `SqliteDatabase` 与内存 VFS（`-DHAVE_SQLITE`） |
 | Python 3 + Meson | `meson >= 1.3.0`, `python3` | 构建期 | 编译预内置运行时字节码 `gumqjs-runtime.h` |
 
@@ -25,7 +24,7 @@
 meson setup build -Dbuild_tests=true
 meson compile -C build
 
-# 运行全部测试套件（engine / library / examples，共 20 项）
+# 运行全部测试套件（engine:12 + library:2 + examples:7，共 21 项）
 meson test -C build --print-errorlogs
 
 # 如需静态库构建（libgumqjs.a 已完整内嵌 quickjs-ng，无未解析符号）
@@ -78,7 +77,7 @@ gqjs --help
 - **日志与错误输出**：
   - `console.log()` / `console.info()` / `console.debug()` -> `stdout`
   - `console.warn()` / `console.error()` -> `stderr`
-  - 同步/异步未捕获异常与未处理 Promise 拒绝 -> 打印堆栈（支持 SourceMap 与 `#!` 行号保持）至 `stderr`，进程退出码为 `1`
+  - 同步/异步未捕获异常与未处理 Promise 拒绝 -> 打印堆栈（完整保留 `#!` 首行行号）至 `stderr`，进程退出码为 `1`
 - **退出码**：
   - 若脚本调用了 `Process.exit(code)`：立即干净停止当前 VM（不触发错误回调）并返回 `code`
   - 若脚本调用了 `Process.setExitCode(code)` 且正常结束：返回 `code`
@@ -100,16 +99,14 @@ gqjs --help
 
 **使用 `pkg-config`**：
 ```bash
-gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
+gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 ```
-*(若脚本需要通过 `Module.getGlobalExportByName()` 反向调用宿主可执行文件里的 C 符号，请加 `-Wl,--export-dynamic` / Meson `export_dynamic: true`。)*
 
 **在 Meson 项目中集成**：
 ```meson
 gumqjs_dep = dependency('gumqjs')
 executable('my_host', 'host.c',
   dependencies: [gumqjs_dep],
-  export_dynamic: true,
 )
 ```
 
@@ -205,11 +202,11 @@ gum_qjs_vm_register_module (vm, "HmiPanel", k_hal, &app, NULL);
 ```
 
 **`GumQjsCall` 常用原语速查**：
-- `gum_qjs_call_parse_args(call, fmt, ...)`：复用完整 GumJS 格式语法（`i/u/q/Q/z/Z/n/t/p/s/B/G/O/A/V/v/F/|`，含 `'G'`/`'G?'` 自动解析 `GVariant *`；解析出的字符串、`GBytes` 与 `GVariant` 在调用返回时自动释放，需跨调用保留请用 `gum_qjs_call_steal_bytes` / `steal_variant`）。
+- `gum_qjs_call_parse_args(call, fmt, ...)`：复用完整 GumJS 格式语法（`i/u/q/Q/z/Z/n/t/s/B/G/O/A/V/v/F/|`，含 `'G'`/`'G?'` 自动解析 `GVariant *`；解析出的字符串、`GBytes` 与 `GVariant` 在调用返回时自动释放，需跨调用保留请用 `gum_qjs_call_steal_bytes` / `steal_variant`）。
 - `gum_qjs_call_dup_callback(call, fn)`：包装生命周期安全的 `GumQjsCallback *`。
 - `gum_qjs_call_new_promise(call, &out_promise)`：创建 JS `Promise` 并自动保活事件循环；任意线程可调 `gum_qjs_promise_resolve` / `resolve_bytes` / `reject` / `reject_literal`；若未 settle 即释放最后引用，自动安全 reject 防挂死。
 - `gum_qjs_call_throw(call, fmt, ...)` / `gum_qjs_call_throw_error(call, &gerror)`：抛出 JS `Error`。
-- 返回值转换：`JS_NewInt32`/`JS_NewBool`/`JS_NewFloat64`/`JS_UNDEFINED`、以及 `gum_qjs_string_take_to_js`、`gum_qjs_bytes[_take]_to_js`、`gum_qjs_variant[_take]_to_js`、`gum_qjs_int64/uint64/pointer_to_js`。
+- 返回值转换：`JS_NewInt32`/`JS_NewBool`/`JS_NewFloat64`/`JS_NewBigInt64`/`JS_NewBigUint64`/`JS_UNDEFINED`，以及 `gum_qjs_string_take_to_js`、`gum_qjs_bytes[_take]_to_js`、`gum_qjs_variant[_take]_to_js`。
 
 ---
 
@@ -275,7 +272,7 @@ gum_qjs_vm_register_binding (vm, &k_channel_binding, &binding, &err);
 | `undefined` / `null` | `NULL`（容器内为 `mv` Nothing） | 顶层返回 `NULL` 且 `*error == NULL`；数组/对象成员保真 `null` |
 | `boolean` | `b` (`G_VARIANT_TYPE_BOOLEAN`) | 精确往返 |
 | `number` | `i` / `x` / `d` | 32 位精确整数转 `i`，53 位安全整数转 `x`，其余转 `d` |
-| `BigInt` / `Int64` / `UInt64` / `NativePointer` | `x` / `t` | 严格 64 位范围校验（拒绝溢出）；反向转换在 $\pm(2^{53}-1)$ 内返 `number`，超出返精确 `BigInt` |
+| `BigInt` | `x` / `t` | 严格 64 位范围校验（拒绝溢出）；反向转换在 $\pm(2^{53}-1)$ 内返 `number`，超出返精确 `BigInt` |
 | `string` | `s` (`G_VARIANT_TYPE_STRING`) | 严格 UTF-8 校验，且 `a{sv}` 字典键拒绝嵌入式 `\0` 字节 |
 | `ArrayBuffer` / `TypedArray` / `DataView` | `ay` (`G_VARIANT_TYPE_BYTESTRING`) | 往返拷贝为安全可写 `ArrayBuffer`；已分离（detached）缓冲区将报错拒绝 |
 | `Array` | `av` | 递归装箱/拆箱（内置 64 层深度防循环引用保护） |
@@ -288,4 +285,4 @@ gum_qjs_vm_register_binding (vm, &k_channel_binding, &binding, &err);
 1. **严格单线程亲和 + 自动跨线程路由**：无论哪种构造模式，所有 JS 执行都严格发生在 VM 绑定的 `owner_thread`（或后台 `"gum-js-loop"` 线程）上。当其他线程调用 `exec`/`eval`/`compile`/`call`/`call_async`/`register_*`/`promise_resolve`/`callback_unref`/`quit`/`close` 时，`GumQjsVm` 会自动安全路由或两阶段唤醒（即使在宿主线程正运行 `gum_qjs_vm_run()` 时从另一线程调用 `gum_qjs_vm_close()` 也能安全卸载退出，不产生死锁）；详见 [`examples/04_embed_multithread.c`](../examples/04_embed_multithread.c)。
 2. **`call_async` 回调投递线程**：跨线程发起 `gum_qjs_vm_call_async` 时，结果回调会派发回**发起调用时的线程默认 `GMainContext`**，调用线程需运行或迭代该上下文以接收结果。
 3. **进程级全局状态**：`Process.setenv` / `Process.chdir` 会修改整个进程状态，多线程多 VM 宿主应避免在脚本中随意修改。
-4. **原生 FFI 补充**：除 `GumQjsVm` 宿主扩展外，JS 侧仍可直接通过 `Module.load()` / `Module.getGlobalExportByName()` + `NativeFunction` / `NativeCallback` 零胶水调用 C 符号（见 [`examples/01_ffi_system_clib.js`](../examples/01_ffi_system_clib.js)、[`examples/02_ffi_custom_hal.js`](../examples/02_ffi_custom_hal.js)）。
+4. **类型安全的原生能力扩展**：所有面向硬件、驱动或业务 C 接口的扩展均通过 `GumQjsFuncDef`（模块函数表）或 `GumQjsBindingDef`（四阶段原生类）显式注册给目标 VM，避免向脚本暴露裸内存读写与任意符号调用（见 [`examples/03_embed_host_class.c`](../examples/03_embed_host_class.c) 与 [`examples/08_modular_daemon/main.c`](../examples/08_modular_daemon/main.c)）。

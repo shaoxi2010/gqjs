@@ -162,7 +162,7 @@ export async function exit(ctx) {
 | **裸 `setInterval` 崩溃归属** | 仅托管 `ctx.setInterval` 可精准归属熔断；插件若直接调裸 `setInterval` 抛错无法精准定位到子服务 | **全量精准归属**：每 VM 独立绑定 `gum_qjs_vm_set_error_handler()`，连插件里裸 `setInterval` 抛错也能精准计入该 VM 并自动熔断销毁 |
 | **`Process.exit()` 影响** | 在单 VM 中会触发退出当前整个 `gqjs` VM | **仅退出该子服务 VM**（由 `on_exit_sweep` 回收并记为 `failed`/`stopped`），绝不影响宿主和其他服务 |
 | **进程内事件与状态** | JS 内存 `Map` 与 `Set` | C 侧免锁 `GHashTable`（`GVariant`）+ 生命周期安全 `GumQjsCallback` 跨 VM 调用 |
-| **原生控制接口扩展** | 依赖 `Module.load` + `NativeFunction`（FFI）调 `.so` | 直接 `gum_qjs_vm_register_module()` / `GumQjsBindingDef` 零锁注入任意 C/C++ 控制接口与异步 `GumQjsPromise` |
+| **原生控制接口扩展** | 仅限内置 GLib/GIO 绑定，或经子进程/D-Bus 协同外部服务 | 直接 `gum_qjs_vm_register_module()` / `GumQjsBindingDef` 零锁注入任意 C/C++ 控制接口与异步 `GumQjsPromise` |
 | **`SIGTERM` 下 `async exit()`** | `gqjs` CLI 收到 `SIGTERM` 会主动 `gum_qjs_vm_quit()`，同步 `exit(ctx)` 立即执行，异步 `await` 会被截断（热重载/删文件/`StopService` 下仍完整等待异步 `exit`） | 宿主完全掌控 `GMainLoop`，`SIGTERM` 时**完整等待所有 `async exit(ctx)`**（带 1s 超时）后再安全退出 |
 | **适合场景** | 快速编写轻量 Linux 自动化/桌面/边缘脚本，不想维护 C 构建 | 需要暴露大量原生 C/C++ 控制接口、要求长期 7×24 运行零热更内存积累、或希望隔离半可信子服务插件 |
 
@@ -182,13 +182,13 @@ export async function exit(ctx) {
   - 进程内存在**超高频纯 JS 互调**（`ctx.emit` / `ctx.getMetrics` 直接传递 JS 对象引用，零序列化拷贝；多 VM 需走 `JSValue <-> GVariant` 编组）；
   - 子服务数量极多（如 30–50 个）且不常原地热更，需要把内存压到最低。
 - **偏好 `main.c`（单线程多 VM）的场景**：
-  - 需要频繁调用**原生 C/C++ 硬件控制接口**（直接原生函数绑定，零 `libffi` 蹦床开销，控制面不进 JS）；
+  - 需要频繁调用**原生 C/C++ 硬件控制接口**（直接通过 `GumQjsFuncDef` / `GumQjsBindingDef` 绑定，控制面不进 JS）；
   - **7×24 长期运行且高频热重载**（每次重载 `gum_qjs_vm_close()` 彻底释放旧 `JSRuntime`，内存曲线平稳不涨）；
   - 要求硬隔离全局作用域、裸定时器崩溃自动归属熔断，以及 `SIGTERM` 完整等待异步 `exit(ctx)`。
 
 > **架构天花板提醒**：两套实现均运行在单线程单进程中，能够完整隔离 JS/异步/初始化故障，但**无法拦截两类硬故障**：
 > 1. **同步死循环 / 长时间阻塞 C 调用**（会卡住共享事件循环）——此类服务应拆分到独立线程 VM（参见 [`examples/04_embed_multithread.c`](../04_embed_multithread.c)，支持 `gum_qjs_vm_interrupt()`/`terminate()` 强杀）；
-> 2. **高危 FFI 引发原生崩溃（`SIGSEGV`/`SIGABRT`）**——此类不可信模块应拆分为独立进程，交由 systemd 守护隔离。
+> 2. **宿主原生 C 扩展或底层驱动缺陷引发进程级崩溃（`SIGSEGV`/`SIGABRT`）**——此类高危模块应拆分为独立进程，交由 systemd 守护隔离。
 
 ---
 

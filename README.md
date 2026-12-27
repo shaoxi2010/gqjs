@@ -1,34 +1,34 @@
 # GumQJS (`gqjs`)
 
-轻量级 **QuickJS-NG + GLib / GIO + libffi** 嵌入式 JavaScript 运行时与 Linux 系统脚本引擎。
+轻量级 **QuickJS-NG + GLib / GIO** 嵌入式 JavaScript 运行时与 Linux 系统脚本引擎。
 
-`gqjs`（动态库 `libgumqjs`，命令行工具 `gqjs`）基于 **100% 未修改上游 `quickjs-ng v0.9.0`**，融合 GLib/GIO 异步事件循环与 libffi 原生调用能力：既可作为独立 CLI 直接编写系统自动化、D-Bus 服务、网络工具与原生 C 库封装脚本，也可作为嵌入式 C 库无缝接入守护进程、HMI、GTK/Qt 应用或多线程工作池。
+`gqjs`（动态库 `libgumqjs`，命令行工具 `gqjs`）基于 **100% 未修改上游 `quickjs-ng v0.9.0`**，融合 GLib/GIO 异步事件循环与类型安全的 C 宿主绑定原语：既可作为独立 CLI 直接编写系统自动化、D-Bus 服务与网络/运维脚本，也可作为嵌入式 C 库无缝接入守护进程、HMI、GTK/Qt 应用或多线程工作池。
 
 ---
 
 ## 为什么做 GumQJS？（设计动机与定位）
 
-在 Linux 系统脚本与 C/C++ 宿主嵌入场景里，现有方案往往各有一块明显短板：Node.js / Deno 体积与内存偏重、libuv 主循环难以寄生进已有 C 守护进程；GNOME 原生 GJS 绑定重型 SpiderMonkey 与全套桌面 GIR 生态；Lua 轻量却缺少现代异步 `Promise`/ESM 语法与开箱即用的 Linux 系统库；裸 QuickJS 又缺少异步取消树、对象安全卸载与 FFI 工程底座。
+在 Linux 系统脚本与 C/C++ 宿主嵌入场景里，现有方案往往各有一块明显短板：Node.js / Deno 体积与内存偏重、libuv 主循环难以寄生进已有 C 守护进程；GNOME 原生 GJS 绑定重型 SpiderMonkey 与全套桌面 GIR 生态；Lua 轻量却缺少现代异步 `Promise`/ESM 语法与开箱即用的 Linux 系统库；裸 QuickJS 又缺少异步取消树、对象安全卸载与 GLib 生态桥接。
 
 `gqjs` 将三块各自最成熟的技术栈以最小开销组合起来：
-- **GLib / GIO 生态**：直接复用 Linux 发行版与嵌入式设备普遍预装的 `GMainContext`/`GMainLoop`、`GDBus`、`GSubprocess`、`GFileMonitor`、`GSocket`/`TLS`、`GKeyFile` 与 `GVariant`——零第三方包、可零额外线程寄生在宿主现有主循环上。
-- **未修改上游 QuickJS-NG**：单库 ~1 MB、毫秒级冷启动、MB 级内存占用、支持 AOT `.qjs` 字节码与静态链接 `libgumqjs.a`，零补丁维护成本。
-- **GumJS 绑定与 FFI 骨架**：完整的四阶段生命周期（`init -> flush -> dispose -> finalize`）、`GCancellable` 异步取消排空、统一参数解析与 `libffi` 零胶水直调任意 C `.so`（含值结构体、`errno` 与 C 回调），并向外部 C 宿主开放完全一致的扩展原语。
+- **GLib / GIO 生态**：直接复用 Linux 发行版与嵌入式设备普遍预装的 `GMainContext`/`GMainLoop`、`GDBus`、`GSubprocess`、`GFileMonitor`、`GSocket`/`TLS`、`GKeyFile`、`GMarkup` XML 与 `GVariant`——零第三方包、可零额外线程寄生在宿主现有主循环上。
+- **未修改上游 QuickJS-NG**：单库 ~1.1 MB（`minsize` strip）、毫秒级冷启动、MB 级内存占用、支持 AOT `.qjs` 字节码与静态链接 `libgumqjs.a`，零补丁维护成本。
+- **GumJS 绑定与安全宿主骨架**：完整的四阶段生命周期（`init -> flush -> dispose -> finalize`）、`GCancellable` 异步取消排空、统一参数解析与 `GVariant <-> JS` 编组，并向外部 C 宿主开放完全一致的扩展原语（`GumQjsFuncDef` / `GumQjsBindingDef`）——彻底剥离裸指针与动态插桩包袱，让脚本在清晰安全的边界内与 C 宿主协作。
 
 | 维度 | Node.js / Deno | GNOME GJS | Lua / LuaJIT | **GumQJS (`gqjs`)** |
 | :--- | :---: | :---: | :---: | :---: |
-| 体积 / 内存 / 冷启动 | 重（几十~上百 MB） | 重（SpiderMonkey + GIR） | 极轻 | **极轻（~1 MB / 毫秒冷启动 / AOT 字节码）** |
+| 体积 / 内存 / 冷启动 | 重（几十~上百 MB） | 重（SpiderMonkey + GIR） | 极轻 | **极轻（~1.1 MB / 毫秒冷启动 / AOT 字节码）** |
 | Linux 原生能力（D-Bus / inotify / systemd / 管道） | 依赖第三方包 / C++ addon | 强（强绑桌面 GIR） | 几乎为零，需手写 C | **开箱即用，零第三方包** |
 | 嵌入 C/C++ 宿主 & 复用主循环 | 极难（独立 V8 + libuv） | 较重 | 易（缺现代异步栈） | **原生共享 `GMainLoop` / 多线程私有上下文** |
-| 直调任意 C `.so`（FFI + 回调） | 需编译原生 addon | 仅限带 `.gir` 的库 | LuaJIT FFI 强（缺异步） | **内置 libffi（值结构体/`errno`/C 回调全支持）** |
+| C/C++ 宿主扩展与类型安全 | 需编译原生 addon | 仅限带 `.gir` 的库 | C Stack API 手动管理 | **统一 `GumQjsFuncDef` + `GVariant` 编组 + 四阶段原生 C 类** |
 | 现代脚本工程体验 | 强（JS/TS） | 强（JS） | 弱（缺 Promise/ESM/JSON） | **ES2023+ / `async`/`await` / ESM / `#!` / `Cli.parse`** |
 
 ---
 
 ## 核心特性
 
-- **零补丁上游引擎**：内置未修改的 `quickjs-ng v0.9.0`（ES2023+、ES Modules、Top-Level `await`、`BigInt`、`Proxy`、`WeakRef`），所有适配收口在 `gumqjs/core/` 与 `gumqjs/runtime/`（见 [`gumqjs/quickjs/UPSTREAM.md`](gumqjs/quickjs/UPSTREAM.md)）。
-- **开箱即用的原生 FFI**：`Module`、`Memory`、`NativePointer`、`Int64`/`UInt64`、`NativeFunction`、`SystemFunction`（原子捕获 `errno`）、`NativeCallback`、`ArrayBuffer.wrap/unwrap`，无需编写 C 胶水即可调用系统 `.so` 或自定义 HAL。
+- **零补丁上游引擎**：内置未修改的 `quickjs-ng v0.9.0`（ES2023+、ES Modules、Top-Level `await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`），所有适配收口在 `gumqjs/core/` 与 `gumqjs/runtime/`（见 [`gumqjs/quickjs/UPSTREAM.md`](gumqjs/quickjs/UPSTREAM.md)）。
+- **纯净安全的运行时边界**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写或任意 `dlopen` 蹦床；64 位大整数与弱引用统一使用标准 ES2020 `BigInt` 与 ES2021 `WeakRef`/`FinalizationRegistry`，所有原生硬件或业务能力均由 C 宿主经类型安全边界显式授予。
 - **完整的 Linux 脚本化体验（零第三方依赖）**：
   - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，内置 `#!` 剥离并完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
   - **内置命令行解析器 `Cli.parse(spec)`**：短/长选项、`-vp` 组合、`-p8080`/`--k=v`、`--no-flag` 取反、`--` 透传、类型校验（`boolean`/`count`/`string`/`integer`/`number`）、`default`/`required`/`multiple`/`choices`、命名位置参数、子命令 + 别名、自动 `-h`/`--help` 与 `-V`/`--version`
@@ -60,7 +60,7 @@
 
 ### 1. 依赖与构建
 
-必需依赖：`glib-2.0 >= 2.66`、`gobject-2.0`、`gio-2.0`、`gio-unix-2.0`、`libffi`、`meson >= 1.3.0`、`python3`（可选：`sqlite3`、`dbus-run-session`）。
+必需依赖：`glib-2.0 >= 2.66`、`gobject-2.0`、`gio-2.0`、`gio-unix-2.0`、`meson >= 1.3.0`、`python3`（可选：`sqlite3`、`dbus-run-session`）。
 
 ```bash
 meson setup build -Dbuild_tests=true
@@ -85,7 +85,6 @@ gqjs --help
 gqjs eval "console.log(System.getHostName(), Process.getArgs())" -- --verbose
 
 # 运行 JS 示例脚本（run 可省略；脚本后的参数自动透传给 Process.getArgs()）
-gqjs examples/01_ffi_system_clib.js
 gqjs examples/05_linux_agent.js
 
 # 直接运行带 #!/usr/bin/env gqjs 的可执行脚本（如 examples/07_cli_tool.js）
@@ -100,12 +99,10 @@ gqjs run app.qjs --port 8080
 ### 3. JavaScript 脚本一瞥
 
 ```js
-// 直接调用系统 libm.so.6 + 异步执行子进程 + SQLite + 哈希
-const libm = Module.load('libm.so.6');
-const hypot = new NativeFunction(libm.getExportByName('hypot'), 'double', ['double', 'double']);
-
-const { stdout } = await Subprocess.exec(['uname', '-srm']);
-console.log(`OS: ${stdout.trim()} | host=${System.getHostName()} | hypot(3, 4) = ${hypot(3, 4)}`);
+// 异步执行子进程（带超时取消）+ 轻量 XML 解析 + SQLite + 哈希
+const { stdout } = await Subprocess.exec(['uname', '-srm'], { timeout: 2000 });
+const cfg = Xml.parse('<app version="1"><mode>edge</mode></app>');
+console.log(`OS: ${stdout.trim()} | host=${System.getHostName()} | mode=${Xml.textOf(Xml.find(cfg, 'mode'))}`);
 
 const db = SqliteDatabase.open(':memory:');
 db.exec("CREATE TABLE kv(k TEXT, v INT); INSERT INTO kv VALUES('fps', 60)");
@@ -159,7 +156,7 @@ int main(void) {
 编译运行（安装后，宿主仅需链接 `glib-2.0`/`gobject-2.0`/`gio-2.0`）：
 
 ```bash
-gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
+gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 ./host
 ```
 
@@ -169,8 +166,6 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 
 | 示例文件 | 展示的核心优势 |
 | :--- | :--- |
-| [`examples/01_ffi_system_clib.js`](examples/01_ffi_system_clib.js) | 零胶水直调系统 `libm`/`libc`、`SystemFunction` 捕获 `errno`、`NativeCallback` 传给 `qsort`、零拷贝 `ArrayBuffer.wrap` 与 `hexdump` |
-| [`examples/02_ffi_custom_hal.js`](examples/02_ffi_custom_hal.js) + [`02_custom_hal.c`](examples/02_custom_hal.c) | 封装自定义 C HAL `.so`：值返回结构体、零拷贝波形缓冲、C→JS 事件回调 |
 | [`examples/03_embed_host_class.c`](examples/03_embed_host_class.c) | C 宿主显式绑定 `GMainLoop` + 统一 `GumQjsFuncDef`（同步/回调/异步 Promise）+ **四阶段 `GumQjsBindingDef` 原生 C 类**（`new TelemetryChannel`）+ 字节码预编译热加载 |
 | [`examples/04_embed_multithread.c`](examples/04_embed_multithread.c) | **多线程并发独立 VM**：每工作线程私有 VM、`bind_current_thread` 线程移交、主线程跨线程 `call` / `call_async` / `promise_resolve` / `quit` |
 | [`examples/05_linux_agent.js`](examples/05_linux_agent.js) | 一站式 Linux 边缘代理：串联 `KeyFile`、`Fs.watch` 热重载、`File.replaceContents` 原子快照、`SqliteDatabase`、`Socket` Unix 域异步 RPC、`Subprocess.exec`、`Process.onSignal`、`Crypto`/`Base64`/`Fs.Dir` |
@@ -186,17 +181,16 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 .
 ├── gumqjs/
 │   ├── quickjs/          # 引擎底座：未修改上游 quickjs-ng v0.9.0（MIT，严禁打补丁）
-│   ├── core/             # 核心运行时：GumQjsVm 公开桥、调度/生命周期、共享 Value/Variant/Object/FFI/SourceMap
-│   └── runtime/          # 预编译内建 JS：Promise 薄包装、Cli.parse、sleep、console、hexdump、error-handler
+│   ├── core/             # 核心运行时：GumQjsVm 公开桥与直连生命周期、ESM/Shebang/字节码加载（gumquickesm）、调度器、共享 Value/Variant/Object
+│   └── runtime/          # 预编译内建 JS：Promise 薄包装、AbortController/AbortSignal、Cli.parse、sleep、console、error-handler
 ├── bindings/
-│   ├── native/           # 底层内存与动态库：Memory, Module
 │   ├── glib/             # 系统/进程/编解码/配置/子进程：gumquickglib(协调层) + process / signal / system / path / encoding(+Base64) / keyfile / xml / subprocess / checksum(+Crypto)
-│   ├── io/               # I/O 与网络（零依赖 bindings/glib/）：File, Fs (+ Fs.Dir & Fs.watch), Stream, Socket
+│   ├── io/               # I/O 与网络（零依赖 bindings/glib/）：File, Fs (+ Fs.Dir & Fs.watch), Stream, Socket (+ TLS & DatagramSocket)
 │   ├── dbus/             # D-Bus 通信：DBus, DBusConnection（GDBusConnection + 共享 gumquickvariant）
 │   └── storage/          # 可选存储：SqliteDatabase, SqliteStatement, GumMemoryVfs（HAVE_SQLITE）
 ├── tools/gqjs.c          # 独立 CLI（仅依赖公开 <gumqjs.h>，支持 run/eval/compile/shebang 与参数透传）
-├── examples/             # 8 组覆盖 FFI、C 类嵌入、多线程 VM、Linux 代理、D-Bus、JS/C 双宿主模块化守护进程与可执行 CLI 脚本的范例
-├── tests/                # engine（JS + CLI 端到端）与 library（C 宿主生命周期/多线程/4阶段绑定 + FFI）测试套
+├── examples/             # 6 组覆盖 C 类嵌入、多线程 VM、Linux 代理、D-Bus、JS/C 双宿主模块化守护进程与可执行 CLI 脚本的范例
+├── tests/                # engine（JS + CLI 端到端）与 library（C 宿主生命周期/多线程/4阶段绑定/互操作）测试套
 ├── doc/                  # 完整技术文档与 API 手册
 ├── LICENSE               # wxWindows Library Licence, Version 3.1（含 LGPL-2.0 全文与例外条款）
 └── NOTICE                # 上游来源、版权声明与第三方许可清单
@@ -207,11 +201,10 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 | 组件 | 核心作用 | 依赖与边界约束 |
 | :--- | :--- | :--- |
 | **`gumqjs/quickjs/`** | 提供纯标准 ES2023+ / ESM / Bytecode 执行引擎 | **100% 零补丁上游快照**（见 `UPSTREAM.md` 校验和），确保后续升级零冲突 |
-| **`gumqjs/core/`** | 1) `gumqjsvm.{h,c}` 暴露外部 C 宿主唯一公开 API<br>2) `gumqjsbackend`/`script`/`scheduler`/`task` 管理上下文、磁盘 ESM/`#!` 与跨线程调度<br>3) `gumquickvalue`/`variant`/`object`/`ffi` 提供共享参数解析、GVariant 编组、异步操作托管与 libffi | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumqjs.h` 及其声明符号 |
-| **`gumqjs/runtime/`** | 编译期经 `quickcompile` 编为字节码嵌入 `gumqjs-runtime.h` | **只放高层薄封装与纯 JS 工具**（`Promise` 包装、`Cli.parse`、`sleep`、`console`、`hexdump`、堆栈美化），**不放热路径编解码或底层 I/O** |
-| **`bindings/native/`** | 原始内存分配/读写与 `dlopen`/`dlsym` 符号解析 | 仅依赖 POSIX `dlopen` 与 `GumQuickCore` |
+| **`gumqjs/core/`** | 1) `gumqjsvm.{h,c}` 暴露外部 C 宿主唯一公开 API 并直接管理 `JSRuntime`/`JSContext` 与四阶段生命周期<br>2) `gumquickesm.{h,c}` 与 `gumscriptscheduler.{h,c}` 负责磁盘 ESM/`#!`/字节码加载与跨线程调度<br>3) `gumquickcore`/`value`/`variant`/`object` 提供 Scope、定时器、共享参数解析、GVariant 编组与 GIO 异步对象托管 | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumqjs.h` 及其声明符号 |
+| **`gumqjs/runtime/`** | 编译期经 `quickcompile` 编为字节码嵌入 `gumqjs-runtime.h` | **只放高层薄封装与纯 JS 工具**（`Promise` 包装、`AbortController`/`AbortSignal`、`Cli.parse`、`sleep`、`console`、堆栈美化），**不放热路径编解码或底层 I/O** |
 | **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`signal`/`system`/`path`/`encoding`/`keyfile`/`xml`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`、`GMarkup` XML 解析/序列化）全纯 C 实现 |
-| **`bindings/io/`** | 参照 Rust `std::fs::File` / `std::fs` 分离文件句柄（`File`）与文件系统（`Fs` / `Fs.Dir` / `Fs.watch`），并提供 `Stream` 与 `Socket` | **严禁反向依赖 `bindings/glib/`**，保持 I/O 层独立内聚 |
+| **`bindings/io/`** | 参照 Rust `std::fs::File` / `std::fs` 分离文件句柄（`File`）与文件系统（`Fs` / `Fs.Dir` / `Fs.watch`），并提供 `Stream` 与 `Socket`（含 TLS 与 `DatagramSocket`） | **严禁反向依赖 `bindings/glib/`**，保持 I/O 层独立内聚 |
 | **`bindings/dbus/`** | 基于 `GDBusConnection` 的客户端调用、异步服务端对象导出与信号订阅 | 复用 `gumquickvariant` 编组引擎，不维护第二套 `GVariant` 转换逻辑 |
 | **`bindings/storage/`** | 嵌入式 SQLite3 与独立互斥锁保护的内存 VFS（`openInline` / `dump`） | `-DHAVE_SQLITE` 可选编译，无 `sqlite3` 时自动跳过 |
 | **`tools/gqjs.c`** | 独立命令行工具，同时作为公开 C API 的第一方验证（dogfooding） | **只允许 `#include <gumqjs.h>` 调用公开 API**，不得绕道引用内部私头文件 |
@@ -224,7 +217,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 
 1. **C 热路径 + JS 薄包装，职责不越界**：
    - 凡涉及字节流热路径、系统调用、硬件/内核原语或 C 对象托管的功能（如 `TextEncoder`/`TextDecoder`、`File`/`Fs`/`Socket`/`Subprocess`/`DBus`），一律在 `bindings/` 用纯 C 实现；
-   - 异步操作采用**“C 层下划线回调原语（如 `Subprocess._exec`）+ `runtime/core.js` 统一 `promisify` 包装”**两层解耦；纯 JS 业务工具（如 `Cli.parse`、`console`、`hexdump`）才放在 `gumqjs/runtime/`。
+   - 异步操作采用**“C 层下划线回调原语（如 `Subprocess._exec`）+ `runtime/core.js` 统一 `promisify` 包装”**两层解耦；纯 JS 业务工具（如 `AbortController`、`Cli.parse`、`console`）才放在 `gumqjs/runtime/`。
 2. **内外共享一套 GumJS 原语，避免抽象割裂**：
    - 外部 C 宿主（`GumQjsFuncDef` / `GumQjsCall` / `GumQjsBindingDef`）与内置 `bindings/` 共享完全相同的参数解析语法（`gumquickvalue.c`）、`GVariant <-> JS` 编组引擎（`gumquickvariant.c`）与四阶段生命周期（`init` -> `flush` -> `dispose` -> `finalize`）。
 3. **JS 表面按功能域命名，绝不泄漏底层 C 库名**：
