@@ -26,21 +26,6 @@ static JSModuleDef * gum_load_module (JSContext * ctx,
     const char * module_name, void * opaque);
 static JSValue gum_compile_module (JSContext * ctx, const GumESAsset * asset);
 
-gchar *
-_gum_quick_strip_shebang (const gchar * source)
-{
-  gchar * stripped;
-
-  if (source == NULL || source[0] != '#' || source[1] != '!')
-    return NULL;
-
-  /* Replace '#!' with '//' in a copy to preserve 1-based lines and columns. */
-  stripped = g_strdup (source);
-  stripped[0] = '/';
-  stripped[1] = '/';
-  return stripped;
-}
-
 static GResource *
 gum_quick_get_runtime_resource (void)
 {
@@ -210,8 +195,6 @@ gum_es_compile_bytecode (const gchar * name,
 {
   JSRuntime * rt;
   JSContext * ctx;
-  gchar * stripped;
-  const gchar * code;
   gchar * filename;
   JSValue val;
   GBytes * bytes = NULL;
@@ -219,16 +202,13 @@ gum_es_compile_bytecode (const gchar * name,
   rt = JS_NewRuntime ();
   ctx = JS_NewContext (rt);
 
-  stripped = _gum_quick_strip_shebang (source);
-  code = (stripped != NULL) ? stripped : source;
   filename = (g_str_has_suffix (name, ".js") || g_str_has_suffix (name, ".mjs"))
       ? g_strconcat ("/", name, NULL)
       : g_strconcat ("/", name, ".js", NULL);
 
-  val = JS_Eval (ctx, code, strlen (code), filename,
+  val = JS_Eval (ctx, source, strlen (source), filename,
       JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
   g_free (filename);
-  g_free (stripped);
 
   if (JS_IsException (val))
   {
@@ -414,21 +394,9 @@ gum_compile_module (JSContext * ctx,
   }
   else
   {
-    gchar * stripped = NULL;
-    const gchar * code = (const gchar *) asset->data;
-    gsize code_len = asset->data_size;
-
-    if (code_len >= 2 && code[0] == '#' && code[1] == '!')
-    {
-      stripped = g_strndup (code, code_len);
-      stripped[0] = '/';
-      stripped[1] = '/';
-      code = stripped;
-    }
-
-    val = JS_Eval (ctx, code, code_len, asset->name,
+    val = JS_Eval (ctx, (const gchar *) asset->data, asset->data_size,
+        asset->name,
         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
-    g_free (stripped);
   }
   if (JS_IsException (val))
     return JS_EXCEPTION;

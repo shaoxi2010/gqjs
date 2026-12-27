@@ -432,6 +432,13 @@ gum_quick_source_is_module (const gchar * source,
   if (filename != NULL && g_str_has_suffix (filename, ".mjs"))
     return TRUE;
 
+  if (p[0] == '#' && p[1] == '!')
+  {
+    p += 2;
+    while (*p != '\0' && *p != '\n' && *p != '\r')
+      p++;
+  }
+
   while (*p != '\0')
   {
     gchar ch = *p;
@@ -605,7 +612,6 @@ gum_quick_vm_do_eval (GumQuickVm * self,
   GumQuickScope scope;
   JSContext * ctx;
   const gchar * fname = (op->filename != NULL) ? op->filename : "<eval>";
-  gchar * stripped = NULL;
   const gchar * src;
   gsize len;
 
@@ -621,8 +627,7 @@ gum_quick_vm_do_eval (GumQuickVm * self,
   _gum_quick_scope_enter (&scope, core);
   ctx = core->ctx;
 
-  stripped = _gum_quick_strip_shebang (op->source);
-  src = (stripped != NULL) ? stripped : op->source;
+  src = op->source;
   len = strlen (src);
 
   if (!op->want_result && gum_quick_source_is_module (src, op->filename))
@@ -676,7 +681,6 @@ gum_quick_vm_do_eval (GumQuickVm * self,
     }
   }
 
-  g_free (stripped);
   _gum_quick_scope_leave (&scope);
 }
 

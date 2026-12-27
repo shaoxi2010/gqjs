@@ -30,7 +30,7 @@
 - **零补丁上游引擎**：内置未修改的 `quickjs-ng v0.9.0`（ES2023+、ES Modules、Top-Level `await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`），所有适配收口在 `gumqjs/core/` 与 `gumqjs/runtime/`（见 [`gumqjs/quickjs/UPSTREAM.md`](gumqjs/quickjs/UPSTREAM.md)）。
 - **纯净安全的运行时边界与原生 `.so` 插件拓展**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写；支持 Node N-API 风格的 **4 阶段 Context-Aware 原生 `.so` 模块（`GumQuickModuleDef`）**，可直接 `import mod, { fn, Cls } from './mod.so'` 或由 C 宿主显式装配（`gum_quick_vm_load_native_module`），嵌入式 VM 默认关闭 JS 侧 `.so` 导入并支持目录白名单策略，多 VM 隔离且自动走四阶段卸载。
 - **完整的 Linux 脚本化体验（零第三方依赖）**：
-  - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，内置 `#!` 剥离并完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
+  - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，依托 `quickjs-ng` 原生 ES2023 Hashbang 支持完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
   - **独立零依赖命令行解析模块 `js/cli.js`（按需 `import { Cli } from '.../js/cli.js'`）**：不占用嵌入式核心运行时与 `globalThis`，提供短/长选项、`-vp` 组合、`-p8080`/`--k=v`、`--no-flag` 取反、`--` 透传、类型校验（`boolean`/`count`/`string`/`integer`/`number`）、`default`/`required`/`multiple`/`choices`、命名位置参数、子命令 + 别名、自动 `-h`/`--help` 与 `-V`/`--version`
   - **本地磁盘相对 ES Module + `import.meta`**：直接 `import './helper.js'`（支持省略 `.js`/`.mjs` 及目录 `index.js`、与 `Script.load` 虚拟模块共存），提供 `import.meta.url` 与 `import.meta.dirname`
   - **全异步单次取消/超时与本地运行时体验**：内置零 DOM 依赖的 `AbortController`/`AbortSignal`（含 `AbortSignal.timeout`/`any`）、`Crypto.randomBytes()`/`getRandomValues()`、对象结构化 `console`（含 `time`/`assert`/`table`），全量 GIO 异步 API（`Socket`/`Stream`/`Subprocess`/`DBus`/`File`/`KeyFile`/`sleep`）均支持单次操作级 `{ signal, timeout }`

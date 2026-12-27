@@ -65,7 +65,7 @@ gqjs run script.qjs --flag value
 # 4. 内联执行代码片段（支持代码前 -- 保护以及代码后 -- 透传脚本参数）
 gqjs eval "console.log(Process.getArgs())" -- -a --name=gqjs
 
-# 5. 将 JS 源码预编译为 QuickJS 字节码（支持剥离首行 #!）
+# 5. 将 JS 源码预编译为 QuickJS 字节码（原生支持首行 #!）
 gqjs compile app.js -o app.qjs
 
 # 6. 查看版本与帮助
