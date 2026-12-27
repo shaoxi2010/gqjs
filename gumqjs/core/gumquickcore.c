@@ -13,7 +13,7 @@
 #include "gumquickcore.h"
 
 #include "gumquickmacros.h"
-#include "gumqjsscript-priv.h"
+#include "gumqjsvm-priv.h"
 
 #include <string.h>
 
@@ -116,6 +116,8 @@ static void gum_quick_exception_sink_handle_exception (
 
 static void gum_quick_core_setup_atoms (GumQuickCore * self);
 static void gum_quick_core_teardown_atoms (GumQuickCore * self);
+static JSValue gum_quick_core_rethrow_parse_error (JSContext * ctx,
+    const gchar * name);
 
 static const JSCFunctionListEntry gumjs_root_entries[] =
 {
@@ -163,7 +165,7 @@ static const JSCFunctionListEntry gumjs_script_entries[] =
 
 void
 _gum_quick_core_init (GumQuickCore * self,
-                      GumQjsScript * script,
+                      GumQjsVm * vm,
                       JSContext * ctx,
                       JSValue ns,
                       GRecMutex * mutex,
@@ -178,10 +180,7 @@ _gum_quick_core_init (GumQuickCore * self,
 
   rt = JS_GetRuntime (ctx);
 
-  g_object_get (script, "backend", &self->backend, NULL);
-  g_object_unref (self->backend);
-
-  self->script = script;
+  self->vm = vm;
   self->program = program;
   self->log_emitter = log_emitter;
   self->error_emitter = error_emitter;
@@ -378,7 +377,7 @@ _gum_quick_core_on_unhandled_exception (GumQuickCore * self,
                                         JSValue exception)
 {
   if (self->unhandled_exception_sink == NULL ||
-      gum_qjs_script_is_exit_requested (self->script))
+      _gum_qjs_vm_is_exit_requested (self->vm))
     return;
 
   gum_quick_exception_sink_handle_exception (self->unhandled_exception_sink,
@@ -418,7 +417,7 @@ _gum_quick_scope_enter (GumQuickScope * self,
 
     JS_UpdateStackTop (core->rt);
 
-    _gum_quick_script_on_scope_entered (core);
+    _gum_qjs_vm_on_scope_entered (core->vm);
   }
 
   g_queue_init (&self->tick_callbacks);
@@ -473,7 +472,7 @@ _gum_quick_scope_catch_and_emit (GumQuickScope * self)
     return;
   exception = JS_GetException (ctx);
 
-  if (gum_qjs_script_is_exit_requested (core->script) ||
+  if (_gum_qjs_vm_is_exit_requested (core->vm) ||
       gum_quick_exception_is_interrupt (ctx, exception))
   {
     JS_FreeValue (ctx, exception);
@@ -711,7 +710,7 @@ _gum_quick_scope_leave (GumQuickScope * self)
   if (core->scope_depth == 1)
   {
     _gum_quick_scope_perform_pending_io (self);
-    _gum_quick_script_on_scope_left (core);
+    _gum_qjs_vm_on_scope_left (core->vm);
 
     core->current_scope = NULL;
   }
@@ -757,10 +756,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_evaluate)
       JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY |
       JS_EVAL_FLAG_BACKTRACE_BARRIER);
   if (JS_IsException (func))
-  {
-    return _gum_quick_script_rethrow_parse_error_with_decorations (core->script,
-        ctx, name);
-  }
+    return gum_quick_core_rethrow_parse_error (ctx, name);
 
   return JS_EvalFunction (ctx, func);
 }
@@ -784,10 +780,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
       JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY |
       JS_EVAL_FLAG_BACKTRACE_BARRIER);
   if (JS_IsException (module))
-  {
-    return _gum_quick_script_rethrow_parse_error_with_decorations (core->script,
-        ctx, name);
-  }
+    return gum_quick_core_rethrow_parse_error (ctx, name);
 
   name_copy = g_strdup (name);
   g_hash_table_insert (es_assets, name_copy,
@@ -1316,4 +1309,30 @@ gum_quick_core_teardown_atoms (GumQuickCore * self)
   GUM_TEARDOWN_ATOM (resource);
 
 #undef GUM_TEARDOWN_ATOM
+}
+
+static JSValue
+gum_quick_core_rethrow_parse_error (JSContext * ctx,
+                                    const gchar * name)
+{
+  JSValue exception_val, message_val, line_val;
+  const char * message;
+  uint32_t line;
+
+  exception_val = JS_GetException (ctx);
+  message_val = JS_GetPropertyStr (ctx, exception_val, "message");
+  line_val = JS_GetPropertyStr (ctx, exception_val, "lineNumber");
+
+  message = JS_ToCString (ctx, message_val);
+  JS_ToUint32 (ctx, &line, line_val);
+
+  _gum_quick_throw (ctx, "could not parse '%s' line %u: %s",
+      name, line, message);
+
+  JS_FreeCString (ctx, message);
+  JS_FreeValue (ctx, line_val);
+  JS_FreeValue (ctx, message_val);
+  JS_FreeValue (ctx, exception_val);
+
+  return JS_EXCEPTION;
 }

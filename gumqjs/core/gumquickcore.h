@@ -9,9 +9,9 @@
 #ifndef __GUM_QUICK_CORE_H__
 #define __GUM_QUICK_CORE_H__
 
-#include "gumqjsscript.h"
-#include "gumqjsbackend-priv.h"
+#include "gumquickesm.h"
 #include "gumqjsvm.h"
+#include "gumscriptscheduler.h"
 
 #define GUM_QUICK_CORE_ATOM(core, name) \
     core->G_PASTE (atom_for_, name)
@@ -37,8 +37,7 @@ typedef void (* GumQuickErrorEmitter) (const GumQjsErrorInfo * info,
 
 struct _GumQuickCore
 {
-  GumQjsScript * script;
-  GumQjsBackend * backend;
+  GumQjsVm * vm;
   GumESProgram * program;
   GumQuickLogEmitter log_emitter;
   GumQuickErrorEmitter error_emitter;
@@ -97,7 +96,7 @@ struct _GumQuickScope
 };
 
 G_GNUC_INTERNAL void _gum_quick_core_init (GumQuickCore * self,
-    GumQjsScript * script, JSContext * ctx, JSValue ns, GRecMutex * mutex,
+    GumQjsVm * vm, JSContext * ctx, JSValue ns, GRecMutex * mutex,
     GumESProgram * program, GumQuickLogEmitter log_emitter,
     GumQuickErrorEmitter error_emitter, gpointer emitter_data,
     GumScriptScheduler * scheduler);

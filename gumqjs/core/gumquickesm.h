@@ -5,19 +5,18 @@
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
-#ifndef __GUM_QJS_BACKEND_PRIV_H__
-#define __GUM_QJS_BACKEND_PRIV_H__
+#ifndef __GUM_QUICK_ESM_H__
+#define __GUM_QUICK_ESM_H__
 
-#include "gumqjsbackend.h"
-
+#include <glib.h>
 #include <quickjs.h>
+
+#define GUM_MAX_ASSET_SIZE (100 * 1024 * 1024)
 
 G_BEGIN_DECLS
 
 typedef struct _GumESProgram GumESProgram;
 typedef struct _GumESAsset GumESAsset;
-
-typedef void (* GumRuntimeLoadedFunc) (JSValue error, gpointer user_data);
 
 struct _GumESProgram
 {
@@ -40,25 +39,22 @@ struct _GumESAsset
   GDestroyNotify data_destroy;
 };
 
-G_GNUC_INTERNAL GumESProgram * gum_qjs_backend_compile_program (
-    GumQjsBackend * self, JSContext * ctx, const gchar * name,
+G_GNUC_INTERNAL GumESProgram * gum_es_program_new_runtime (JSContext * ctx);
+G_GNUC_INTERNAL GumESProgram * gum_es_compile_program (JSContext * ctx,
+    const gchar * name, const gchar * source, GError ** error);
+G_GNUC_INTERNAL GBytes * gum_es_compile_bytecode (const gchar * name,
     const gchar * source, GError ** error);
-G_GNUC_INTERNAL GumESProgram * gum_qjs_backend_read_program (
-    GumQjsBackend * self, JSContext * ctx, GBytes * bytecode, GError ** error);
-G_GNUC_INTERNAL GRecMutex * gum_qjs_backend_get_scope_mutex (
-    GumQjsBackend * self);
-G_GNUC_INTERNAL void gum_qjs_backend_restore_module_loader (JSContext * ctx,
+G_GNUC_INTERNAL void gum_es_restore_module_loader (JSContext * ctx,
     GumESProgram * program);
+G_GNUC_INTERNAL gboolean gum_es_program_load_runtime (GumESProgram * self,
+    JSContext * ctx, GError ** error);
+G_GNUC_INTERNAL void gum_es_program_free (GumESProgram * program,
+    JSContext * ctx);
+
 G_GNUC_INTERNAL gchar * _gum_qjs_strip_shebang (const gchar * source);
 G_GNUC_INTERNAL void _gum_qjs_populate_import_meta (JSContext * ctx,
     JSModuleDef * mod, const gchar * name);
 
-G_GNUC_INTERNAL void gum_es_program_free (GumESProgram * program,
-    JSContext * ctx);
-G_GNUC_INTERNAL gboolean gum_es_program_is_esm (GumESProgram * self);
-G_GNUC_INTERNAL void gum_es_program_load_runtime (GumESProgram * self,
-    JSContext * ctx, GumRuntimeLoadedFunc func, gpointer data,
-    GDestroyNotify data_destroy);
 G_GNUC_INTERNAL GumESAsset * gum_es_asset_new (const gchar * name,
     gconstpointer data, gsize data_size, GDestroyNotify data_destroy);
 G_GNUC_INTERNAL GumESAsset * gum_es_asset_ref (GumESAsset * asset);
