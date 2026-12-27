@@ -288,7 +288,16 @@ def main():
     assert r.returncode == 0, r.stderr
     assert r.stdout == "HELLO UNIX PIPE\n", repr(r.stdout)
 
-    print("PASS [test_cli] 18/18 CLI end-to-end tests")
+    # 19. Console pretty-prints objects/arrays & console.assert writes to stderr
+    r = run_gqjs(
+        "eval",
+        "console.log({ a: 1, b: [2, 'x'] }); console.assert(false, 'BAD_STATE');",
+    )
+    assert r.returncode == 0, r.stderr
+    assert "{ a: 1, b: [ 2, 'x' ] }" in r.stdout, repr(r.stdout)
+    assert "Assertion failed: BAD_STATE" in r.stderr, repr(r.stderr)
+
+    print("PASS [test_cli] 19/19 CLI end-to-end tests")
 
 
 if __name__ == "__main__":
