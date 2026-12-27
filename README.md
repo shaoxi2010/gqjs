@@ -45,12 +45,10 @@
   - **`IOStream` / `Unix*Stream` / `Socket` / `DatagramSocket`**：异步 IPv4/IPv6/Unix TCP 流与 UDP/Unix 数据报套接字（含多播/广播、KeepAlive、单次取消/超时与零 OpenSSL 编译依赖的 GIO TLS 客户端/服务端）
   - **`DBus` / `DBusConnection`**：原生 GDBus 客户端调用、信号订阅/发送、服务名申请与支持 `async` 方法的对象导出
   - **`SqliteDatabase` / `SqliteStatement`**：嵌入式 SQLite3 与内存 VFS（`openInline` / `dump`，随系统 `sqlite3` 自动启用）
-- **统一 GumJS 原语 + 显式事件循环/线程绑定的嵌入式 C API（`GumQuickVm`）**：
-  - **显式 5 选 1 构造器**（杜绝隐式碰撞全局 `default`）：
-    - `gum_quick_vm_new(&err)`：当前线程私有 `GMainContext`（零后台线程，多线程并发各自创建互不干扰）
-    - `gum_quick_vm_new_for_context(ctx, &err)` / `gum_quick_vm_new_for_loop(loop, &err)`：显式绑定已有非 `NULL` 上下文或主循环
-    - `gum_quick_vm_new_for_default_context(&err)`：显式接入进程全局 `g_main_context_default()`（GTK/Qt）
-    - `gum_quick_vm_new_threaded(&err)`：独立后台 `"gum-js-loop"` 线程
+- **统一 GumJS 原语 + 极简 `GMainContext` 绑定的嵌入式 C API（`GumQuickVm`）**：
+  - **单一构造器，零隐藏后台线程**（完全对齐 GLib 惯例）：
+    - `gum_quick_vm_new(NULL, &err)`：自动寄生当前线程上下文（`g_main_context_ref_thread_default()`），在 GTK / Qt 主线程自动命中 `g_main_context_default()`，在 Qt `QThread` 中自动命中 `QEventDispatcherGlib` 推入的线程上下文；
+    - `gum_quick_vm_new(ctx, &err)`：绑定调用方创建传入的 `GMainContext *`（如 `g_main_context_new()` 或 `g_main_loop_get_context(loop)`），支持同线程多 VM 共享或每工作线程隔离循环。
   - **与内部 `bindings/` 共享同一套原语**：`GumQuickFuncDef` 一套统一表同时支持同步、原生 QuickJS、`GumQuickCallback` 与异步 `GumQuickPromise`；`gum_quick_call_parse_args` 复用完整 GumJS 格式语法（含 `'G'` `GVariant`）；共享 `gumquickvariant` 编组引擎；支持完整四阶段 **`GumQuickBindingDef`**（`init`/`flush`/`dispose`/`finalize`/`has_pending_activity`）编写一等原生 C 类！
   - **跨线程路由安全**：任意非所属线程调用 `exec`/`eval`/`compile`/`call`/`call_async`/`promise_resolve`/`quit`，自动安全路由到该 VM 绑定的 `owner_thread` 执行。
 
@@ -131,8 +129,8 @@ static const GumQuickFuncDef k_hal[] = {
 int main(void) {
     GError *err = NULL;
 
-    /* 1. 创建私有 GMainContext VM（零后台线程，多线程并发安全） */
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    /* 1. 创建 VM（NULL 绑定当前线程上下文；也可传入 g_main_context_new() 隔离循环） */
+    GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
     g_assert_no_error(err);
 
     /* 2. 注册统一宿主模块表（同时支持同步、异步 Promise 与原生 JSValue） */
@@ -201,7 +199,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 | 组件 | 核心作用 | 依赖与边界约束 |
 | :--- | :--- | :--- |
 | **`gumqjs/quickjs/`** | 提供纯标准 ES2023+ / ESM / Bytecode 执行引擎 | **100% 零补丁上游快照**（见 `UPSTREAM.md` 校验和），确保后续升级零冲突 |
-| **`gumqjs/core/`** | 1) `gumquickvm.{h,c}` / `gumquickeval.c` / `gumquickhost.c` 暴露外部 C 宿主唯一公开 API，分别负责 VM 生命周期与线程调度、脚本求值与 C→JS 调用、以及宿主扩展桥<br>2) `gumquickesm.{h,c}` 负责磁盘 ESM/`#!`/字节码加载<br>3) `gumquickcore`/`value`/`variant`/`object` 提供 Scope、定时器、共享参数解析、GVariant 编组与 GIO 异步对象托管 | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumquick.h` 及其声明符号 |
+| **`gumqjs/core/`** | 1) `gumquickvm.{h,c}` / `gumquickeval.c` / `gumquickhost.c` 暴露外部 C 宿主唯一公开 API，分别负责 VM 生命周期与线程路由、脚本求值与 C→JS 调用、以及宿主扩展桥<br>2) `gumquickesm.{h,c}` 负责磁盘 ESM/`#!`/字节码加载<br>3) `gumquickcore`/`value`/`variant`/`object` 提供 Scope、定时器、共享参数解析、GVariant 编组与 GIO 异步对象托管 | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumquick.h` 及其声明符号 |
 | **`gumqjs/runtime/`** | 编译期经 `quickcompile` 编为字节码嵌入 `gumquick-runtime.h` | **只放高层薄封装与纯 JS 工具**（`Promise` 包装、`AbortController`/`AbortSignal`、`Cli.parse`、`sleep`、`console`、堆栈美化），**不放热路径编解码或底层 I/O** |
 | **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`signal`/`system`/`path`/`encoding`/`keyfile`/`xml`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`、`GMarkup` XML 解析/序列化）全纯 C 实现 |
 | **`bindings/io/`** | 参照 Rust `std::fs::File` / `std::fs` 分离文件句柄（`File`）与文件系统（`Fs` / `Fs.Dir` / `Fs.watch`），并提供 `Stream` 与 `Socket`（含 TLS 与 `DatagramSocket`） | **严禁反向依赖 `bindings/glib/`**，保持 I/O 层独立内聚 |
@@ -224,7 +222,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
    - 顶层暴露 `Process`、`System`、`Path`、`Fs`、`File`、`Subprocess`、`DBus`、`Cli` 等语义化命名空间（彻底移除旧杂烩 `GLib`）；
    - 查询接口统一方法风格（`Process.getPid()`、`System.getHostName()`、`Path.getTmpDir()`）；文件句柄（`File`）与文件系统操作（`Fs`）明确分离；所有 API 在文档中标注 `[async]` / `[sync]` / `[callback]` 执行模型。
 4. **显式所有权与宿主安全红线**：
-   - **显式事件循环/线程绑定**：通过 5 个语义明确的 VM 构造器声明归属，绝不隐式落到进程全局 `g_main_context_default()`；
+   - **零隐藏线程的事件循环归属**：单一 `gum_quick_vm_new(GMainContext *ctx, &err)` 构造器（`NULL` 走 `g_main_context_ref_thread_default()`，非 `NULL` 绑定调用方传入上下文），线程模型完全由宿主掌控；
    - **每 `JSRuntime` 独立 `JSClassID`**：严禁全局静态 `JSClassID`，保障同进程多 VM 与多线程完全隔离；
    - **宿主安全退出**：`libgumqjs` 内部**永不调用 libc `exit()`**，`Process.exit(code)` 仅通过不可捕获异常与退出通知干净停止当前 VM。
 5. **C 源码组织与注释风格**：

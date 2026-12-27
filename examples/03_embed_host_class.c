@@ -247,8 +247,8 @@ int main(void) {
     app.loop = g_main_loop_new(ctx, FALSE);
     GError *err = NULL;
 
-    /* 1. Explicitly bind VM to the host's GMainLoop (zero extra threads) */
-    GumQuickVm *vm = gum_quick_vm_new_for_loop(app.loop, &err);
+    /* 1. Bind VM to the host's GMainContext (zero extra threads) */
+    GumQuickVm *vm = gum_quick_vm_new(ctx, &err);
     g_assert_no_error(err);
     gum_quick_vm_set_error_handler(vm, on_js_error, &app, NULL);
 

@@ -207,7 +207,7 @@ int main(void) {
     GMainContext *ctx = g_main_context_new();
     GError *err = NULL;
     InteropState st = { 0 };
-    GumQuickVm *vm = gum_quick_vm_new_for_context(ctx, &err);
+    GumQuickVm *vm = gum_quick_vm_new(ctx, &err);
     g_assert_no_error(err);
     gum_quick_vm_set_error_handler(vm, on_js_error, &st, NULL);
     gum_quick_vm_register_module(vm, "HostExt", k_host_ext_funcs, &st, NULL);
@@ -325,7 +325,7 @@ int main(void) {
     g_assert_cmpstr(dgram, ==, "READY=1\nSTATUS=gqjs-ok");
 
     /* Verify per-VM module isolation: a second VM must NOT see HostExt */
-    GumQuickVm *vm2 = gum_quick_vm_new_for_context(ctx, &err);
+    GumQuickVm *vm2 = gum_quick_vm_new(ctx, &err);
     g_assert_no_error(err);
     GVariant *iso = gum_quick_vm_eval(vm2, "typeof HostExt === 'undefined'", "iso.js", &err);
     g_assert_no_error(err);

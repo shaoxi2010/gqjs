@@ -803,8 +803,8 @@ static gboolean start_service(ServiceEntry *svc, const gchar *new_hash,
         svc->revision++;
     }
 
-    /* Bind every sub-service VM onto the host's single GMainLoop (0 extra threads, 0 locks). */
-    svc->vm = gum_quick_vm_new_for_loop(app->loop, &err);
+    /* Bind every sub-service VM onto the host's single GMainContext (0 extra threads, 0 locks). */
+    svc->vm = gum_quick_vm_new(app->ctx, &err);
     if (svc->vm == NULL)
         goto fail;
 

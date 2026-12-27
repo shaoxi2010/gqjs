@@ -95,31 +95,17 @@ typedef struct
 typedef void (* GumQuickAsyncCallReady) (GVariant * result, const GError * error,
     gpointer user_data);
 
-/* ── Explicit VM & Event-Loop / Thread Binding Constructors ──────────────── */
+/* ── VM Constructor & Lifecycle ──────────────────────────────────────────── */
 
 /*
- * Create a standalone VM owning its own private GMainContext on the calling
- * thread (zero background threads). Safe to call independently across N worker
- * threads without touching g_main_context_default().
+ * Create a GumQuickVm bound to @context (zero background threads).
+ *  - Pass NULL to attach to the calling thread's current GLib context via
+ *    g_main_context_ref_thread_default() (hits g_main_context_default() on
+ *    GTK/Qt main threads and QEventDispatcherGlib's context inside Qt QThreads).
+ *  - Pass an explicit GMainContext* (e.g. g_main_context_new() or
+ *    g_main_loop_get_context(loop)) to isolate or share a custom event loop.
  */
-GUM_API GumQuickVm * gum_quick_vm_new (GError ** error);
-
-/*
- * Create a VM explicitly bound to an existing non-NULL GMainContext (zero
- * background threads). Passing NULL fails with GUM_ERROR_INVALID_ARGUMENT so
- * callers never accidentally collide on g_main_context_default().
- */
-GUM_API GumQuickVm * gum_quick_vm_new_for_context (GMainContext * js_context,
-    GError ** error);
-
-/* Explicitly bind a VM to the process-global g_main_context_default() (GTK/Qt). */
-GUM_API GumQuickVm * gum_quick_vm_new_for_default_context (GError ** error);
-
-/* Explicitly bind a VM to an existing non-NULL GMainLoop's GMainContext. */
-GUM_API GumQuickVm * gum_quick_vm_new_for_loop (GMainLoop * loop, GError ** error);
-
-/* Create a VM running on its own dedicated background thread ("gum-js-loop"). */
-GUM_API GumQuickVm * gum_quick_vm_new_threaded (GError ** error);
+GUM_API GumQuickVm * gum_quick_vm_new (GMainContext * context, GError ** error);
 
 /* Cleanly unload, cancel pending async work/bindings, and release the VM. */
 GUM_API void gum_quick_vm_close (GumQuickVm * self);
@@ -127,7 +113,6 @@ GUM_API void gum_quick_vm_close (GumQuickVm * self);
 /* ── Event-Loop Driving & Thread Ownership ───────────────────────────────── */
 
 GUM_API GMainContext * gum_quick_vm_get_context (GumQuickVm * self);
-GUM_API gboolean gum_quick_vm_is_threaded (GumQuickVm * self);
 GUM_API gboolean gum_quick_vm_is_owner_thread (GumQuickVm * self);
 GUM_API void gum_quick_vm_bind_current_thread (GumQuickVm * self);
 

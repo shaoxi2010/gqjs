@@ -70,14 +70,7 @@ struct _GumQuickVm
   GObject parent;
 
   GMainContext * js_context;      /* reffed for VM lifetime; safe for quit() */
-  GMainContext * creator_context;
-  gpointer owner_thread;          /* atomic GThread* for non-threaded VMs */
-  gboolean threaded;
-
-  GMutex thread_mutex;
-  GThread * js_thread;            /* atomic GThread* for threaded VMs */
-  GMainLoop * js_loop;            /* protected by thread_mutex */
-  gboolean thread_stopped;        /* protected by thread_mutex */
+  gpointer owner_thread;          /* atomic GThread* currently driving js_context */
 
   JSRuntime * rt;
   JSContext * ctx;

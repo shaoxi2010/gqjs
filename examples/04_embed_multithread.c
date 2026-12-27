@@ -3,8 +3,8 @@
  *
  * Example 04: Multi-thread parallel GumQuickVm workers & thread-safe cross-thread calls
  *
- * Highlights libgumqjs's explicit event-loop & thread-ownership model:
- *  - Each worker OS thread binds its own private-context VM via gum_quick_vm_new()
+ * Highlights libgumqjs's single-constructor GMainContext & thread-ownership model:
+ *  - Each worker OS thread binds its own private GMainContext via gum_quick_vm_new(ctx, &err)
  *    (zero contention on g_main_context_default(), zero global lock)
  *  - Main-thread setup -> worker-thread handoff via gum_quick_vm_bind_current_thread()
  *  - Cross-thread gum_quick_vm_call_va(), gum_quick_vm_call_async(), and external
@@ -67,7 +67,9 @@ static gpointer worker_thread_main(gpointer ud) {
         gum_quick_vm_bind_current_thread(slot->vm);
     } else {
         GError *err = NULL;
-        slot->vm = gum_quick_vm_new(&err);
+        GMainContext *ctx = g_main_context_new();
+        slot->vm = gum_quick_vm_new(ctx, &err);
+        g_main_context_unref(ctx);
         g_assert_no_error(err);
     }
     g_assert_true(gum_quick_vm_is_owner_thread(slot->vm));
@@ -121,7 +123,11 @@ int main(void) {
     }
 
     /* Worker 0 demonstrates creating VM on main thread, then handing off to worker */
-    slots[0].vm = gum_quick_vm_new(&err);
+    {
+        GMainContext *w0_ctx = g_main_context_new();
+        slots[0].vm = gum_quick_vm_new(w0_ctx, &err);
+        g_main_context_unref(w0_ctx);
+    }
     g_assert_no_error(err);
 
     for (int i = 0; i < N_WORKERS; i++) {

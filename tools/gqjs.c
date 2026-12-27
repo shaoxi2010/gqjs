@@ -168,7 +168,7 @@ int main(int argc, char **argv) {
     }
 
     GError *err = NULL;
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
     int rc = 0;
 
     if (vm == NULL) {

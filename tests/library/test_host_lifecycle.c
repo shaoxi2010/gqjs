@@ -26,6 +26,67 @@ static guint64 test_current_tid(void) {
 #endif
 }
 
+static GumQuickVm *new_private_vm(GError **err) {
+    GMainContext *ctx = g_main_context_new();
+    GumQuickVm *vm = gum_quick_vm_new(ctx, err);
+    g_main_context_unref(ctx);
+    return vm;
+}
+
+/* Host-managed worker thread running its own GMainContext (simulates Qt QThread). */
+typedef struct {
+    GMutex mutex;
+    GCond cond;
+    gboolean ready;
+    GMainContext *ctx;
+    GumQuickVm *vm;
+    GThread *thread;
+} HostWorkerVm;
+
+static gpointer host_worker_vm_main(gpointer ud) {
+    HostWorkerVm *w = ud;
+    GError *err = NULL;
+
+    /* Push worker context as thread-default so gum_quick_vm_new(NULL) picks it up. */
+    g_main_context_push_thread_default(w->ctx);
+    GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
+    g_assert_no_error(err);
+    g_assert_true(gum_quick_vm_get_context(vm) == w->ctx);
+    g_assert_true(gum_quick_vm_is_owner_thread(vm));
+
+    g_mutex_lock(&w->mutex);
+    w->vm = vm;
+    w->ready = TRUE;
+    g_cond_signal(&w->cond);
+    g_mutex_unlock(&w->mutex);
+
+    gum_quick_vm_run(vm, FALSE);
+    gum_quick_vm_close(vm);
+    g_main_context_pop_thread_default(w->ctx);
+    return NULL;
+}
+
+static void host_worker_vm_start(HostWorkerVm *w, const char *name) {
+    memset(w, 0, sizeof(*w));
+    g_mutex_init(&w->mutex);
+    g_cond_init(&w->cond);
+    w->ctx = g_main_context_new();
+    w->thread = g_thread_new(name, host_worker_vm_main, w);
+
+    g_mutex_lock(&w->mutex);
+    while (!w->ready)
+        g_cond_wait(&w->cond, &w->mutex);
+    g_mutex_unlock(&w->mutex);
+}
+
+static void host_worker_vm_stop(HostWorkerVm *w) {
+    gum_quick_vm_quit(w->vm);
+    g_thread_join(w->thread);
+    g_main_context_unref(w->ctx);
+    g_cond_clear(&w->cond);
+    g_mutex_clear(&w->mutex);
+}
+
 /* ── Shared test helpers ─────────────────────────────────────────────────── */
 
 typedef struct {
@@ -69,22 +130,21 @@ static void on_capture_log(GumQuickLogLevel level, const gchar *text, gpointer u
     st->last_log = g_strdup(text ? text : "");
 }
 
-/* ── 1. Explicit constructors + concurrent default/threaded/loop VMs ─────── */
+/* ── 1. Single constructor: thread-default (GTK/Qt/QThread) & explicit ctx ─ */
 
 typedef struct {
     GMainLoop *loop;
     GThread *ui_thread;
     gboolean ui_timer_fired;
     gboolean default_done;
-    gboolean bg_done;
+    gboolean worker_done;
     gboolean error_seen;
     guint64 default_tid;
-    guint64 bg_tid;
-    GThread *bg_log_thread;
+    guint64 worker_tid;
 } DualLoopState;
 
 static void maybe_quit_dual(DualLoopState *st) {
-    if (st->ui_timer_fired && st->default_done && st->bg_done && st->loop != NULL)
+    if (st->ui_timer_fired && st->default_done && st->worker_done && st->loop != NULL)
         g_main_loop_quit(st->loop);
 }
 
@@ -119,18 +179,12 @@ static JSValue dual_report_fn(GumQuickCall *call, gpointer ud) {
         st->default_tid = tid;
         st->default_done = TRUE;
         maybe_quit_dual(st);
-    } else if (g_strcmp0(tag, "bg") == 0) {
-        st->bg_tid = tid;
-        g_atomic_int_set(&st->bg_done, TRUE);
+    } else if (g_strcmp0(tag, "worker") == 0) {
+        st->worker_tid = tid;
+        g_atomic_int_set(&st->worker_done, TRUE);
         g_main_context_invoke(NULL, on_dual_report_main, st);
     }
     return JS_UNDEFINED;
-}
-
-static void on_dual_bg_log(GumQuickLogLevel level, const gchar *text, gpointer ud) {
-    (void)level; (void)text;
-    DualLoopState *st = ud;
-    st->bg_log_thread = g_thread_self();
 }
 
 static void on_dual_error(const GumQuickErrorInfo *info, gpointer ud) {
@@ -145,46 +199,34 @@ static void on_dual_error(const GumQuickErrorInfo *info, gpointer ud) {
 static void test_explicit_constructors_and_dual_loops(void) {
     GError *err = NULL;
 
-    /* NULL must be rejected by *_for_context and *_for_loop */
-    g_assert_null(gum_quick_vm_new_for_context(NULL, &err));
-    g_assert_error(err, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT);
-    g_clear_error(&err);
-
-    g_assert_null(gum_quick_vm_new_for_loop(NULL, &err));
-    g_assert_error(err, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT);
-    g_clear_error(&err);
-
-    /* gum_quick_vm_new() must own a private GMainContext isolated from default */
-    GumQuickVm *priv_vm = gum_quick_vm_new(&err);
+    /* 1a. Caller-created GMainContext isolated from g_main_context_default() */
+    GumQuickVm *priv_vm = new_private_vm(&err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_get_context(priv_vm) != g_main_context_default());
-    g_assert_false(gum_quick_vm_is_threaded(priv_vm));
     g_assert_true(gum_quick_vm_is_owner_thread(priv_vm));
     gum_quick_vm_close(priv_vm);
 
-    /* Explicit default-context VM + background threaded VM running concurrently */
+    /* 1b. gum_quick_vm_new(NULL) on main thread (GTK/Qt main loop) +
+     *     gum_quick_vm_new(NULL) on worker with pushed thread-default (Qt QThread) */
     DualLoopState st = { 0 };
     st.ui_thread = g_thread_self();
     st.loop = g_main_loop_new(NULL, FALSE);
 
-    GumQuickVm *ui_vm = gum_quick_vm_new_for_default_context(&err);
+    GumQuickVm *ui_vm = gum_quick_vm_new(NULL, &err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_get_context(ui_vm) == g_main_context_default());
-    g_assert_false(gum_quick_vm_is_threaded(ui_vm));
     g_assert_true(gum_quick_vm_is_owner_thread(ui_vm));
 
-    GumQuickVm *bg_vm = gum_quick_vm_new_threaded(&err);
-    g_assert_no_error(err);
-    g_assert_true(gum_quick_vm_get_context(bg_vm) != g_main_context_default());
-    g_assert_true(gum_quick_vm_is_threaded(bg_vm));
-    g_assert_false(gum_quick_vm_is_owner_thread(bg_vm));
+    HostWorkerVm worker;
+    host_worker_vm_start(&worker, "qt-like-worker");
+    g_assert_true(gum_quick_vm_get_context(worker.vm) != g_main_context_default());
+    g_assert_false(gum_quick_vm_is_owner_thread(worker.vm));
 
     gum_quick_vm_set_error_handler(ui_vm, on_dual_error, &st, NULL);
-    gum_quick_vm_set_error_handler(bg_vm, on_dual_error, &st, NULL);
-    gum_quick_vm_set_log_handler(bg_vm, on_dual_bg_log, &st, NULL);
+    gum_quick_vm_set_error_handler(worker.vm, on_dual_error, &st, NULL);
 
     gum_quick_vm_register_func(ui_vm, "report", dual_report_fn, 2, &st, NULL);
-    gum_quick_vm_register_func(bg_vm, "report", dual_report_fn, 2, &st, NULL);
+    gum_quick_vm_register_func(worker.vm, "report", dual_report_fn, 2, &st, NULL);
 
     const char *ui_src =
         "(async () => {\n"
@@ -192,16 +234,15 @@ static void test_explicit_constructors_and_dual_loops(void) {
         "  if (r.stdout.trim() !== 'UI_LOOP') throw new Error('ui subproc');\n"
         "  setTimeout(() => report('default', Process.getTid()), 15);\n"
         "})();\n";
-    const char *bg_src =
+    const char *worker_src =
         "(async () => {\n"
-        "  const r = await Subprocess.exec(['/bin/echo', 'BG_LOOP']);\n"
-        "  if (r.stdout.trim() !== 'BG_LOOP') throw new Error('bg subproc');\n"
-        "  console.log('bg-thread-log');\n"
-        "  setTimeout(() => report('bg', Process.getTid()), 15);\n"
+        "  const r = await Subprocess.exec(['/bin/echo', 'WORKER_LOOP']);\n"
+        "  if (r.stdout.trim() !== 'WORKER_LOOP') throw new Error('worker subproc');\n"
+        "  setTimeout(() => report('worker', Process.getTid()), 15);\n"
         "})();\n";
 
     g_assert_true(gum_quick_vm_exec(ui_vm, ui_src, "ui.js", &err));
-    g_assert_true(gum_quick_vm_exec(bg_vm, bg_src, "bg.js", &err));
+    g_assert_true(gum_quick_vm_exec(worker.vm, worker_src, "worker.js", &err));
 
     g_timeout_add(10, on_ui_timer, &st);
     guint guard = g_timeout_add(5000, on_guard_timeout, &st);
@@ -213,21 +254,20 @@ static void test_explicit_constructors_and_dual_loops(void) {
     g_assert_false(st.error_seen);
     g_assert_true(st.ui_timer_fired);
     g_assert_true(st.default_done);
-    g_assert_true(st.bg_done);
-    g_assert_true(st.bg_log_thread == st.ui_thread);
+    g_assert_true(st.worker_done);
 
     guint64 main_tid = test_current_tid();
     g_assert_cmpuint(st.default_tid, ==, main_tid);
-    g_assert_cmpuint(st.bg_tid, !=, main_tid);
+    g_assert_cmpuint(st.worker_tid, !=, main_tid);
 
     gum_quick_vm_close(ui_vm);
-    gum_quick_vm_close(bg_vm);
+    host_worker_vm_stop(&worker);
     g_main_loop_unref(st.loop);
 
-    /* Explicit GMainLoop binding */
+    /* 1c. Explicit GMainLoop context binding via g_main_loop_get_context() */
     GMainContext *custom_ctx = g_main_context_new();
     GMainLoop *custom_loop = g_main_loop_new(custom_ctx, FALSE);
-    GumQuickVm *loop_vm = gum_quick_vm_new_for_loop(custom_loop, &err);
+    GumQuickVm *loop_vm = gum_quick_vm_new(g_main_loop_get_context(custom_loop), &err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_get_context(loop_vm) == custom_ctx);
     g_assert_true(gum_quick_vm_exec(loop_vm,
@@ -248,7 +288,7 @@ static void test_explicit_constructors_and_dual_loops(void) {
 
 static void test_eval_dofile_bytecode_and_globals(void) {
     GError *err = NULL;
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
 
     GVariant *v1 = gum_quick_vm_eval(vm, "21 * 2", "calc.js", &err);
@@ -406,7 +446,7 @@ static void test_unified_host_modules_and_args_parse(void) {
     GError *err = NULL;
     ModUserData ud = { .destroy_count = 0, .factor = 3 };
 
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
 
     /* One unified GumQuickFuncDef table handles GVariant, optional, variadic, and raw JS */
@@ -522,7 +562,7 @@ static JSValue async_never_settle(GumQuickCall *call, gpointer ud) {
 
 static void test_async_host_promises(void) {
     GError *err = NULL;
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
 
     GumQuickPromise *dangling = NULL;
@@ -566,19 +606,19 @@ static void test_async_host_promises(void) {
     gum_quick_promise_resolve(dangling, g_variant_new_int32(1));
     gum_quick_promise_unref(dangling);
 
-    /* Cross-thread worker resolve into a threaded VM */
-    GumQuickVm *tvm = gum_quick_vm_new_threaded(&err);
-    g_assert_no_error(err);
-    gum_quick_vm_register_func(tvm, "fromWorker", async_from_worker, 0, NULL, NULL);
-    g_assert_true(gum_quick_vm_exec(tvm,
+    /* Cross-thread worker resolve into a host-managed worker VM */
+    HostWorkerVm worker;
+    host_worker_vm_start(&worker, "promise-worker");
+    gum_quick_vm_register_func(worker.vm, "fromWorker", async_from_worker, 0, NULL, NULL);
+    g_assert_true(gum_quick_vm_exec(worker.vm,
         "(async () => { globalThis.w = await fromWorker(); })();", "w.js", &err));
-    while (gum_quick_vm_has_pending_activity(tvm))
+    while (gum_quick_vm_has_pending_activity(worker.vm))
         g_usleep(2000);
-    GVariant *wv = gum_quick_vm_get_global(tvm, "w", &err);
+    GVariant *wv = gum_quick_vm_get_global(worker.vm, "w", &err);
     g_assert_nonnull(wv);
     g_assert_cmpstr(g_variant_get_string(wv, NULL), ==, "FROM_WORKER");
     g_variant_unref(wv);
-    gum_quick_vm_close(tvm);
+    host_worker_vm_stop(&worker);
 }
 
 /* ── 5. GumQuickCallback & C -> JS sync/async calls (re-entrant + post-close) ─ */
@@ -631,7 +671,7 @@ static void test_callbacks_and_c_to_js_calls(void) {
     GError *err = NULL;
     CallbackTestState st = { 0 };
 
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
     gum_quick_vm_register_func(vm, "setCb", reg_cb_fn, 1, &st, NULL);
     gum_quick_vm_register_func(vm, "reenter", trigger_reentrant_fn, 1, &st, NULL);
@@ -731,7 +771,7 @@ static void test_multi_vm_class_isolation(void) {
 
     GumQuickVm *vms[3];
     for (int i = 0; i < 3; i++) {
-        vms[i] = gum_quick_vm_new_for_context(ctx, &err);
+        vms[i] = gum_quick_vm_new(ctx, &err);
         g_assert_no_error(err);
         g_assert_true(gum_quick_vm_exec(vms[i], src, "iso.js", &err));
     }
@@ -756,7 +796,7 @@ static void test_raw_quickjs_scope_and_logs(void) {
     GError *err = NULL;
     CaptureState cap = { 0 };
 
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
     gum_quick_vm_set_log_handler(vm, on_capture_log, &cap, NULL);
 
@@ -791,7 +831,7 @@ static void test_raw_quickjs_scope_and_logs(void) {
     gum_quick_vm_close(vm);
 }
 
-/* ── 8. Interrupt infinite JS loop & terminate running threaded VM ───────── */
+/* ── 8. Interrupt infinite JS loop & terminate running worker VM ─────────── */
 
 static JSValue on_spin_started(GumQuickCall *call, gpointer ud) {
     (void)call;
@@ -804,32 +844,32 @@ static void test_interrupt_and_terminate(void) {
     gint spin_started = FALSE;
     CaptureState cap = { 0 };
 
-    GumQuickVm *vm = gum_quick_vm_new_threaded(&err);
-    g_assert_no_error(err);
-    gum_quick_vm_set_error_handler(vm, on_capture_error, &cap, NULL);
-    gum_quick_vm_register_func(vm, "markSpin", on_spin_started, 0, &spin_started, NULL);
+    HostWorkerVm w1;
+    host_worker_vm_start(&w1, "spin-worker");
+    gum_quick_vm_set_error_handler(w1.vm, on_capture_error, &cap, NULL);
+    gum_quick_vm_register_func(w1.vm, "markSpin", on_spin_started, 0, &spin_started, NULL);
 
-    g_assert_true(gum_quick_vm_exec(vm,
+    g_assert_true(gum_quick_vm_exec(w1.vm,
         "globalThis.ping = () => 'STILL_ALIVE';\n"
         "setTimeout(() => { markSpin(); while (true) {} }, 5);\n",
         "spin.js", &err));
 
     while (!g_atomic_int_get(&spin_started))
         g_usleep(1000);
-    gum_quick_vm_interrupt(vm);
+    gum_quick_vm_interrupt(w1.vm);
 
-    GVariant *alive = gum_quick_vm_call(vm, "ping", NULL, &err);
+    GVariant *alive = gum_quick_vm_call(w1.vm, "ping", NULL, &err);
     g_assert_no_error(err);
     g_assert_cmpstr(g_variant_get_string(alive, NULL), ==, "STILL_ALIVE");
     g_variant_unref(alive);
     g_assert_cmpint(cap.error_count, ==, 0);
-    gum_quick_vm_close(vm);
+    host_worker_vm_stop(&w1);
 
-    GumQuickVm *vm2 = gum_quick_vm_new_threaded(&err);
-    g_assert_no_error(err);
-    g_assert_true(gum_quick_vm_exec(vm2, "setInterval(() => {}, 10);", "term.js", &err));
-    gum_quick_vm_terminate(vm2);
-    gum_quick_vm_close(vm2);
+    HostWorkerVm w2;
+    host_worker_vm_start(&w2, "term-worker");
+    g_assert_true(gum_quick_vm_exec(w2.vm, "setInterval(() => {}, 10);", "term.js", &err));
+    gum_quick_vm_terminate(w2.vm);
+    host_worker_vm_stop(&w2);
     capture_reset(&cap);
 }
 
@@ -845,7 +885,7 @@ static void test_hotplug_50x_and_midflight_cancel(void) {
     GError *err = NULL;
 
     gboolean armed = FALSE;
-    GumQuickVm *pvm = gum_quick_vm_new(&err);
+    GumQuickVm *pvm = new_private_vm(&err);
     g_assert_no_error(err);
     gum_quick_vm_register_func(pvm, "markArmed", on_armed_fn, 0, &armed, NULL);
 
@@ -867,7 +907,7 @@ static void test_hotplug_50x_and_midflight_cancel(void) {
     gum_quick_vm_close(pvm);
 
     for (int i = 0; i < 50; i++) {
-        GumQuickVm *hvm = gum_quick_vm_new(&err);
+        GumQuickVm *hvm = new_private_vm(&err);
         g_assert_no_error(err);
         g_assert_true(gum_quick_vm_exec(hvm,
             "setInterval(() => {}, 25); globalThis.doubleIt = x => x * 2;",
@@ -886,7 +926,7 @@ static void test_errors_rejections_and_recovery(void) {
     GError *err = NULL;
     CaptureState cap = { 0 };
 
-    GumQuickVm *vm1 = gum_quick_vm_new(&err);
+    GumQuickVm *vm1 = new_private_vm(&err);
     gum_quick_vm_set_error_handler(vm1, on_capture_error, &cap, NULL);
     g_assert_true(gum_quick_vm_exec(vm1,
         "Promise.reject(new Error('IGNORED')).catch(() => {});", "handled.js", &err));
@@ -895,7 +935,7 @@ static void test_errors_rejections_and_recovery(void) {
     gum_quick_vm_close(vm1);
 
     capture_reset(&cap);
-    GumQuickVm *vm2 = gum_quick_vm_new(&err);
+    GumQuickVm *vm2 = new_private_vm(&err);
     gum_quick_vm_set_error_handler(vm2, on_capture_error, &cap, NULL);
     const char *rej_src =
         "async function asyncFail() {\n"
@@ -914,7 +954,7 @@ static void test_errors_rejections_and_recovery(void) {
 
     capture_reset(&cap);
     gboolean recovered = FALSE;
-    GumQuickVm *vm3 = gum_quick_vm_new(&err);
+    GumQuickVm *vm3 = new_private_vm(&err);
     gum_quick_vm_set_error_handler(vm3, on_capture_error, &cap, NULL);
     gum_quick_vm_register_func(vm3, "markRecovered", on_armed_fn, 0, &recovered, NULL);
     const char *recover_src =
@@ -962,7 +1002,7 @@ static gpointer worker_vm_thread_main(gpointer ud) {
     GError *err = NULL;
 
     /* Each worker thread creates its own private-context VM concurrently */
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_is_owner_thread(vm));
     g_assert_true(gum_quick_vm_get_context(vm) != g_main_context_default());
@@ -1015,8 +1055,8 @@ static gpointer two_vms_one_loop_worker(gpointer ud) {
     GMainLoop *loop = g_main_loop_new(ctx, FALSE);
     *out_tid = test_current_tid();
 
-    GumQuickVm *vm_a = gum_quick_vm_new_for_loop(loop, &err);
-    GumQuickVm *vm_b = gum_quick_vm_new_for_loop(loop, &err);
+    GumQuickVm *vm_a = gum_quick_vm_new(g_main_loop_get_context(loop), &err);
+    GumQuickVm *vm_b = gum_quick_vm_new(g_main_loop_get_context(loop), &err);
     g_assert_no_error(err);
 
     g_assert_true(gum_quick_vm_exec(vm_a,
@@ -1182,7 +1222,7 @@ static void test_thread_handoff_bind_current_thread(void) {
     g_cond_init(&st.cond);
 
     /* Create and configure VM on main thread before handing off */
-    st.vm = gum_quick_vm_new(&err);
+    st.vm = new_private_vm(&err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_is_owner_thread(st.vm));
     g_assert_true(gum_quick_vm_exec(st.vm,
@@ -1365,7 +1405,7 @@ static void test_custom_four_phase_binding_and_native_class(void) {
     GError *err = NULL;
     SensorBinding b = { 0 };
 
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
 
     g_assert_true(gum_quick_vm_register_binding(vm, &k_sensor_binding_def, &b, &err));
@@ -1405,7 +1445,7 @@ static void test_custom_four_phase_binding_and_native_class(void) {
 static void test_host_safe_exit_and_script_args(void) {
     GError *err = NULL;
     CaptureState ec = { 0 };
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
     gum_quick_vm_set_error_handler(vm, on_capture_error, &ec, NULL);
 
@@ -1485,7 +1525,7 @@ static void test_hardening_regressions(void) {
     GError *err = NULL;
     SensorBinding b = { 0 };
 
-    GumQuickVm *vm = gum_quick_vm_new(&err);
+    GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_register_binding(vm, &k_sensor_binding_def, &b, &err));
 
@@ -1556,7 +1596,7 @@ static void test_hardening_regressions(void) {
 
     /* Final review regression: TLA module Process.exit(11) before first await exits cleanly */
     CaptureState tla_cap = { 0 };
-    GumQuickVm *tla_vm = gum_quick_vm_new(&err);
+    GumQuickVm *tla_vm = new_private_vm(&err);
     g_assert_no_error(err);
     gum_quick_vm_set_error_handler(tla_vm, on_capture_error, &tla_cap, NULL);
     g_assert_true(gum_quick_vm_exec(tla_vm,
@@ -1571,7 +1611,7 @@ static void test_hardening_regressions(void) {
     capture_reset(&tla_cap);
 
     /* Final review regression: concurrent worker close() unblocks owner-thread vm_run() */
-    GumQuickVm *close_vm = gum_quick_vm_new(&err);
+    GumQuickVm *close_vm = new_private_vm(&err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_exec(close_vm, "setInterval(() => {}, 50);", "close_race.js", &err));
     GThread *closer = g_thread_new("vm-closer", concurrent_close_worker, g_object_ref(close_vm));
@@ -1579,19 +1619,18 @@ static void test_hardening_regressions(void) {
     g_thread_join(closer);
     g_object_unref(close_vm);
 
-    /* P0-1/P0-2/P0-5: Threaded VM rapid terminate + quit + close race */
+    /* P0-1/P0-2/P0-5: Host-worker VM rapid terminate + quit + close race */
     for (int i = 0; i < 8; i++) {
-        GumQuickVm *tvm = gum_quick_vm_new_threaded(&err);
-        g_assert_no_error(err);
-        g_assert_true(gum_quick_vm_exec(tvm, "setInterval(() => {}, 5);", "t.js", &err));
-        gum_quick_vm_quit(tvm);
-        gum_quick_vm_terminate(tvm);
-        gum_quick_vm_close(tvm);
+        HostWorkerVm tw;
+        host_worker_vm_start(&tw, "race-worker");
+        g_assert_true(gum_quick_vm_exec(tw.vm, "setInterval(() => {}, 5);", "t.js", &err));
+        gum_quick_vm_terminate(tw.vm);
+        host_worker_vm_stop(&tw);
     }
 
     /* Review regressions: GC-owned host entries, ESM regex/template scanner,
      * import.meta.url normalization, and bounded ES-module microtask drain. */
-    GumQuickVm *rev_vm = gum_quick_vm_new(&err);
+    GumQuickVm *rev_vm = new_private_vm(&err);
     g_assert_no_error(err);
 
     for (int i = 1; i <= 300; i++) {

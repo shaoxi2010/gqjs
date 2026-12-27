@@ -45,7 +45,7 @@ meson install -C build --destdir=/path/to/staging
 
 ## 二、独立 CLI (`gqjs`) 使用说明
 
-源码位于 [`tools/gqjs.c`](../tools/gqjs.c)，直接基于 `gum_quick_vm_new(&err)`（主线程私有 `GMainContext`，不污染 `default`）与 `gum_quick_vm_run(vm, TRUE)` 驱动脚本事件循环，并在执行前挂载独立的轻量级 `SIGINT`/`SIGTERM` 信号监听线程（收到信号时同时触发 `gum_quick_vm_quit` 与 `gum_quick_vm_interrupt`，既无早到信号竞态也能即时打断同步死循环）。
+源码位于 [`tools/gqjs.c`](../tools/gqjs.c)，直接基于 `gum_quick_vm_new(NULL, &err)` 与 `gum_quick_vm_run(vm, TRUE)` 驱动脚本事件循环，并在执行前挂载独立的轻量级 `SIGINT`/`SIGTERM` 信号监听线程（收到信号时同时触发 `gum_quick_vm_quit` 与 `gum_quick_vm_interrupt`，既无早到信号竞态也能即时打断同步死循环）。
 
 ### 2.1 子命令、Shebang 直跑与参数透传
 
@@ -117,23 +117,20 @@ executable('my_host', 'host.c',
 
 ---
 
-### 3.2 显式事件循环与多线程 VM 绑定模型
+### 3.2 事件循环与多线程 VM 绑定模型
 
-为避免隐式 `NULL` 意外碰撞全局 `g_main_context_default()`，所有 VM 构造器均**显式声明**事件循环与线程归属：
+`GumQuickVm` **零隐藏后台线程**，仅提供单一构造器 `gum_quick_vm_new(GMainContext *context, GError **error)`，完全对齐 GLib 惯例覆盖两类宿主场景：
 
-| 构造器 | 绑定目标 | 适用场景 |
+| 调用方式 | 绑定目标 | 适用场景 |
 | :--- | :--- | :--- |
-| `gum_quick_vm_new(&err)` | 当前线程**私有 `GMainContext`**（零后台线程） | CLI、多线程工作池（N 个工作线程各自调用互不干扰，不触碰 `default`） |
-| `gum_quick_vm_new_for_context(ctx, &err)` | 显式绑定已有**非 `NULL`** `GMainContext *` | 多 VM 共享一个自定义工作线程上下文（传 `NULL` 返回 `GUM_ERROR_INVALID_ARGUMENT`） |
-| `gum_quick_vm_new_for_loop(loop, &err)` | 显式绑定已有**非 `NULL`** `GMainLoop *` | 已有 `GMainLoop` 的守护进程或服务（传 `NULL` 返回 `GUM_ERROR_INVALID_ARGUMENT`） |
-| `gum_quick_vm_new_for_default_context(&err)` | 显式绑定进程全局 `g_main_context_default()` | GTK / Qt / GLib UI 主线程（零额外线程） |
-| `gum_quick_vm_new_threaded(&err)` | 独立私有 `GMainContext` + 后台 `"gum-js-loop"` 线程 | 宿主没有 GLib 主循环、希望引擎自建后台线程运行 |
+| `gum_quick_vm_new(NULL, &err)` | 当前线程上下文（`g_main_context_ref_thread_default()`） | CLI、GTK / Qt 主线程（自动命中 `g_main_context_default()`）、**Qt `QThread`**（自动命中 `QEventDispatcherGlib` 推入的线程上下文，无需获取 Qt 内部指针） |
+| `gum_quick_vm_new(ctx, &err)` | 调用方创建传入的 `GMainContext *`（如 `g_main_context_new()` 或 `g_main_loop_get_context(loop)`） | 守护进程自定义 `GMainLoop`、单线程多 VM 共享循环、或多线程工作池（每工作线程独立 `GMainContext` 互不干扰） |
 
 **循环驱动、线程所有权与控制接口**：
 - `gum_quick_vm_run(vm, exit_when_idle)`：在当前线程驱动该 VM 的事件循环（`exit_when_idle = TRUE` 在全部异步/保活结束后自动返回；`FALSE` 持续运行直到 `gum_quick_vm_quit(vm)`）。
 - `gum_quick_vm_quit(vm)`：**线程安全**唤醒并退出 `gum_quick_vm_run()`（即使在进入 `run()` 前一刻调用也不会丢失信号）。
 - `gum_quick_vm_pump(vm, may_block)`：推进一次事件循环迭代（适合自定义外层循环或帧循环）。
-- `gum_quick_vm_is_owner_thread(vm)` / `gum_quick_vm_bind_current_thread(vm)`：查询或转移非后台线程 VM 的所属线程（例如主线程初始化并加载脚本，再交给工作线程调用 `bind_current_thread` + `run`）。
+- `gum_quick_vm_is_owner_thread(vm)` / `gum_quick_vm_bind_current_thread(vm)`：查询或转移 VM 的所属线程（例如主线程初始化并加载脚本，再交给宿主工作线程调用 `bind_current_thread` + `run`）。
 - `gum_quick_vm_interrupt(vm)` / `gum_quick_vm_terminate(vm)`：从任意线程安全打断死循环或强停脚本。
 - `gum_quick_vm_set_log_handler(...)` / `gum_quick_vm_set_error_handler(...)`：类型化日志与错误回调（含 `message`/`stack`/`file_name`/`line_number`/`column_number`）。
 - **脚本参数与宿主安全退出码**（`libgumqjs` 内部**永不调用 libc `exit()`**）：
@@ -282,7 +279,7 @@ gum_quick_vm_register_binding (vm, &k_channel_binding, &binding, &err);
 
 ## 四、外部集成线程与生命周期纪律
 
-1. **严格单线程亲和 + 自动跨线程路由**：无论哪种构造模式，所有 JS 执行都严格发生在 VM 绑定的 `owner_thread`（或后台 `"gum-js-loop"` 线程）上。当其他线程调用 `exec`/`eval`/`compile`/`call`/`call_async`/`register_*`/`promise_resolve`/`callback_unref`/`quit`/`close` 时，`GumQuickVm` 会自动安全路由或两阶段唤醒（即使在宿主线程正运行 `gum_quick_vm_run()` 时从另一线程调用 `gum_quick_vm_close()` 也能安全卸载退出，不产生死锁）；详见 [`examples/04_embed_multithread.c`](../examples/04_embed_multithread.c)。
+1. **严格单线程亲和 + 自动跨线程路由**：所有 JS 执行都严格发生在 VM 绑定的 `owner_thread` 上（零引擎内部隐藏线程）。当其他线程调用 `exec`/`eval`/`compile`/`call`/`call_async`/`register_*`/`promise_resolve`/`callback_unref`/`quit`/`close` 时，`GumQuickVm` 会自动安全路由或两阶段唤醒（即使在宿主线程正运行 `gum_quick_vm_run()` 时从另一线程调用 `gum_quick_vm_close()` 也能安全卸载退出，不产生死锁）；详见 [`examples/04_embed_multithread.c`](../examples/04_embed_multithread.c)。
 2. **`call_async` 回调投递线程**：跨线程发起 `gum_quick_vm_call_async` 时，结果回调会派发回**发起调用时的线程默认 `GMainContext`**，调用线程需运行或迭代该上下文以接收结果。
 3. **进程级全局状态**：`Process.setenv` / `Process.chdir` 会修改整个进程状态，多线程多 VM 宿主应避免在脚本中随意修改。
 4. **类型安全的原生能力扩展**：所有面向硬件、驱动或业务 C 接口的扩展均通过 `GumQuickFuncDef`（模块函数表）或 `GumQuickBindingDef`（四阶段原生类）显式注册给目标 VM，避免向脚本暴露裸内存读写与任意符号调用（见 [`examples/03_embed_host_class.c`](../examples/03_embed_host_class.c) 与 [`examples/08_modular_daemon/main.c`](../examples/08_modular_daemon/main.c)）。

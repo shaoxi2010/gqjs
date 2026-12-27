@@ -156,7 +156,7 @@ export async function exit(ctx) {
 | 对比维度 | `main.js`（纯 JS 宿主） | `main.c`（C 宿主 `libgumqjs`） |
 | :--- | :--- | :--- |
 | **运行形态** | 直接由 `gqjs` CLI 执行（支持 `#!` 直跑），无需编译 | 编译链接 `libgumqjs` 与 `gio-unix-2.0` 的独立二进制 |
-| **VM 与隔离模型** | **1 线程 + 1 个 `GumQuickVm`**（所有插件共享同一 `JSRuntime`） | **1 线程 + N 个独立 `GumQuickVm`**（经 `gum_quick_vm_new_for_loop` 共享 1 个 `GMainLoop`） |
+| **VM 与隔离模型** | **1 线程 + 1 个 `GumQuickVm`**（所有插件共享同一 `JSRuntime`） | **1 线程 + N 个独立 `GumQuickVm`**（经 `gum_quick_vm_new(app->ctx, &err)` 共享 1 个 `GMainLoop`） |
 | **全局作用域隔离** | 软隔离（依赖 ESM 模块作用域，插件若修改 `globalThis` 会互相可见） | **硬隔离**（每服务独立 `JSRuntime`/`JSContext`，互不可见） |
 | **热重载实现与残留** | 通过 `Script.load("${file}?rev=N", src)` 绕过 ESM 路径缓存；旧模块定义在进程生命周期内驻留缓存 | 先等待 `exit(ctx)`，再 `gum_quick_vm_close(vm)` **100% 彻底销毁旧运行时**，新建 VM 重新加载，**零模块/闭包/内存残留** |
 | **裸 `setInterval` 崩溃归属** | 仅托管 `ctx.setInterval` 可精准归属熔断；插件若直接调裸 `setInterval` 抛错无法精准定位到子服务 | **全量精准归属**：每 VM 独立绑定 `gum_quick_vm_set_error_handler()`，连插件里裸 `setInterval` 抛错也能精准计入该 VM 并自动熔断销毁 |

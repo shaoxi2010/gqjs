@@ -202,4 +202,4 @@ _gum_quick_module_operation_schedule (op);
   - 所有宿主函数通过单一 `gum_quick_vm_trampoline` 构造 `GumQuickCall` 并复用 `_gum_quick_args_parse_va()`；
   - `gum_quick_vm_create_class`/`create_subclass`/`define_funcs`/`new_constructor`（独立 `host_ctor_class` 强制 `new` 调用）/`gum_quick_call_new_instance`（按 `new.target.prototype` 分配实例以支持 ES6 `class Sub extends HostClass`）/`unwrap` 让外部类与内置 Binding 在行为和内存安全上完全一致；
   - 另提供 `gum_quick_vm_set_args`、`gum_quick_vm_set_script_path`、`gum_quick_vm_get_exit_code` 将脚本参数与宿主安全退出码透传给宿主；
-  - 所有跨线程操作依据 `owner_thread`（非后台模式）或 `js_thread`（后台模式）自动路由到 VM 绑定的 `GMainContext`，确保严格单线程亲和。
+  - 所有跨线程操作依据 `owner_thread` 自动路由到 VM 绑定的 `GMainContext`，确保严格单线程亲和。
