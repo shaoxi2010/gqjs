@@ -131,7 +131,7 @@ console.log(dec.decode(bytes)); // '你好 gqjs 🚀'
 
 零依赖声明式命令行解析 ES 模块（已移出核心运行时，不注入 `globalThis`，由脚本按需 `import`，安装路径为 `<prefix>/share/gumqjs/js/cli.js`；默认读取 `Process.getArgs()`）：
 
-- `import { Cli } from '.../js/cli.js'`（亦支持默认导入 `import Cli from '.../js/cli.js'`）
+- `import { Cli } from 'gumqjs/cli.js'`（已安装环境自动解析 `<prefix>/share/gumqjs/js/cli.js`，开发期可通过 `GQJS_JS_DIR` 指定目录；亦支持相对路径与默认导入 `import Cli from '.../js/cli.js'`）
 - `Cli.parse(spec, argv?): { command, values, positionals, namedPositionals, rest, helpText }`
 - `Cli.formatHelp(spec, commandName?): string` — 生成格式化帮助文本
 - **`spec` 配置项**：
@@ -232,9 +232,10 @@ gc();
 | `Process.isTty(fd)` | `[sync]` | `boolean` | 检测文件描述符（如 `0`/`1`/`2`）是否连接交互终端（`isatty(fd) !== 0`） |
 | `Process.onSignal(sig, callback)` | `[callback]` | `SignalWatcher` | 监听 Unix 信号，`sig` 支持名称（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）或正整数信号编号；返回 `{ isCancelled, cancel() }` 句柄 |
 
-**`Process.onSignal` 退订与保活规则**：
+**`Process.onSignal` 退订、保活与 CLI 信号语义**：
 - 活跃期间自动保活事件循环；
-- 调用 `watcher.cancel()`（幂等，支持在回调内部重入调用）或回调**严格返回 `false`** 即可取消监听。
+- 调用 `watcher.cancel()`（幂等，支持在回调内部重入调用）或回调**严格返回 `false`** 即可取消监听；
+- 在 `gqjs` CLI 中采用与 Node.js 一致的信号语义：当脚本注册了活跃的 `'SIGINT'` 或 `'SIGTERM'` 监听器时，信号将交给 JS 回调处理（可完成异步清理后自行调用 `Process.exit(code)`）；若无活跃监听器（或所有监听器取消后），`gqjs` 执行默认优雅中断退出。
 
 ```js
 const sig = Process.onSignal('SIGUSR1', () => {
@@ -273,7 +274,7 @@ const sig = Process.onSignal('SIGUSR1', () => {
 | 方法 | 返回类型 | 说明 |
 | :--- | :--- | :--- |
 | `Base64.encode(data)` | `string` | 对 `string` / `ArrayBuffer` / `TypedArray` / `number[]` 做 Base64 编码 |
-| `Base64.decode(text)` | `ArrayBuffer` | Base64 解码为 `ArrayBuffer` |
+| `Base64.decode(text)` | `ArrayBuffer` | 严格按 RFC 4648（允许 ASCII 空白与可选尾部 `=` 填充）解码 Base64 为 `ArrayBuffer`，非法字符或错位填充抛错 |
 | `Crypto.randomUUID()` | `string` | 生成随机 UUIDv4 字符串 |
 | `Crypto.randomBytes(size)` | `Uint8Array` | 通过 Linux `getrandom()`（回退 `/dev/urandom`）生成密码学安全随机字节 |
 | `Crypto.getRandomValues(typedArray)` | `TypedArray` | 原地填充整数 `TypedArray` 的 CSPRNG 随机字节（单次上限 65536 字节，超限抛 `RangeError`） |
@@ -293,14 +294,14 @@ const sig = Process.onSignal('SIGUSR1', () => {
   - `[sync]` `kf.loadFromData(text): KeyFile`（返回 `this`）
   - `[sync]` `kf.toData(): string`（序列化为 INI 文本）
   - `[sync]` `kf.saveSync(path): void`（同步写盘）
-  - **`[async]`** `kf.save(path): Promise<void>`（异步原子替换写盘，需 `await`）
+  - **`[async]`** `kf.save(path, options?: { signal?, timeout? }): Promise<void>`（异步原子替换写盘，需 `await`）
 - **结构检查与删除**：
   - `kf.getGroups(): string[]` / `kf.getKeys(group): string[]`
   - `kf.hasGroup(group): boolean` / `kf.hasKey(group, key): boolean`
   - `kf.removeGroup(group): void` / `kf.removeKey(group, key): void`
 - **读取（支持可选 `defaultValue`，找不到键或组时返回默认值而非抛错）**：
   - `kf.getString(group, key, defaultValue?)`
-  - `kf.getInteger(group, key, defaultValue?)`（64 位整数）
+  - `kf.getInteger(group, key, defaultValue?)`（64 位整数，返回 JS `number`；超出安全整数范围 $\pm(2^{53}-1)$ 请使用 `getString` + `BigInt` 保持精度）
   - `kf.getDouble(group, key, defaultValue?)`
   - `kf.getBoolean(group, key, defaultValue?)`
   - `kf.getStringList(group, key, defaultValue?)`
@@ -358,7 +359,7 @@ interface XmlElement {
 - **树查询辅助**：
   - `Xml.find(node: XmlElement, name: string): XmlElement | null` — 返回第一个标签名为 `name` 的直接子元素。
   - `Xml.findAll(node: XmlElement, name?: string): XmlElement[]` — 返回匹配的直接子元素数组（省略 `name` 时返回全部直接子元素对象，自动过滤文本节点）。
-  - `Xml.textOf(node: XmlElement | string): string` — 递归提取节点及其后代拼接后的纯文本内容。
+  - `Xml.textOf(node: XmlElement | string, options?: { maxDepth?: number }): string` — 递归提取节点及其后代拼接后的纯文本内容（默认 `maxDepth: 256`，上限 `4096`）。
 
 ```js
 // 解析 D-Bus Introspection XML
@@ -393,6 +394,7 @@ const out = Xml.stringify({
     - `env?: Record<string, string | null>` — 覆盖环境变量（值为 `null`/`undefined` 表示取消该变量）
     - `clearEnv?: boolean` — 设为 `true` 时先清空继承环境再应用 `env`
     - `stdin?: string | ArrayBuffer | ArrayBufferView` — 一次性写入子进程标准输入并关闭 stdin 管道
+    - `signal?: AbortSignal` / `timeout?: number` — 单次取消或超时（毫秒）
 - `[sync]` `Subprocess.spawn(argv: string[], options?): Subprocess`
   - 同步启动子进程，返回 `Subprocess` 实例：
     - `options`（可选）：`cwd`、`env`、`clearEnv`、以及标准 I/O 重定向：
@@ -403,7 +405,7 @@ const out = Xml.stringify({
     - `[sync]` `proc.stdin: OutputStream | null` — 仅 `stdin: 'pipe'` 时非 `null`（异步 `.write`/`.writeAll`/`.close`）
     - `[sync]` `proc.stdout: InputStream | null` — 仅 `stdout: 'pipe'` 时非 `null`（异步 `.read`/`.readAll`/`.close`）
     - `[sync]` `proc.stderr: InputStream | null` — 仅 `stderr: 'pipe'` 时非 `null`
-    - **`[async]`** `proc.wait(): Promise<number>` — 异步等待退出并返回退出码
+    - **`[async]`** `proc.wait(options?: { signal?, timeout? }): Promise<number>` — 异步等待退出并返回退出码
     - `[sync]` `proc.sendSignal(signum: number): void` — 向子进程发送信号（如 `15` `SIGTERM`）
     - `[sync]` `proc.forceExit(): void` — 立即强杀子进程（`SIGKILL`）
 - **Shell 命令行辅助 `[sync]`**：
@@ -465,7 +467,7 @@ console.log('最终摘要:', cs.getString());
   - `[sync]` `File.readAllText(path): string`（RFC 3629 严格 UTF-8 校验，允许 `/proc/<pid>/cmdline` 等含嵌入式 `\0` 的文本）
   - `[sync]` `File.writeAllBytes(path, bytes): void`（原子写，`bytes` 须为二进制类型，不接受 `string`）
   - `[sync]` `File.writeAllText(path, text): void`（原子写完整 UTF-8 文本，保留嵌入式 `\0`）
-  - **`[async]`** `File.replaceContents(path, data): Promise<void>`（异步原子替换写，需 `await`，`data` 支持字符串或二进制）
+  - **`[async]`** `File.replaceContents(path, data, options?: { signal?, timeout? }): Promise<void>`（异步原子替换写，需 `await`，`data` 支持字符串或二进制）
   - `[sync]` `File.writeSysfs(path, data): number`（直写 `open/write/close`，专为 `/sys`、`/proc` 虚拟文件设计，返回写入字节数）
   - `[sync]` `File.mmap(path): ArrayBuffer`（内存映射返回 `ArrayBuffer`：可写文件零拷贝映射；只读文件自动降级为可写内存副本以避免写入触发段错误；0 字节文件返回空 `ArrayBuffer`）
 - **流式句柄 `new File(path, mode)` `[sync]`**（封装 C `fopen`，如 `'r'`, `'w'`, `'a+'`, `'rb'`）：
@@ -603,6 +605,8 @@ const udp = await Socket.bind({
   broadcast: false,        // SO_BROADCAST
   multicastLoopback: true, // IP_MULTICAST_LOOP
   multicastTtl: 1,         // [0, 255]
+  signal: undefined,       // 可选 AbortSignal
+  timeout: undefined,      // 可选超时毫秒数
 });
 ```
 
@@ -649,13 +653,13 @@ await clientTask;
 
 ### 10.1 获取总线连接 `[async]`
 
-- **`[async]`** `const bus = await DBus.session(): Promise<DBusConnection>` — 连接会话总线
-- **`[async]`** `const bus = await DBus.system(): Promise<DBusConnection>` — 连接系统总线
+- **`[async]`** `const bus = await DBus.session(options?: { signal?, timeout? }): Promise<DBusConnection>` — 连接会话总线
+- **`[async]`** `const bus = await DBus.system(options?: { signal?, timeout? }): Promise<DBusConnection>` — 连接系统总线
   *(重复调用会自动复用同一个 `DBusConnection` 包装实例。)*
 
 ### 10.2 客户端调用与信号订阅 `[async]` / `[callback]`
 
-- **`[async]`** `await bus.call(busName, path, iface, method, sig = null, args = null): Promise<any>`
+- **`[async]`** `await bus.call(busName, path, iface, method, sig = null, args = null, options?: { signal?, timeout? }): Promise<any>`
   - 前置校验合法 D-Bus 总线名、对象路径、接口名与方法名（非法参数立即 reject，绝不挂起）；
   - 无参调用：`sig` 与 `args` 传 `null` 或省略；
   - 返回值自动解包：0 个输出参数 -> `undefined`；1 个输出参数 -> 直接返回该值；$\ge 2$ 个输出参数 -> 返回数组 `[out0, out1, ...]`。
@@ -685,7 +689,7 @@ await clientTask;
 | `as`, `ai`, `a*` | `Array` | `Array` | **传单个数组参数时须再包一层数组**：例如 `call(..., 'as', [['a', 'b']])`！ |
 | `a{*}` | 普通 JS 对象 `{ k: v }` | 普通 JS 对象 | 支持字符串/路径/签名键（`a{s*}`、`a{o*}`）及数值/布尔键字典（`a{i*}`、`a{u*}`、`a{x*}`、`a{t*}` 等） |
 | `v` (variant) | 自动拆箱为内层 JS 值 | `bool -> b`；32 位整数 -> `i`；53 位安全整数 -> `x`；其余数值（含 `-0.0`）-> `d`；`BigInt` -> `x`/`t`；`Array -> av`；`ArrayBuffer`/`TypedArray`/`DataView` -> `ay`；普通对象 -> `a{sv}`；其余 -> `s` | 拒绝 `null`/`undefined`、已分离（detached）缓冲区与含 `\0` 的键/字符串；自动递归封箱/拆箱（内置 64 层深度防循环引用） |
-| `( ... )` | `Array` | `Array` | **顶层仅含单个结构体参数 `(su)` 时须使用外层参数元组签名 `'((su))'`**，例如 `call(..., '((su))', [['k', 1]])`（因为单层 `'(su)'` 表示两个参数 `s` 与 `u`） |
+| `( ... )` | `Array` | `Array` | 顶层单个结构体参数可直接使用 `'(su)'`（传入 `[['k', 1]]`），亦兼容外层参数元组写法 `'((su))'` |
 
 ### 10.5 D-Bus 服务端 + 客户端完整样例
 
@@ -756,7 +760,7 @@ bus.unexportObject(expId);
     - `bindText(index, value)`
     - `bindBlob(index, bytes)`（支持 `ArrayBuffer`/`TypedArray`/`number[]`/`string`，含 0 字节 `BLOB`）
     - `bindNull(index)`
-  - 执行：`stmt.step(): any[] | null`（有行返回列值数组，结束返回 `null`）、`stmt.reset(): void`（重置以便再次绑定执行）
+  - 执行：`stmt.step(): any[] | null`（有行返回列值数组，结束返回 `null`；整数列返回 JS `number`，超出 $\pm(2^{53}-1)$ 时建议在 SQL 中 `CAST(col AS TEXT)` 后转 `BigInt`；若所属 `db` 已 `close()` 则抛 `'database is closed'`）、`stmt.reset(): void`（重置以便再次绑定执行）
 
 ```js
 const db = SqliteDatabase.open(':memory:');

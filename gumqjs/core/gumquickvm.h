@@ -107,7 +107,10 @@ typedef void (* GumQuickAsyncCallReady) (GVariant * result, const GError * error
  */
 GUM_API GumQuickVm * gum_quick_vm_new (GMainContext * context, GError ** error);
 
-/* Cleanly unload, cancel pending async work/bindings, and release the VM. */
+/*
+ * Cleanly unload, cancel pending async work/bindings, and consume the caller's
+ * GObject reference to @self (calls g_object_unref). Do not use @self afterward.
+ */
 GUM_API void gum_quick_vm_close (GumQuickVm * self);
 
 /* ── Event-Loop Driving & Thread Ownership ───────────────────────────────── */
@@ -284,6 +287,11 @@ GUM_API GVariant * gum_quick_vm_call (GumQuickVm * self, const gchar * func_path
     GVariant * args, GError ** error);
 GUM_API GVariant * gum_quick_vm_call_va (GumQuickVm * self, const gchar * func_path,
     GError ** error, const gchar * format, ...);
+/*
+ * Async C -> JS call (awaits returned Promises). Delivers @callback on the
+ * caller's thread-default GMainContext, and notifies with an error if the
+ * Promise is abandoned or the VM closes before settlement.
+ */
 GUM_API void gum_quick_vm_call_async (GumQuickVm * self, const gchar * func_path,
     GVariant * args, GumQuickAsyncCallReady callback, gpointer user_data,
     GDestroyNotify destroy);

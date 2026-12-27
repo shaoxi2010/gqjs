@@ -31,6 +31,9 @@ meson test -C build --print-errorlogs
 meson setup build-static -Ddefault_library=static -Dbuild_tests=true
 meson compile -C build-static
 
+# 如需显式启用/禁用 SQLite3 绑定（默认 auto）
+meson setup build-nosqlite -Dsqlite=disabled -Dbuild_tests=true
+
 # 安装共享库、头文件、pkg-config 与 gqjs CLI
 meson install -C build --destdir=/path/to/staging
 ```
@@ -40,13 +43,13 @@ meson install -C build --destdir=/path/to/staging
 - 公开头文件：`<prefix>/include/gumqjs/{gumquick.h,gumquickvm.h,gumdefs.h,quickjs.h}`
 - `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`）
 - 命令行工具：`<prefix>/bin/gqjs`
-- 独立可选纯 JS 模块：`<prefix>/share/gumqjs/js/cli.js`
+- 独立可选纯 JS 模块：`<prefix>/share/gumqjs/js/cli.js`（支持裸导入 `import { Cli } from 'gumqjs/cli.js'`，开发期可通过 `GQJS_JS_DIR` 覆盖搜索目录）
 
 ---
 
 ## 二、独立 CLI (`gqjs`) 使用说明
 
-源码位于 [`tools/gqjs.c`](../tools/gqjs.c)，直接基于 `gum_quick_vm_new(NULL, &err)` 与 `gum_quick_vm_run(vm, TRUE)` 驱动脚本事件循环，并在执行前挂载独立的轻量级 `SIGINT`/`SIGTERM` 信号监听线程（收到信号时同时触发 `gum_quick_vm_quit` 与 `gum_quick_vm_interrupt`，既无早到信号竞态也能即时打断同步死循环）。
+源码位于 [`tools/gqjs.c`](../tools/gqjs.c)，直接基于 `gum_quick_vm_new(NULL, &err)` 与 `gum_quick_vm_run(vm, TRUE)` 驱动脚本事件循环，并在执行前挂载独立的轻量级 `SIGINT`/`SIGTERM` 信号监听线程（采用与 Node.js 一致的信号语义：当脚本存在活跃 `Process.onSignal('SIGINT'|'SIGTERM', ...)` 监听器时自动让渡给 JS 处理；无监听器时立即触发 `gum_quick_vm_quit` + `gum_quick_vm_interrupt`，既无早到信号竞态也能即时打断同步死循环）。
 
 ### 2.1 子命令、Shebang 直跑与参数透传
 
@@ -65,7 +68,8 @@ gqjs run script.qjs --flag value
 # 4. 内联执行代码片段（支持代码前 -- 保护以及代码后 -- 透传脚本参数）
 gqjs eval "console.log(Process.getArgs())" -- -a --name=gqjs
 
-# 5. 将 JS 源码预编译为 QuickJS 字节码（原生支持首行 #!）
+# 5. 将 JS 源码（支持脚本、单文件 ES Module、顶层 await 与首行 #!）预编译为 QuickJS 字节码
+#    注意：单文件 ESM 字节码只记录 import specifier，外部依赖模块在运行时相对 .qjs 目录动态加载
 gqjs compile app.js -o app.qjs
 
 # 6. 查看版本与帮助
@@ -138,7 +142,8 @@ executable('my_host', 'host.c',
 - **脚本参数与宿主安全退出码**（`libgumqjs` 内部**永不调用 libc `exit()`**）：
   - `gum_quick_vm_set_args(vm, argc, argv)` / `gum_quick_vm_set_script_path(vm, path)`：为该 VM 注入 `Process.getArgs()` 与 `Process.getScriptPath()`（`gum_quick_vm_dofile()` 会自动设置规范化后的绝对路径）。
   - `gum_quick_vm_get_exit_code(vm, &has_exited)`：读取脚本通过 `Process.exit(code)` 或 `Process.setExitCode(code)` 设置的退出码；当 JS 调用 `Process.exit(code)` 时仅干净停止该 VM（自动触发 `gum_quick_vm_quit(vm)` 且不污染错误回调），绝不会杀死宿主进程。
-- `gum_quick_vm_close(vm)`：触发四阶段卸载（取消挂起 GIO/Promise/定时器/自定义 Binding、回收 `JSRuntime`、触发 `GDestroyNotify`）并释放 VM。
+- `gum_quick_vm_has_signal_handler(vm, signum, &dispatch_count)`：线程安全查询 JS 当前是否通过 `Process.onSignal()` 监听指定 Unix 信号（及累计派发次数），供 CLI 或宿主与 JS 信号处理器协同。
+- `gum_quick_vm_close(vm)`：触发四阶段卸载（取消挂起 GIO/Promise/定时器/自定义 Binding、回收 `JSRuntime`、触发 `GDestroyNotify`）并**消费调用方持有的那份 `GObject` 引用**（内部执行 `g_object_unref(vm)`，调用后不得再释放或访问 `vm`）。
 
 ---
 
@@ -289,7 +294,7 @@ gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) -o my_addon.so
 - **全局变量与直调函数**：
   - `gum_quick_vm_set_global(vm, "App.config.fps", g_variant_new_int32(60), &err)` / `gum_quick_vm_get_global(...)`
   - `gum_quick_vm_call(vm, "counter.add", args, &err)` / `gum_quick_vm_call_va(vm, "counter.add", &err, "(ii)", 10, 5)`（点分路径自动绑定 `this`）
-  - `gum_quick_vm_call_async(vm, "counter.fetchAsync", args, ready_cb, ud, destroy)`（自动 `await` JS `async` 函数返回的 `Promise`，完成回调投递回调用线程的线程默认 `GMainContext`）
+  - `gum_quick_vm_call_async(vm, "counter.fetchAsync", args, ready_cb, ud, destroy)`（自动 `await` JS `async` 函数返回的 `Promise`，完成回调投递回调用线程的线程默认 `GMainContext`；若 Promise 永不 settle 而被 GC 或 VM 关闭，亦保证异步以错误回调通知调用方）
 - **生命周期安全回调句柄**：
   - `gum_quick_callback_call[_va|_async](cb, ...)` / `gum_quick_callback_is_valid(cb)` / `gum_quick_callback_unref(cb)`（即使在 `gum_quick_vm_close(vm)` 之后 unref 或调用也不会 UAF）
 - **直接访问 QuickJS**：

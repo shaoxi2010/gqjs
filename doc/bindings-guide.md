@@ -97,7 +97,7 @@ Core -> File -> Checksum(+Crypto) -> Stream -> Socket(依赖 Stream)
 1. **轻量句柄直管模式**（无异步挂起操作的同步对象，如 `KeyFile`、`Checksum`、`File`、`Fs.Dir`、`SqliteDatabase`）：
    - `JS_SetOpaque(obj, native_ptr)`，在 `JSClassDef.finalizer` 中释放 `native_ptr`。
 2. **`GumQuickObjectManager` 托管模式**（支持异步取消、并发串行化、卸载排空的 GObject，如 `IOStream`、`SocketListener`、`SocketConnection`、`DatagramSocket`、`Subprocess`、`DBusConnection`）：
-   - `_gum_quick_object_manager_add(mgr, ctx, wrapper, gobject_handle)` 以 `handle` 指针为键查重（同一底层 `GObject *` 不可重复 `add`，单例需先 `_lookup()`），通过私有不可暴露类 `_ObjectFinalizer` 挂接隐藏不可写属性 `$r`，自动随 GC 释放 `cancellable` 与 `handle`；可覆盖 `handle_destroy` 在 GC 时做额外清理（如 `Subprocess` 强杀残留子进程）。
+   - `_gum_quick_object_manager_add(mgr, ctx, wrapper, gobject_handle)` 以 `handle` 指针为键查重（同一底层 `GObject *` 不可重复 `add`，单例需先 `_lookup()`），通过原生 `JSClassDef.finalizer = _gum_quick_object_finalize`（对 JS 不可见的 C 层 opaque）自动随 GC 释放 `cancellable` 与 `handle`；可覆盖 `handle_destroy` 在 GC 时做额外清理（如 `Subprocess` 强杀残留子进程）。
 
 #### 1.4.3 异步操作规范（`GumQuickObjectOperation` / `GumQuickModuleOperation`）
 
@@ -116,7 +116,7 @@ _gum_quick_module_operation_schedule (op);
 ```
 
 - 需等待其他对象操作空闲后再执行（如 `IOStream.close()` 等 `input`/`output` 结束）时使用 `_gum_quick_object_operation_schedule_when_idle(op, deps)`；
-- 在 `gumqjs/runtime/core.js` 中用 `promisify` 或 `promisifyPartial` 包装为 `Promise`。
+- 在 `gumqjs/runtime/core.js` 中用 `promisifyCancelable` 包装为支持 `{ signal, timeout }` 的 `Promise`（带 `propName` 时自动在失败错误上附带 `partialData`/`partialSize`）。
 
 #### 1.4.4 新增一个内置 Binding 的端到端 Checklist
 
@@ -132,9 +132,9 @@ _gum_quick_module_operation_schedule (op);
 
 ### 2.1 `Core` 核心原语、ESM 加载器与共享 `GumQuickVariant`（`gumqjs/core/` + `runtime/*.js`）
 
-- **挂接点**：根原语（`_setTimeout`/`_setInterval`/`_clearTimer`/`_setTimerKeepAlive`/`_createCancellable`/`_cancelCancellable`/`gc`/`_emitLog`/`_emitError`/`_setUnhandledExceptionCallback`）、`Script`（`runtime`/`version`/`evaluate`/`load`/`nextTick`/`pin`/`unpin`），以及私有不可暴露的 `_ObjectFinalizer`（仅用于 `GumQuickObjectManager` 隐藏属性 `$r` 的 GC 清理）。
+- **挂接点**：根原语（`_setTimeout`/`_setInterval`/`clearTimeout`/`clearInterval`/`_setTimerKeepAlive`/`_createCancellable`/`gc`/`_emitLog`/`_emitError`/`_setUnhandledExceptionCallback`）、`Script`（`runtime`/`version`/`evaluate`/`load`/`nextTick`/`pin`/`unpin`），以及由 `GumQuickObjectManager` 共享的原生 `JSClassDef.finalizer`（`_gum_quick_object_finalize`）。
 - **关键实现**：
-  - **定时器与单次操作取消**：`GumQuickScheduledCallback` 封装 `g_idle_source_new`/`g_timeout_source_new`（支持 `keep_alive` 控制，供 `AbortSignal.timeout` 按需保活），统一在 `_gum_quick_scope_perform_pending_io()` attach 到 `js_context`；`_createCancellable`/`_cancelCancellable` 将 JS `AbortSignal` 级联映射到底层 `GCancellable`。
+  - **定时器与单次操作取消**：`GumQuickScheduledCallback` 封装 `g_idle_source_new`/`g_timeout_source_new`（支持 `keep_alive` 控制，供 `AbortSignal.timeout` 按需保活），统一在 `_gum_quick_scope_perform_pending_io()` attach 到 `js_context`；`_createCancellable` 返回带 `.cancel()`/`.isCancelled` 的 `Cancellable` 对象，将 JS `AbortSignal` 级联映射到底层 `GCancellable`。
   - **类型化日志/错误通道**：`console.*` 与 `error-handler.js` 直调 `_emitLog` / `_emitError`，零 JSON 序列化；`error-handler.js` 定制 V8 兼容的 `Error.prepareStackTrace`（格式化 quickjs-ng `CallSite[]` 堆栈与行列号）。
   - **共享 `GVariant <-> JS` 引擎（`gumquickvariant.{h,c}`）**：公开 `gum_quick_variant[_take]_to_js`（64 位超安全整数自动保真为 `BigInt`）与动态 `gum_quick_js_to_variant`（64 层循环引用保护、严格 `BigInt` 十进制范围校验、`maybe` 保真容器内 `null`、`ArrayBuffer`/`TypedArray`/`DataView`、拒绝已分离缓冲区与含 `\0` 字典键），同时提供内部类型化 `_gum_quick_js_to_variant_typed` 专供 D-Bus（严格校验 `o`/`g`/`s`、拒绝嵌入式 `\0`、支持 `a{is}`/`a{xs}`/`a{ts}` 等非字符串键字典与对齐动态规则的嵌套 `v`）。
   - **独立 ESM / 字节码加载器（`gumquickesm.{h,c}`）**：首行 `#!` 直接复用上游 `quickjs-ng` 原生 ES2023 Hashbang 解析（零拷贝保留行号）；模块规范化器优先查虚拟 `es_assets`，未命中时按相对/绝对路径在磁盘查找（自动补全 `.js`/`.mjs` 与目录 `index.js`/`index.mjs` 并经 `realpath` 去重确保 ESM 单例），同时注入 `import.meta.url` 与 `import.meta.dirname`；内置运行时经 `gum_es_program_load_runtime()` 同步加载。
@@ -151,7 +151,7 @@ _gum_quick_module_operation_schedule (op);
 ### 2.3 Unix 信号 `SignalWatcher`（`bindings/glib/gumquicksignal.c`）
 
 - **挂接点**：`Process.onSignal(sig, cb)`，返回不暴露构造器的 `SignalWatcher` 实例（`isCancelled` 只读属性 + 幂等 `cancel()`）。
-- **实现**：`parse_unix_signal()` 同时支持信号名（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）与数字编号，底层 `g_unix_signal_source_new` attach 到 `js_context`，以原子引用计数结构体登记在 `glib->signal_sources` 哈希集合（纳入 `has_pending_activity` 保活）；回调严格返回 `false` 或调用 `watcher.cancel()` 或 VM `_flush` 时安全解绑。
+- **实现**：`parse_unix_signal()` 同时支持信号名（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）与数字编号。内部按 6 个支持信号维护固定 `GumQuickSignalSlot` 槽位（同信号多监听器共用 1 个 `g_unix_signal_source_new` 并按注册顺序派发），通过原子 `signal_active_counts`/`signal_dispatch_counts` 同步纳入 `has_pending_activity` 保活与 `gum_quick_vm_has_signal_handler()` 线程安全查询（供 `gqjs` CLI 按 Node.js 语义将 `SIGINT`/`SIGTERM` 让渡给活跃 JS 监听器）；回调严格返回 `false`、调用 `watcher.cancel()` 或 VM `_flush` 时安全解绑。
 
 ### 2.4 `KeyFile` 与 `Xml`（`bindings/glib/gumquickkeyfile.c`、`gumquickxml.c` + `core.js`）
 
@@ -181,7 +181,7 @@ _gum_quick_module_operation_schedule (op);
 
 ### 2.10 `Stream` 异步流族（`bindings/io/gumquickstream.{h,c}` + `core.js`）
 
-- **挂接点**：`IOStream`、`InputStream`、`OutputStream`、`UnixInputStream`、`UnixOutputStream`。全部由 `GumQuickObjectManager` 托管，读写关闭经 `GumQuickObjectOperation` 异步执行（支持单次 `{ signal, timeout }` 级联取消），`readAll`/`writeAll` 失败时通过 `promisifyPartial` 附带 `partialData`/`partialSize`；并提供内部包装辅助 `_gum_quick_stream_wrap_input` / `_gum_quick_stream_wrap_output` 供 `Subprocess` 管道复用。
+- **挂接点**：`IOStream`、`InputStream`、`OutputStream`、`UnixInputStream`、`UnixOutputStream`。全部由 `GumQuickObjectManager` 托管，读写关闭经 `GumQuickObjectOperation` 异步执行（支持单次 `{ signal, timeout }` 级联取消），`readAll`/`writeAll` 失败时通过 `promisifyCancelable` 附带 `partialData`/`partialSize`；并提供内部包装辅助 `_gum_quick_stream_wrap_input` / `_gum_quick_stream_wrap_output` 供 `Subprocess` 管道复用。
 
 ### 2.11 `Socket` 网络套接字族（`bindings/io/gumquicksocket.{h,c}`、`gumquicktls.c`、`gumquickdatagram.c` + `core.js`）
 
@@ -195,11 +195,12 @@ _gum_quick_module_operation_schedule (op);
 
 - **挂接点**：`HAVE_SQLITE` 条件编译，暴露 `SqliteDatabase`。每 VM 注册独立互斥锁保护的 `GumMemoryVfs` 支持 `openInline()`/`dump()`，全同步参数绑定与列元数据读取。
 
-### 2.14 宿主统一绑定桥（`gumqjs/core/gumquickvm.h` + `gumquickhost.c` / `gumquickeval.c`）
+### 2.14 宿主统一绑定桥与原生 `.so` 模块（`gumqjs/core/gumquickvm.h` + `gumquickhost.c` / `gumquickeval.c`）
 
-- **挂接点**：按 VM 实例动态注册函数表（`GumQuickFuncDef`）与四阶段原生类绑定（`GumQuickBindingDef`）。
+- **挂接点**：按 VM 实例动态注册函数表（`GumQuickFuncDef`）、四阶段原生类绑定（`GumQuickBindingDef`）以及可按需加载的原生 `.so` 扩展模块（`GumQuickModuleDef` / `GUM_QUICK_MODULE` / `GUM_QUICK_MODULE_DEFINE`）。
 - **实现**：
   - 所有宿主函数通过单一 `gum_quick_vm_trampoline` 构造 `GumQuickCall` 并复用 `_gum_quick_args_parse_va()`；
   - `gum_quick_vm_create_class`/`create_subclass`/`define_funcs`/`new_constructor`（独立 `host_ctor_class` 强制 `new` 调用）/`gum_quick_call_new_instance`（按 `new.target.prototype` 分配实例以支持 ES6 `class Sub extends HostClass`）/`unwrap` 让外部类与内置 Binding 在行为和内存安全上完全一致；
-  - 另提供 `gum_quick_vm_set_args`、`gum_quick_vm_set_script_path`、`gum_quick_vm_get_exit_code` 将脚本参数与宿主安全退出码透传给宿主；
+  - 原生 `.so` 模块通过 `gum_quick_vm_set_native_module_policy`（`DISABLED` / `ALLOWLIST` / `ALLOW_ALL`）、`gum_quick_vm_add_native_module_dir` 与 `gum_quick_vm_load_native_module` 管理，先校验 ABI 与描述符符号后再 `RTLD_NODELETE` 驻留，并按 VM 独立执行 `init`/`flush`/`dispose`/`finalize` 四阶段协议；
+  - 另提供 `gum_quick_vm_set_args`、`gum_quick_vm_set_script_path`、`gum_quick_vm_get_exit_code`、`gum_quick_vm_has_signal_handler` 将脚本参数、宿主安全退出码与信号监听状态透传给宿主；
   - 所有跨线程操作依据 `owner_thread` 自动路由到 VM 绑定的 `GMainContext`，确保严格单线程亲和。

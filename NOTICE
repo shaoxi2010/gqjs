@@ -78,7 +78,7 @@ file for the full license text and binary distribution exception.
 --------------------------------------------------------------------------------
 
 Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
-- `gumqjs/core/{gumdefs.h,gumquickvm.h,gumquickvm-priv.h,gumquickvm.c,
+- `gumqjs/core/{gumdefs.h,gumquick.h,gumquickvm.h,gumquickvm-priv.h,gumquickvm.c,
   gumquickeval.c,gumquickhost.c,gumquickvariant.h,gumquickvariant.c}`
 - `gumqjs/runtime/{abort.js,runtime.gresource.xml}`, `js/cli.js`
 - `bindings/glib/{gumquickglib.h,gumquickglib.c,gumquickprocess.c,
@@ -87,4 +87,5 @@ Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
 - `bindings/io/{gumquickfs.h,gumquickfs.c,gumquickfilemonitor.h,
   gumquickfilemonitor.c,gumquicktls.c,gumquickdatagram.c}`
 - `bindings/dbus/{gumquickdbus.h,gumquickdbus.c}`
-- `tools/gqjs.c`, `meson.build`, `examples/`, `tests/`, `doc/`
+- `tools/gqjs.c`, `meson.build`, `meson.options`, `libgumqjs.map`,
+  `examples/`, `tests/`, `doc/`
