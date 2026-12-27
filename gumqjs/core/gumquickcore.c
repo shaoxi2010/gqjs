@@ -218,6 +218,52 @@ _gum_quick_core_init (GumQuickCore * self,
   JS_SetPropertyFunctionList (ctx, proto, gumjs_cancellable_entries,
       G_N_ELEMENTS (gumjs_cancellable_entries));
 
+  self->data_view_class = 0;
+  self->shared_array_buffer_class = 0;
+  {
+    JSValue ab = JS_NewArrayBufferCopy (ctx, NULL, 0);
+    if (!JS_IsException (ab))
+    {
+      JSValue dv_ctor = JS_GetPropertyStr (ctx, ns, "DataView");
+      if (JS_IsFunction (ctx, dv_ctor))
+      {
+        JSValue dv = JS_CallConstructor (ctx, dv_ctor, 1, &ab);
+        if (!JS_IsException (dv))
+          self->data_view_class = JS_GetClassID (dv);
+        else
+          JS_FreeValue (ctx, JS_GetException (ctx));
+        JS_FreeValue (ctx, dv);
+      }
+      else if (JS_IsException (dv_ctor))
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      }
+      JS_FreeValue (ctx, dv_ctor);
+      JS_FreeValue (ctx, ab);
+    }
+    else
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+
+    JSValue sab_ctor = JS_GetPropertyStr (ctx, ns, "SharedArrayBuffer");
+    if (JS_IsFunction (ctx, sab_ctor))
+    {
+      JSValue zero = JS_NewInt32 (ctx, 0);
+      JSValue sab = JS_CallConstructor (ctx, sab_ctor, 1, &zero);
+      if (!JS_IsException (sab))
+        self->shared_array_buffer_class = JS_GetClassID (sab);
+      else
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      JS_FreeValue (ctx, sab);
+    }
+    else if (JS_IsException (sab_ctor))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+    JS_FreeValue (ctx, sab_ctor);
+  }
+
   obj = JS_NewObject (ctx);
   JS_SetPropertyFunctionList (ctx, obj, gumjs_script_entries,
       G_N_ELEMENTS (gumjs_script_entries));

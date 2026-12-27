@@ -13,10 +13,11 @@
 #include <math.h>
 #include <string.h>
 
-#define GUM_QUICK_VARIANT_MAX_DEPTH 64
-#define GUM_QUICK_MAX_SAFE_INT      ((gint64) 9007199254740991LL)
-#define GUM_QUICK_MAX_SAFE_UINT     ((guint64) 9007199254740991ULL)
-#define GUM_QUICK_MAX_SAFE_INT_D    9007199254740991.0
+#define GUM_QUICK_VARIANT_MAX_DEPTH     64
+#define GUM_QUICK_VARIANT_MAX_ARRAY_LEN (1024 * 1024)
+#define GUM_QUICK_MAX_SAFE_INT          ((gint64) 9007199254740991LL)
+#define GUM_QUICK_MAX_SAFE_UINT         ((guint64) 9007199254740991ULL)
+#define GUM_QUICK_MAX_SAFE_INT_D        9007199254740991.0
 
 static gboolean
 variant_validate_utf8_no_nul (const char * s,
@@ -69,14 +70,17 @@ variant_set_js_exception_error (JSContext * ctx,
   return FALSE;
 }
 
-JSValue
-gum_quick_variant_to_js (JSContext * ctx,
-                       GVariant * value)
+static JSValue
+gum_quick_variant_to_js_depth (JSContext * ctx,
+                               GVariant * value,
+                               guint depth)
 {
   const GVariantType * t;
 
   if (value == NULL)
     return JS_NULL;
+  if (depth > GUM_QUICK_VARIANT_MAX_DEPTH)
+    return JS_ThrowRangeError (ctx, "GVariant exceeds maximum nesting depth");
 
   t = g_variant_get_type (value);
 
@@ -85,7 +89,7 @@ gum_quick_variant_to_js (JSContext * ctx,
     case G_VARIANT_CLASS_VARIANT:
     {
       GVariant * inner = g_variant_get_variant (value);
-      JSValue r = gum_quick_variant_to_js (ctx, inner);
+      JSValue r = gum_quick_variant_to_js_depth (ctx, inner, depth + 1);
       g_variant_unref (inner);
       return r;
     }
@@ -95,7 +99,7 @@ gum_quick_variant_to_js (JSContext * ctx,
       JSValue r;
       if (inner == NULL)
         return JS_NULL;
-      r = gum_quick_variant_to_js (ctx, inner);
+      r = gum_quick_variant_to_js_depth (ctx, inner, depth + 1);
       g_variant_unref (inner);
       return r;
     }
@@ -111,6 +115,8 @@ gum_quick_variant_to_js (JSContext * ctx,
       return JS_NewInt32 (ctx, g_variant_get_int32 (value));
     case G_VARIANT_CLASS_UINT32:
       return JS_NewUint32 (ctx, g_variant_get_uint32 (value));
+    case G_VARIANT_CLASS_HANDLE:
+      return JS_NewInt32 (ctx, g_variant_get_handle (value));
     case G_VARIANT_CLASS_INT64:
     {
       gint64 v = g_variant_get_int64 (value);
@@ -149,29 +155,48 @@ gum_quick_variant_to_js (JSContext * ctx,
         GVariantIter iter;
         GVariant * entry = NULL;
 
+        if (JS_IsException (obj))
+          return JS_EXCEPTION;
+
         g_variant_iter_init (&iter, value);
         while ((entry = g_variant_iter_next_value (&iter)) != NULL)
         {
           GVariant * kv = g_variant_get_child_value (entry, 0);
           GVariant * vv = g_variant_get_child_value (entry, 1);
           const GVariantType * kt = g_variant_get_type (kv);
-          JSValue jv = gum_quick_variant_to_js (ctx, vv);
+          JSValue jv = gum_quick_variant_to_js_depth (ctx, vv, depth + 1);
+          int rc;
+
+          if (JS_IsException (jv))
+          {
+            g_variant_unref (kv);
+            g_variant_unref (vv);
+            g_variant_unref (entry);
+            JS_FreeValue (ctx, obj);
+            return JS_EXCEPTION;
+          }
 
           if (variant_type_is_string_like (kt))
           {
-            JS_DefinePropertyValueStr (ctx, obj,
+            rc = JS_DefinePropertyValueStr (ctx, obj,
                 g_variant_get_string (kv, NULL), jv, JS_PROP_C_W_E);
           }
           else
           {
             gchar * printed = g_variant_print (kv, FALSE);
-            JS_DefinePropertyValueStr (ctx, obj, printed, jv, JS_PROP_C_W_E);
+            rc = JS_DefinePropertyValueStr (ctx, obj, printed, jv,
+                JS_PROP_C_W_E);
             g_free (printed);
           }
 
           g_variant_unref (kv);
           g_variant_unref (vv);
           g_variant_unref (entry);
+          if (rc < 0)
+          {
+            JS_FreeValue (ctx, obj);
+            return JS_EXCEPTION;
+          }
         }
         return obj;
       }
@@ -182,18 +207,33 @@ gum_quick_variant_to_js (JSContext * ctx,
     {
       gsize n = g_variant_n_children (value);
       JSValue arr = JS_NewArray (ctx);
+      if (JS_IsException (arr))
+        return JS_EXCEPTION;
       for (gsize i = 0; i < n; i++)
       {
         GVariant * c = g_variant_get_child_value (value, i);
-        JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i,
-            gum_quick_variant_to_js (ctx, c), JS_PROP_C_W_E);
+        JSValue jv = gum_quick_variant_to_js_depth (ctx, c, depth + 1);
         g_variant_unref (c);
+        if (JS_IsException (jv) ||
+            JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i, jv,
+                JS_PROP_C_W_E) < 0)
+        {
+          JS_FreeValue (ctx, arr);
+          return JS_EXCEPTION;
+        }
       }
       return arr;
     }
     default:
       return JS_UNDEFINED;
   }
+}
+
+JSValue
+gum_quick_variant_to_js (JSContext * ctx,
+                         GVariant * value)
+{
+  return gum_quick_variant_to_js_depth (ctx, value, 0);
 }
 
 JSValue
@@ -255,6 +295,27 @@ js_bigint_to_variant (JSContext * ctx,
 }
 
 static GVariant *
+js_number_to_auto_variant (JSContext * ctx,
+                           JSValueConst value,
+                           GError ** error)
+{
+  double d = 0.0;
+  if (JS_ToFloat64 (ctx, &d, value) != 0)
+  {
+    variant_set_js_exception_error (ctx, "failed to convert JS number", error);
+    return NULL;
+  }
+  if (isfinite (d) && floor (d) == d && !(d == 0.0 && signbit (d)))
+  {
+    if (d >= (double) G_MININT32 && d <= (double) G_MAXINT32)
+      return g_variant_ref_sink (g_variant_new_int32 ((gint32) d));
+    if (d >= -GUM_QUICK_MAX_SAFE_INT_D && d <= GUM_QUICK_MAX_SAFE_INT_D)
+      return g_variant_ref_sink (g_variant_new_int64 ((gint64) d));
+  }
+  return g_variant_ref_sink (g_variant_new_double (d));
+}
+
+static GVariant *
 js_to_variant_depth (JSContext * ctx,
                      JSValueConst value,
                      guint depth,
@@ -274,22 +335,7 @@ js_to_variant_depth (JSContext * ctx,
     return g_variant_ref_sink (g_variant_new_boolean (JS_ToBool (ctx, value) > 0));
 
   if (JS_IsNumber (value))
-  {
-    double d = 0;
-    if (JS_ToFloat64 (ctx, &d, value) != 0)
-    {
-      variant_set_js_exception_error (ctx, "failed to convert JS number", error);
-      return NULL;
-    }
-    if (isfinite (d) && floor (d) == d && !(d == 0.0 && signbit (d)))
-    {
-      if (d >= (double) G_MININT32 && d <= (double) G_MAXINT32)
-        return g_variant_ref_sink (g_variant_new_int32 ((gint32) d));
-      if (d >= -GUM_QUICK_MAX_SAFE_INT_D && d <= GUM_QUICK_MAX_SAFE_INT_D)
-        return g_variant_ref_sink (g_variant_new_int64 ((gint64) d));
-    }
-    return g_variant_ref_sink (g_variant_new_double (d));
-  }
+    return js_number_to_auto_variant (ctx, value, error);
 
   if (JS_IsBigInt (ctx, value))
     return js_bigint_to_variant (ctx, value, error);
@@ -317,24 +363,6 @@ js_to_variant_depth (JSContext * ctx,
 
   if (JS_IsObject (value) && !JS_IsFunction (ctx, value))
   {
-    /* ArrayBuffer / TypedArray / DataView -> GVariant 'ay' */
-    {
-      GBytes * b = NULL;
-      if (_gum_quick_buffer_view_get (ctx, value, &b))
-      {
-        GVariant * v = g_variant_ref_sink (
-            g_variant_new_from_bytes (G_VARIANT_TYPE_BYTESTRING, b, TRUE));
-        g_bytes_unref (b);
-        return v;
-      }
-      if (JS_HasException (ctx))
-      {
-        variant_set_js_exception_error (ctx, "invalid or detached buffer",
-            error);
-        return NULL;
-      }
-    }
-
     if (JS_IsArray (value))
     {
       JSValue len_val = JS_GetPropertyStr (ctx, value, "length");
@@ -349,6 +377,13 @@ js_to_variant_depth (JSContext * ctx,
         return NULL;
       }
       JS_FreeValue (ctx, len_val);
+
+      if (len > GUM_QUICK_VARIANT_MAX_ARRAY_LEN)
+      {
+        g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "JS array exceeds maximum GVariant length");
+        return NULL;
+      }
 
       g_variant_builder_init (&b, G_VARIANT_TYPE ("av"));
       for (uint32_t i = 0; i < len; i++)
@@ -379,6 +414,26 @@ js_to_variant_depth (JSContext * ctx,
         g_variant_unref (child);
       }
       return g_variant_ref_sink (g_variant_builder_end (&b));
+    }
+
+    /* ArrayBuffer / SharedArrayBuffer / TypedArray / DataView -> GVariant 'ay' */
+    {
+      GumQuickBufferSpan span;
+      if (_gum_quick_buffer_span_get (ctx, value, JS_GetContextOpaque (ctx),
+          &span))
+      {
+        GVariant * v = g_variant_ref_sink (g_variant_new_fixed_array (
+            G_VARIANT_TYPE_BYTE, span.data != NULL ? (gconstpointer) span.data : "",
+            span.size, 1));
+        _gum_quick_buffer_span_release (ctx, &span);
+        return v;
+      }
+      if (JS_HasException (ctx))
+      {
+        variant_set_js_exception_error (ctx, "invalid or detached buffer",
+            error);
+        return NULL;
+      }
     }
 
     {
@@ -482,9 +537,17 @@ js_to_variant_string_like (JSContext * ctx,
                            GError ** error)
 {
   size_t len = 0;
-  const char * s = JS_ToCStringLen (ctx, &len, val);
+  const char * s;
   GVariant * v = NULL;
 
+  if (!JS_IsString (val))
+  {
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+        "expected string value");
+    return NULL;
+  }
+
+  s = JS_ToCStringLen (ctx, &len, val);
   if (s == NULL)
   {
     variant_set_js_exception_error (ctx, "expected string value", error);
@@ -522,6 +585,149 @@ js_to_variant_string_like (JSContext * ctx,
 }
 
 static GVariant *
+js_dict_key_to_variant (JSContext * ctx,
+                        JSValueConst kjs,
+                        const GVariantType * kt,
+                        GumQuickCore * core,
+                        GError ** error)
+{
+  if (variant_type_is_string_like (kt))
+    return js_to_variant_string_like (ctx, kjs, kt, error);
+
+  if (g_variant_type_equal (kt, G_VARIANT_TYPE_BOOLEAN))
+  {
+    const char * ks = JS_ToCString (ctx, kjs);
+    GVariant * kv = NULL;
+
+    if (ks == NULL)
+    {
+      variant_set_js_exception_error (ctx, "expected boolean dictionary key",
+          error);
+      return NULL;
+    }
+    if (strcmp (ks, "true") == 0)
+      kv = g_variant_ref_sink (g_variant_new_boolean (TRUE));
+    else if (strcmp (ks, "false") == 0)
+      kv = g_variant_ref_sink (g_variant_new_boolean (FALSE));
+    else
+      g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "invalid boolean dictionary key '%s'", ks);
+    JS_FreeCString (ctx, ks);
+    return kv;
+  }
+
+  if (g_variant_type_equal (kt, G_VARIANT_TYPE_BYTE) ||
+      g_variant_type_equal (kt, G_VARIANT_TYPE_UINT16) ||
+      g_variant_type_equal (kt, G_VARIANT_TYPE_UINT32) ||
+      g_variant_type_equal (kt, G_VARIANT_TYPE_UINT64))
+  {
+    guint64 ku = 0;
+    if (!_gum_quick_uint64_parse (ctx, kjs, core, &ku))
+    {
+      variant_set_js_exception_error (ctx, "expected unsigned integer key",
+          error);
+      return NULL;
+    }
+    if (g_variant_type_equal (kt, G_VARIANT_TYPE_BYTE))
+    {
+      if (ku > G_MAXUINT8)
+      {
+        g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "byte dictionary key out of range");
+        return NULL;
+      }
+      return g_variant_ref_sink (g_variant_new_byte ((guchar) ku));
+    }
+    if (g_variant_type_equal (kt, G_VARIANT_TYPE_UINT16))
+    {
+      if (ku > G_MAXUINT16)
+      {
+        g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "uint16 dictionary key out of range");
+        return NULL;
+      }
+      return g_variant_ref_sink (g_variant_new_uint16 ((guint16) ku));
+    }
+    if (g_variant_type_equal (kt, G_VARIANT_TYPE_UINT32))
+    {
+      if (ku > G_MAXUINT32)
+      {
+        g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "uint32 dictionary key out of range");
+        return NULL;
+      }
+      return g_variant_ref_sink (g_variant_new_uint32 ((guint32) ku));
+    }
+    return g_variant_ref_sink (g_variant_new_uint64 (ku));
+  }
+
+  if (g_variant_type_equal (kt, G_VARIANT_TYPE_INT16) ||
+      g_variant_type_equal (kt, G_VARIANT_TYPE_INT32) ||
+      g_variant_type_equal (kt, G_VARIANT_TYPE_HANDLE) ||
+      g_variant_type_equal (kt, G_VARIANT_TYPE_INT64))
+  {
+    gint64 ki = 0;
+    if (!_gum_quick_int64_parse (ctx, kjs, core, &ki))
+    {
+      variant_set_js_exception_error (ctx, "expected integer key", error);
+      return NULL;
+    }
+    if (g_variant_type_equal (kt, G_VARIANT_TYPE_INT16))
+    {
+      if (ki < G_MININT16 || ki > G_MAXINT16)
+      {
+        g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "int16 dictionary key out of range");
+        return NULL;
+      }
+      return g_variant_ref_sink (g_variant_new_int16 ((gint16) ki));
+    }
+    if (g_variant_type_equal (kt, G_VARIANT_TYPE_INT32) ||
+        g_variant_type_equal (kt, G_VARIANT_TYPE_HANDLE))
+    {
+      if (ki < G_MININT32 || ki > G_MAXINT32)
+      {
+        g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "int32 dictionary key out of range");
+        return NULL;
+      }
+      return g_variant_type_equal (kt, G_VARIANT_TYPE_HANDLE)
+          ? g_variant_ref_sink (g_variant_new_handle ((gint32) ki))
+          : g_variant_ref_sink (g_variant_new_int32 ((gint32) ki));
+    }
+    return g_variant_ref_sink (g_variant_new_int64 (ki));
+  }
+
+  if (g_variant_type_equal (kt, G_VARIANT_TYPE_DOUBLE))
+  {
+    const char * ks = JS_ToCString (ctx, kjs);
+    gchar * end = NULL;
+    double d;
+
+    if (ks == NULL)
+    {
+      variant_set_js_exception_error (ctx, "expected double dictionary key",
+          error);
+      return NULL;
+    }
+    d = g_ascii_strtod (ks, &end);
+    if (end == ks || *end != '\0' || g_ascii_isspace (ks[0]))
+    {
+      JS_FreeCString (ctx, ks);
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "invalid double dictionary key");
+      return NULL;
+    }
+    JS_FreeCString (ctx, ks);
+    return g_variant_ref_sink (g_variant_new_double (d));
+  }
+
+  g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+      "unsupported GVariant dictionary key type");
+  return NULL;
+}
+
+static GVariant *
 js_to_variant_typed_depth (JSContext * ctx,
                            JSValueConst val,
                            const GVariantType * t,
@@ -535,30 +741,46 @@ js_to_variant_typed_depth (JSContext * ctx,
         "JS value exceeds maximum nesting depth (possible cycle)");
     return NULL;
   }
+  if (g_variant_type_is_maybe (t))
+  {
+    const GVariantType * elem = g_variant_type_element (t);
+    GVariant * child;
+
+    if (JS_IsNull (val) || JS_IsUndefined (val))
+      return g_variant_ref_sink (g_variant_new_maybe (elem, NULL));
+
+    child = js_to_variant_typed_depth (ctx, val, elem, core, depth + 1, error);
+    if (child == NULL)
+      return NULL;
+    GVariant * wrapped = g_variant_ref_sink (g_variant_new_maybe (elem, child));
+    g_variant_unref (child);
+    return wrapped;
+  }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_BOOLEAN))
   {
-    int b = JS_ToBool (ctx, val);
-    if (b < 0)
+    if (!JS_IsBool (val))
     {
-      variant_set_js_exception_error (ctx, "expected boolean", error);
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "expected boolean");
       return NULL;
     }
-    return g_variant_ref_sink (g_variant_new_boolean (b > 0));
+    return g_variant_ref_sink (
+        g_variant_new_boolean (JS_VALUE_GET_BOOL (val)));
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_BYTE))
   {
-    uint32_t u = 0;
-    if (JS_ToUint32 (ctx, &u, val) != 0)
+    guint u = 0;
+    if (!_gum_quick_uint_get (ctx, val, &u) || u > G_MAXUINT8)
     {
-      variant_set_js_exception_error (ctx, "expected byte", error);
+      variant_set_js_exception_error (ctx, "expected byte in [0, 255]", error);
       return NULL;
     }
-    return g_variant_ref_sink (g_variant_new_byte ((guchar) (u & 0xFF)));
+    return g_variant_ref_sink (g_variant_new_byte ((guchar) u));
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_INT16))
   {
-    int32_t i = 0;
-    if (JS_ToInt32 (ctx, &i, val) != 0)
+    gint i = 0;
+    if (!_gum_quick_int_get (ctx, val, &i) || i < G_MININT16 || i > G_MAXINT16)
     {
       variant_set_js_exception_error (ctx, "expected int16", error);
       return NULL;
@@ -567,8 +789,8 @@ js_to_variant_typed_depth (JSContext * ctx,
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_UINT16))
   {
-    uint32_t u = 0;
-    if (JS_ToUint32 (ctx, &u, val) != 0)
+    guint u = 0;
+    if (!_gum_quick_uint_get (ctx, val, &u) || u > G_MAXUINT16)
     {
       variant_set_js_exception_error (ctx, "expected uint16", error);
       return NULL;
@@ -577,23 +799,33 @@ js_to_variant_typed_depth (JSContext * ctx,
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_INT32))
   {
-    int32_t i = 0;
-    if (JS_ToInt32 (ctx, &i, val) != 0)
+    gint i = 0;
+    if (!_gum_quick_int_get (ctx, val, &i))
     {
       variant_set_js_exception_error (ctx, "expected int32", error);
       return NULL;
     }
-    return g_variant_ref_sink (g_variant_new_int32 (i));
+    return g_variant_ref_sink (g_variant_new_int32 ((gint32) i));
+  }
+  if (g_variant_type_equal (t, G_VARIANT_TYPE_HANDLE))
+  {
+    gint i = 0;
+    if (!_gum_quick_int_get (ctx, val, &i))
+    {
+      variant_set_js_exception_error (ctx, "expected int32 handle", error);
+      return NULL;
+    }
+    return g_variant_ref_sink (g_variant_new_handle ((gint32) i));
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_UINT32))
   {
-    uint32_t u = 0;
-    if (JS_ToUint32 (ctx, &u, val) != 0)
+    guint u = 0;
+    if (!_gum_quick_uint_get (ctx, val, &u))
     {
       variant_set_js_exception_error (ctx, "expected uint32", error);
       return NULL;
     }
-    return g_variant_ref_sink (g_variant_new_uint32 (u));
+    return g_variant_ref_sink (g_variant_new_uint32 ((guint32) u));
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_INT64))
   {
@@ -617,8 +849,8 @@ js_to_variant_typed_depth (JSContext * ctx,
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_DOUBLE))
   {
-    double d = 0;
-    if (JS_ToFloat64 (ctx, &d, val) != 0)
+    gdouble d = 0.0;
+    if (!_gum_quick_float64_get (ctx, val, &d))
     {
       variant_set_js_exception_error (ctx, "expected double", error);
       return NULL;
@@ -653,29 +885,13 @@ js_to_variant_typed_depth (JSContext * ctx,
     if (JS_IsBool (val))
     {
       inner = g_variant_ref_sink (
-          g_variant_new_boolean (JS_ToBool (ctx, val) > 0));
+          g_variant_new_boolean (JS_VALUE_GET_BOOL (val)));
     }
     else if (JS_IsNumber (val))
     {
-      double d = 0;
-      if (JS_ToFloat64 (ctx, &d, val) != 0)
-      {
-        variant_set_js_exception_error (ctx, "expected number", error);
+      inner = js_number_to_auto_variant (ctx, val, error);
+      if (inner == NULL)
         return NULL;
-      }
-      if (isfinite (d) && floor (d) == d && !(d == 0.0 && signbit (d)))
-      {
-        if (d >= (double) G_MININT32 && d <= (double) G_MAXINT32)
-          inner = g_variant_ref_sink (g_variant_new_int32 ((gint32) d));
-        else if (d >= -9007199254740991.0 && d <= 9007199254740991.0)
-          inner = g_variant_ref_sink (g_variant_new_int64 ((gint64) d));
-        else
-          inner = g_variant_ref_sink (g_variant_new_double (d));
-      }
-      else
-      {
-        inner = g_variant_ref_sink (g_variant_new_double (d));
-      }
     }
     else if (JS_IsBigInt (ctx, val))
     {
@@ -692,12 +908,13 @@ js_to_variant_typed_depth (JSContext * ctx,
     }
     else if (JS_IsObject (val) && !JS_IsFunction (ctx, val))
     {
-      GBytes * b = NULL;
-      if (_gum_quick_buffer_view_get (ctx, val, &b))
+      GumQuickBufferSpan span;
+      if (_gum_quick_buffer_span_get (ctx, val, core, &span))
       {
-        inner = g_variant_ref_sink (
-            g_variant_new_from_bytes (G_VARIANT_TYPE_BYTESTRING, b, TRUE));
-        g_bytes_unref (b);
+        inner = g_variant_ref_sink (g_variant_new_fixed_array (
+            G_VARIANT_TYPE_BYTE, span.data != NULL ? (gconstpointer) span.data : "",
+            span.size, 1));
+        _gum_quick_buffer_span_release (ctx, &span);
       }
       else if (JS_HasException (ctx))
       {
@@ -733,7 +950,29 @@ js_to_variant_typed_depth (JSContext * ctx,
   {
     GVariantBuilder b;
     const GVariantType * elem = g_variant_type_first (t);
+    guint expected = (guint) g_variant_type_n_items (t);
+    guint actual = 0;
     uint32_t idx = 0;
+
+    if (!JS_IsArray (val))
+    {
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "expected array for GVariant tuple");
+      return NULL;
+    }
+    if (!_gum_quick_array_get_length (ctx, val, core, &actual))
+    {
+      variant_set_js_exception_error (ctx, "failed to read tuple length",
+          error);
+      return NULL;
+    }
+    if (actual != expected)
+    {
+      g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "GVariant tuple expects %u elements, got %u", expected, actual);
+      return NULL;
+    }
+
     g_variant_builder_init (&b, t);
     while (elem != NULL)
     {
@@ -770,7 +1009,7 @@ js_to_variant_typed_depth (JSContext * ctx,
       JSPropertyEnum * props = NULL;
       uint32_t count = 0;
 
-      if (!JS_IsObject (val) || JS_IsFunction (ctx, val))
+      if (!JS_IsObject (val) || JS_IsArray (val) || JS_IsFunction (ctx, val))
       {
         g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
             "expected object for dictionary");
@@ -789,36 +1028,17 @@ js_to_variant_typed_depth (JSContext * ctx,
       for (uint32_t i = 0; i < count; i++)
       {
         JSValue kjs = JS_AtomToString (ctx, props[i].atom);
-        GVariant * kv = NULL;
-        if (g_variant_type_equal (kt, G_VARIANT_TYPE_BOOLEAN))
+        GVariant * kv;
+
+        if (JS_IsException (kjs))
         {
-          const char * ks = JS_ToCString (ctx, kjs);
-          gboolean bv = (ks != NULL && g_strcmp0 (ks, "true") == 0);
-          JS_FreeCString (ctx, ks);
-          kv = g_variant_ref_sink (g_variant_new_boolean (bv));
+          JS_FreePropertyEnum (ctx, props, count);
+          g_variant_builder_clear (&b);
+          variant_set_js_exception_error (ctx, "failed to read dictionary key",
+              error);
+          return NULL;
         }
-        else if (g_variant_type_equal (kt, G_VARIANT_TYPE_INT64))
-        {
-          gint64 ki = 0;
-          if (_gum_quick_int64_parse (ctx, kjs, core, &ki))
-            kv = g_variant_ref_sink (g_variant_new_int64 (ki));
-          else
-            variant_set_js_exception_error (ctx, "expected int64 dictionary key",
-                error);
-        }
-        else if (g_variant_type_equal (kt, G_VARIANT_TYPE_UINT64))
-        {
-          guint64 ku = 0;
-          if (_gum_quick_uint64_parse (ctx, kjs, core, &ku))
-            kv = g_variant_ref_sink (g_variant_new_uint64 (ku));
-          else
-            variant_set_js_exception_error (ctx, "expected uint64 dictionary key",
-                error);
-        }
-        else
-        {
-          kv = js_to_variant_typed_depth (ctx, kjs, kt, core, depth + 1, error);
-        }
+        kv = js_dict_key_to_variant (ctx, kjs, kt, core, error);
         JS_FreeValue (ctx, kjs);
         if (kv == NULL)
         {
@@ -858,10 +1078,22 @@ js_to_variant_typed_depth (JSContext * ctx,
 
     guint len = 0;
     GVariantBuilder b;
+    if (!JS_IsArray (val))
+    {
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "expected array for GVariant array");
+      return NULL;
+    }
     if (!_gum_quick_array_get_length (ctx, val, core, &len))
     {
       variant_set_js_exception_error (ctx, "expected array for GVariant array",
           error);
+      return NULL;
+    }
+    if (len > GUM_QUICK_VARIANT_MAX_ARRAY_LEN)
+    {
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "JS array exceeds maximum GVariant length");
       return NULL;
     }
     g_variant_builder_init (&b, t);

@@ -23,9 +23,6 @@
     static JSValue N (JSContext * ctx, JSValueConst this_val);
 #define GUMJS_DECLARE_SETTER(N) \
     static JSValue N (JSContext * ctx, JSValueConst this_val, JSValueConst val);
-#define GUMJS_DECLARE_CALL_HANDLER(N) \
-    static JSValue N (JSContext * ctx, JSValueConst func_obj, \
-        JSValueConst this_val, int argc, JSValueConst * argv, int flags);
 
 #define GUMJS_DEFINE_CONSTRUCTOR(N) \
     static JSValue N##_impl (JSContext * ctx, JSValueConst new_target, \
@@ -155,40 +152,6 @@
     N##_impl (JSContext * ctx, \
               JSValueConst this_val, \
               JSValueConst val, \
-              GumQuickCore * core)
-#define GUMJS_DEFINE_CALL_HANDLER(N) \
-    static JSValue N##_impl (JSContext * ctx, JSValueConst func_obj, \
-        JSValueConst this_val, GumQuickArgs * args, int flags, \
-        GumQuickCore * core); \
-    \
-    static JSValue \
-    N (JSContext * ctx, \
-       JSValueConst func_obj, \
-       JSValueConst this_val, \
-       int argc, \
-       JSValueConst * argv, \
-       int flags) \
-    { \
-      JSValue result; \
-      GumQuickCore * core; \
-      GumQuickArgs args; \
-      \
-      core = JS_GetContextOpaque (ctx); \
-      _gum_quick_args_init (&args, ctx, argc, argv, core); \
-      \
-      result = N##_impl (ctx, func_obj, this_val, &args, flags, core); \
-      \
-      _gum_quick_args_destroy (&args); \
-      \
-      return result; \
-    } \
-    \
-    static JSValue \
-    N##_impl (JSContext * ctx, \
-              JSValueConst func_obj, \
-              JSValueConst this_val, \
-              GumQuickArgs * args, \
-              int flags, \
               GumQuickCore * core)
 
 #endif

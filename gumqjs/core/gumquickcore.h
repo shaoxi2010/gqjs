@@ -68,6 +68,8 @@ struct _GumQuickCore
   GHashTable * subclasses;
 
   JSClassID cancellable_class;
+  JSClassID data_view_class;
+  JSClassID shared_array_buffer_class;
 
 #define GUM_DECLARE_ATOM(id) \
     JSAtom G_PASTE (atom_for_, id)
