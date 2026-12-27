@@ -33,7 +33,8 @@
   - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，内置 `#!` 剥离并完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
   - **内置命令行解析器 `Cli.parse(spec)`**：短/长选项、`-vp` 组合、`-p8080`/`--k=v`、`--no-flag` 取反、`--` 透传、类型校验（`boolean`/`count`/`string`/`integer`/`number`）、`default`/`required`/`multiple`/`choices`、命名位置参数、子命令 + 别名、自动 `-h`/`--help` 与 `-V`/`--version`
   - **本地磁盘相对 ES Module + `import.meta`**：直接 `import './helper.js'`（支持省略 `.js`/`.mjs` 及目录 `index.js`、与 `Script.load` 虚拟模块共存），提供 `import.meta.url` 与 `import.meta.dirname`
-  - **Web 标准 `TextEncoder` / `TextDecoder`（UTF-8）**（支持 `encodeInto`、`fatal`、`ignoreBOM` 与 `{ stream: true }` 分片解码）与内置异步 **`sleep(ms)`**
+  - **全异步单次取消/超时与本地运行时体验**：内置零 DOM 依赖的 `AbortController`/`AbortSignal`（含 `AbortSignal.timeout`/`any`）、`Crypto.randomBytes()`/`getRandomValues()`、对象结构化 `console`（含 `time`/`assert`/`table`），全量 GIO 异步 API（`Socket`/`Stream`/`Subprocess`/`DBus`/`File`/`KeyFile`/`sleep`）均支持单次操作级 `{ signal, timeout }`
+  - **Web 标准 `TextEncoder` / `TextDecoder`（UTF-8）**（支持 `encodeInto`、`fatal`、`ignoreBOM` 与 `{ stream: true }` 分片解码）与内置异步 **`sleep(ms, opts?)`**
 - **按功能域清晰拆分的 Linux / GIO 标准库**（已彻底移除旧的杂烩 `GLib` 全局对象）：
   - **`File` + `Fs`**（参照 Rust `std::fs::File` / `std::fs` 职责分离）：`File` 负责流式文件句柄与一次性/原子内容读写、`writeSysfs`、`mmap`；`Fs` 负责目录遍历（`Fs.Dir` / `Fs.openDir`）、元数据 `stat`、链接、权限、复制与 `Fs.watch`（inotify 热监控）
   - **`Path`**：路径拼接/规范化（`join` / `basename` / `dirname` / `isAbsolute` / `canonicalize`）与 XDG/系统标准目录
@@ -41,7 +42,7 @@
   - **`System`**：宿主机/用户信息、CPU 核数、`/etc/os-release`、`which`、高精度单调/实时时钟与容量格式化
   - **`Subprocess`**：子进程异步捕获输出（`exec(argv, { cwd, env, clearEnv, stdin })`）、双向管道/信号控制（`spawn(argv, { cwd, env, stdin, stdout, stderr })` + `proc.stdin`/`stdout`/`stderr` 流）以及 `shellQuote` / `parseArgv`
   - **`KeyFile`**、**`Xml`**、**`Base64`**、**`Crypto`** / **`Checksum`**：INI 配置原子保存、基于 GLib `GMarkup` 的零依赖轻量 XML 解析/流式回调/序列化/查询辅助、Base64 编解码、UUIDv4 与流式/一次性哈希（MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512）
-  - **`IOStream` / `Unix*Stream` / `Socket`**：异步 IPv4/IPv6/Unix 域套接字与 TLS 客户端
+  - **`IOStream` / `Unix*Stream` / `Socket` / `DatagramSocket`**：异步 IPv4/IPv6/Unix TCP 流与 UDP/Unix 数据报套接字（含多播/广播、KeepAlive、单次取消/超时与零 OpenSSL 编译依赖的 GIO TLS 客户端/服务端）
   - **`DBus` / `DBusConnection`**：原生 GDBus 客户端调用、信号订阅/发送、服务名申请与支持 `async` 方法的对象导出
   - **`SqliteDatabase` / `SqliteStatement`**：嵌入式 SQLite3 与内存 VFS（`openInline` / `dump`，随系统 `sqlite3` 自动启用）
 - **统一 GumJS 原语 + 显式事件循环/线程绑定的嵌入式 C API（`GumQjsVm`）**：

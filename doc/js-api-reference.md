@@ -40,16 +40,16 @@
 
 | 模块 | `[async]`（返回 `Promise`，需 `await`） | `[callback]`（事件/定时回调） | `[sync]`（同步直接返回） |
 | :--- | :--- | :--- | :--- |
-| **全局基础 / 编解码 / CLI** | **`sleep(ms)`** | `setTimeout`、`setInterval`、`setImmediate`、`Script.nextTick`、`Script.bindWeak` | `clearTimeout`、`clearInterval`、`clearImmediate`、`console.*`、`hexdump`、`gc`、`TextEncoder`/`TextDecoder`、`Cli.parse`/`formatHelp` |
+| **全局基础 / 取消与计时 / CLI** | **`sleep(ms, opts?)`** | `setTimeout`、`setInterval`、`setImmediate`、`queueMicrotask`、`Script.nextTick`、`Script.bindWeak` | `clearTimeout`、`clearInterval`、`clearImmediate`、`console.*`、`performance.now/timeOrigin`、`AbortController`/`AbortSignal`、`hexdump`、`gc`、`TextEncoder`/`TextDecoder`、`Cli.parse`/`formatHelp` |
 | **`Script` / ESM / `SourceMap`** | **`Script.load(name, src)`**、**动态 `import()`** | `Script.nextTick`、`Script.bindWeak` | `Script.evaluate`、`pin`/`unpin`、`unbindWeak`、`registerSourceMap`、`new SourceMap`、静态磁盘 `import`、`import.meta.{url,dirname}` |
-| **`File`** | **`File.replaceContents(path, data)`** | — | `File.readAllBytes`/`readAllText`/`writeAllBytes`/`writeAllText`/`writeSysfs`/`mmap`、`new File()` 全部流方法 |
+| **`File`** | **`File.replaceContents(path, data, opts?)`** | — | `File.readAllBytes`/`readAllText`/`writeAllBytes`/`writeAllText`/`writeSysfs`/`mmap`、`new File()` 全部流方法 |
 | **`Fs`** | — | **`Fs.watch(path, cb)`**（返回 `FileMonitor`，调 `.cancel()` 停止） | `Fs.exists`/`stat`/`listDir`/`openDir`/`Fs.Dir`/`mkdir`/`mkdtemp`/`rmdir`/`unlink`/`remove`/`rename`/`copyFile`/`chmod`/`symlink`/`readLink` |
-| **`KeyFile`** | **`kf.save(path)`** | — | `new KeyFile`、`loadFromFile`/`loadFromData`/`toData`/`saveSync` 及全部 `get*`/`set*`/`has*`/`remove*` |
+| **`KeyFile`** | **`kf.save(path, opts?)`** | — | `new KeyFile`、`loadFromFile`/`loadFromData`/`toData`/`saveSync` 及全部 `get*`/`set*`/`has*`/`remove*` |
 | **`Xml`** | — | `Xml.parseStream`（同步流式事件回调） | `Xml.parse`、`parseFile`、`stringify`、`escape`、`find`、`findAll`、`textOf` |
-| **`Subprocess`** | **`Subprocess.exec(argv, opts?)`**、**`proc.wait()`**（及 `proc.stdin`/`stdout`/`stderr` 流方法） | — | `Subprocess.spawn(argv, opts?)`、`shellQuote`、`parseArgv`、`proc.pid`/`stdin`/`stdout`/`stderr`/`sendSignal`/`forceExit` |
-| **`Stream`** | **`input.read`/`readAll`/`close`**、**`output.write`/`writeAll`/`writeMemoryRegion`/`close`**、**`io.close`** | — | `new UnixInputStream`/`UnixOutputStream`、`io.input`/`io.output` |
-| **`Socket`** | **`Socket.listen`**、**`Socket.connect`**、**`listener.accept`/`close`**、**`conn.setNoDelay`** | — | `Socket.type`/`localAddress`/`peerAddress`、`listener.port`/`path` |
-| **`DBus`** | **`DBus.session`/`system`**、**`bus.call`**、**`bus.ownName`**（且 `exportObject` 导出方法支持 `async` 返回 `Promise`） | **`bus.subscribeSignal`**、`bus.exportObject`（被动回调处理器） | `bus.emitSignal`、`unsubscribeSignal`/`unownName`/`unexportObject` |
+| **`Subprocess`** | **`Subprocess.exec(argv, opts?)`**、**`proc.wait(opts?)`**（及 `proc.stdin`/`stdout`/`stderr` 流方法） | — | `Subprocess.spawn(argv, opts?)`、`shellQuote`、`parseArgv`、`proc.pid`/`stdin`/`stdout`/`stderr`/`sendSignal`/`forceExit` |
+| **`Stream`** | **`input.read`/`readAll`/`close`**、**`output.write`/`writeAll`/`writeMemoryRegion`/`close`**、**`io.close`**（读写均支持 `{ signal, timeout }`） | — | `new UnixInputStream`/`UnixOutputStream`、`io.input`/`io.output` |
+| **`Socket`** | **`Socket.listen`**、**`Socket.connect`**、**`Socket.bind`**、**`listener.accept`/`close`**、**`conn.setNoDelay`**、**`dgram.send`/`receive`/`close`**（均支持 `{ signal, timeout }`） | — | `Socket.tlsSupported`、`Socket.type`/`localAddress`/`peerAddress`、`listener.port`/`path`、`conn.setKeepAlive`/`setTimeout`/`localAddress`/`peerAddress`/`fd`、`dgram.localAddress`/`port`/`path`/`fd`/`setBroadcast`/`setMulticast*`/`join|leaveMulticastGroup` |
+| **`DBus`** | **`DBus.session`/`system`**、**`bus.call`**、**`bus.ownName`**（`session`/`system`/`call` 均支持 `{ signal, timeout }`，`exportObject` 导出方法支持 `async`） | **`bus.subscribeSignal`**、`bus.exportObject`（被动回调处理器） | `bus.emitSignal`、`unsubscribeSignal`/`unownName`/`unexportObject` |
 | **`Process`** | *(借助 `getStdin`/`getStdout`/`getStderr` 返回的异步流)* | **`Process.onSignal(sig, cb)`**（返回 `SignalWatcher`，调 `.cancel()` 停止） | `getPid`/`getTid`/`getCwd`/`chdir`/`getName`/`setName`/`getenv`/`setenv`/`unsetenv`/`listenv`/`sdNotify`、`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`/`isTty` |
 | **`System` / `Path` / `Base64` / `Crypto` / `Checksum`** | — | — | **全部 `[sync]`** |
 | **`SqliteDatabase`** | — | — | **全部 `[sync]`**（`open`/`openInline`/`exec`/`prepare`/`dump`/`close`、`stmt.*`） |
@@ -68,36 +68,41 @@
 - `console.debug(...args)` — `level: 'debug'`
 - `console.warn(...args)` — `level: 'warning'`
 - `console.error(...args)` — `level: 'error'`
-- `console.count(label = 'default')` — 输出 `label: <次数>` 并自增计数
-- `console.countReset(label = 'default')` — 重置计数（若不存在则打印警告）
+- `console.dir(value)` / `console.table(data)` — 格式化检查对象或键值表
+- `console.assert(condition, ...args)` — 条件为假时以 `error` 级别输出 `Assertion failed`
+- `console.count(label = 'default')` / `console.countReset(label = 'default')` — 命名计数器
+- `console.time(label = 'default')` / `console.timeLog(label, ...args)` / `console.timeEnd(label)` — 基于 `performance.now()` 的高精度计时器
 
-> **特性**：直接传入 `ArrayBuffer` 时会自动格式化为 `hexdump` 十六进制视图；普通对象需先用 `JSON.stringify(obj)` 格式化。
+> **格式化特性**：顶层传入 `ArrayBuffer` 自动输出 `hexdump` 十六进制视图；普通对象、数组、`Map`、`Set`、`TypedArray`、`Date`、`RegExp`、`Error`、`NativePointer`/`Int64`/`UInt64` 均支持结构化递归打印与循环引用保护（`[Circular]`）。
 
 ```js
-console.log('启动成功:', System.getHostName());
+console.log('启动成功:', { host: System.getHostName(), tags: [1, 2, 3] });
 console.log(new Uint8Array([0xde, 0xad, 0xbe, 0xef]).buffer); // 自动 hexdump 输出
-console.count('req'); // req: 1
-console.countReset('req');
+console.time('init');
+console.timeEnd('init');
 ```
 
-### 1.2 定时器、异步等待 `sleep` 与事件循环调度 `[async]` / `[callback]` / `[sync]`
+### 1.2 定时器、异步等待 `sleep` 与取消信号 (`AbortController` / `AbortSignal`) `[async]` / `[callback]` / `[sync]`
 
-- **`[async]`** `sleep(ms: number): Promise<void>` — 非阻塞异步等待 `ms` 毫秒（`ms` 须为非负有限数，否则抛 `RangeError`；等待期间自动保活事件循环）
-- `[callback]` `setTimeout(fn, delay = 0, ...args): number` — 延迟 `delay` 毫秒后执行一次，返回正整数定时器 ID
-- `[sync]` `clearTimeout(id): boolean` — 取消定时器，成功返回 `true`
-- `[callback]` `setInterval(fn, delay, ...args): number` — 每隔 `delay` 毫秒循环执行（`delay` 必填，请勿传 `0` 以免空转 CPU）
-- `[sync]` `clearInterval(id): boolean` — 取消周期定时器（与 `clearTimeout` 共用 ID 空间）
-- `[callback]` `setImmediate(fn, ...args): number` / `[sync]` `clearImmediate(id): boolean` — 等价于 `setTimeout(fn, 0, ...args)` / `clearTimeout(id)`
-- `[callback]` `Script.nextTick(fn, ...args)` — 在当前 Scope 退出时、所有 Promise 微任务排空之后、下一轮事件循环之前执行
+- **`[async]`** `sleep(ms: number, options?: AbortSignal | { signal?: AbortSignal, timeout?: number }): Promise<void>` — 非阻塞异步等待 `ms` 毫秒，支持通过 `AbortSignal` 或 `timeout` 提前取消
+- `[callback]` `setTimeout(fn, delay = 0, ...args): number` / `[sync]` `clearTimeout(id): boolean`
+- `[callback]` `setInterval(fn, delay, ...args): number` / `[sync]` `clearInterval(id): boolean`
+- `[callback]` `setImmediate(fn, ...args): number` / `[sync]` `clearImmediate(id): boolean`
+- `[callback]` `queueMicrotask(fn)` / `Script.nextTick(fn, ...args)` — 微任务与本轮末尾调度
+- `[sync]` `performance.now(): number` / `performance.timeOrigin: number` — 高精度单调毫秒计时
+- **`AbortController`** / **`AbortSignal`**（极简原生实现，无 DOM 依赖，默认错误为带 `name: 'AbortError' | 'TimeoutError'` 与 `code: 'ABORT_ERR' | 'TIMEOUT_ERR'` 的标准 `Error`）：
+  - `controller.signal`、`controller.abort(reason?)`
+  - `signal.aborted`、`signal.reason`、`signal.onabort`、`signal.throwIfAborted()`、`signal.addEventListener('abort', fn, opts?)` / `removeEventListener('abort', fn)`
+  - `AbortSignal.abort(reason?)`、`AbortSignal.timeout(ms)`（仅在存在监听者期间保活事件循环，不会拖慢进程退出）、`AbortSignal.any(signals)`
+  - 全部 GIO 异步操作（`Socket.*`、`Stream.*`、`Subprocess.exec/wait`、`DBus.session/system/call`、`File.replaceContents`、`KeyFile.save`、`sleep`）均支持单次操作级 `{ signal, timeout }`，底层通过级联 `GCancellable` 独立取消而不影响所属连接或对象继续复用
 
 ```js
-await sleep(50);
+const ac = new AbortController();
+setTimeout(() => ac.abort('stop'), 50);
+await sleep(5000, { signal: ac.signal }).catch(err => console.log('cancelled:', err));
 
-const timer = setInterval(() => console.log('tick'), 500);
-setTimeout(() => {
-  clearInterval(timer);
-  console.log('stopped');
-}, 1600);
+const { stdout } = await Subprocess.exec(['sleep', '10'], { timeout: 100 }).catch(e => ({ stdout: e.code }));
+console.log(stdout); // 'TIMEOUT_ERR'
 ```
 
 ### 1.3 `hexdump(target, options?)` 与 `gc()` `[sync]`
@@ -440,13 +445,15 @@ const sig = Process.onSignal('SIGUSR1', () => {
 | `Path.getUserConfigDir()` / `getUserDataDir()` / `getUserCacheDir()` / `getUserRuntimeDir()` | `string` | XDG 用户级目录 |
 | `Path.getSystemConfigDirs()` / `getSystemDataDirs()` | `string[]` | XDG 系统级目录列表 |
 
-### 5.4 编解码与随机 UUID (`Base64` / `Crypto`) `[sync]`
+### 5.4 编解码与加密随机数 (`Base64` / `Crypto`) `[sync]`
 
 | 方法 | 返回类型 | 说明 |
 | :--- | :--- | :--- |
 | `Base64.encode(data)` | `string` | 对 `string` / `ArrayBuffer` / `TypedArray` / `number[]` 做 Base64 编码 |
 | `Base64.decode(text)` | `ArrayBuffer` | Base64 解码为 `ArrayBuffer` |
 | `Crypto.randomUUID()` | `string` | 生成随机 UUIDv4 字符串 |
+| `Crypto.randomBytes(size)` | `Uint8Array` | 通过 Linux `getrandom()`（回退 `/dev/urandom`）生成密码学安全随机字节 |
+| `Crypto.getRandomValues(typedArray)` | `TypedArray` | 原地填充整数 `TypedArray` 的 CSPRNG 随机字节（单次上限 65536 字节，超限抛 `RangeError`） |
 | `Crypto.hash(type, data)` | `string` | 一步计算摘要（等同 `Checksum.compute(type, data)`） |
 
 ---
@@ -702,13 +709,13 @@ const mon = Fs.watch('/tmp/conf.d', (ev, p) => {
   - `[sync]` `io.output: OutputStream`（只读）
   - **`[async]`** `io.close(): Promise<boolean>`（取消并等待读写空闲后关闭双工流）
 - **`InputStream`**（抽象基类）：
-  - **`[async]`** `input.read(size: number): Promise<ArrayBuffer>` — 最多读取 `size` 字节；对端干净 EOF 时返回长度为 `0` 的 `ArrayBuffer`
-  - **`[async]`** `input.readAll(size: number): Promise<ArrayBuffer>` — 精确读取 `size` 字节；若提前 EOF 或出错，拒绝的 `Error` 上附带 **`err.partialData`**（`ArrayBuffer`）
+  - **`[async]`** `input.read(size: number, options?: { signal?, timeout? }): Promise<ArrayBuffer>` — 最多读取 `size` 字节；对端干净 EOF 时返回长度为 `0` 的 `ArrayBuffer`
+  - **`[async]`** `input.readAll(size: number, options?: { signal?, timeout? }): Promise<ArrayBuffer>` — 精确读取 `size` 字节；若提前 EOF、出错或超时取消，拒绝错误上附带 **`err.partialData`**（`ArrayBuffer`）
   - **`[async]`** `input.close(): Promise<boolean>`
 - **`OutputStream`**（抽象基类）：
-  - **`[async]`** `output.write(bytes): Promise<number>` — 写入部分或全部二进制数据（`ArrayBuffer`/`TypedArray`/`number[]`，**不接受 `string`**），返回实际写入字节数
-  - **`[async]`** `output.writeAll(bytes): Promise<number>` — 完整写入全部字节；失败时拒绝的 `Error` 上附带 **`err.partialSize`**
-  - **`[async]`** `output.writeMemoryRegion(address: NativePointer, length: number): Promise<number>` — 直接写出原生内存区（异步期间务必保持指针所属内存有效）
+  - **`[async]`** `output.write(bytes, options?: { signal?, timeout? }): Promise<number>` — 写入部分或全部二进制数据（`ArrayBuffer`/`TypedArray`/`number[]`，**不接受 `string`**），返回实际写入字节数
+  - **`[async]`** `output.writeAll(bytes, options?: { signal?, timeout? }): Promise<number>` — 完整写入全部字节；失败或取消时拒绝错误上附带 **`err.partialSize`**
+  - **`[async]`** `output.writeMemoryRegion(address: NativePointer, length: number, options?: { signal?, timeout? }): Promise<number>` — 直接写出原生内存区（异步期间务必保持指针所属内存有效）
   - **`[async]`** `output.close(): Promise<boolean>`
 - **`UnixInputStream(fd, options?)` & `UnixOutputStream(fd, options?)`**（构造 `[sync]`，读写关闭 **`[async]`**）：
   - 将任意已打开的 Unix 文件描述符（管道、串口、socket 等）包装为异步流；
@@ -716,7 +723,9 @@ const mon = Fs.watch('/tmp/conf.d', (ev, p) => {
 
 ---
 
-## 11. 网络套接字 (`Socket`)
+## 11. 网络套接字 (`Socket` / `DatagramSocket`)
+
+- `[sync]` `Socket.tlsSupported: boolean` — 查询当前系统 GIO TLS 后端（如 `glib-networking`）是否可用（`libgumqjs` 本身零 OpenSSL 编译依赖）
 
 ### 11.1 `Socket.listen(options?)` 与 `SocketListener` `[async]`
 
@@ -728,11 +737,14 @@ const listener = await Socket.listen({
   type: null,           // unix 时: 'path'(默认) | 'abstract' | 'abstract-padded' | 'anonymous'
   path: null,           // unix 套接字路径或抽象名
   backlog: 10,          // 监听队列长度
+  tls: null,            // 可选 GIO TLS 服务端: { cert?|certFile?, key?|keyFile?, ca?|caFile?, authMode?: 'none'|'requested'|'required', rejectUnauthorized? }
+  signal: undefined,    // 可选 AbortSignal
+  timeout: undefined,   // 可选超时毫秒数
 });
 ```
 
 - `[sync]` `listener.port`（IP 监听时的实际端口）或 `listener.path`（Unix 监听时的路径）
-- **`[async]`** `await listener.accept(): Promise<SocketConnection>`
+- **`[async]`** `await listener.accept(options?: { signal?, timeout? }): Promise<SocketConnection>`（启用 `tls` 时自动完成异步 TLS 握手；单次取消/超时不影响后续 `accept`）
 - **`[async]`** `await listener.close(): Promise<void>`
 
 ### 11.2 `Socket.connect(options)` 与 `SocketConnection` `[async]`
@@ -744,14 +756,41 @@ const conn = await Socket.connect({
   port: 8080,           // 目标端口
   type: null,           // unix 地址类型
   path: null,           // 指定 path 时自动走 Unix 套接字
-  tls: false,           // 是否启用 GIO TLS 加密握手
+  keepAlive: false,     // 是否开启 TCP KeepAlive
+  tls: false,           // boolean 或对象 { ca?|caFile?, cert?|certFile?, key?|keyFile?, serverName?, rejectUnauthorized?: true }
+  signal: undefined,    // 可选 AbortSignal
+  timeout: undefined,   // 可选超时毫秒数
 });
 ```
 
 - `SocketConnection` 继承自 `IOStream`（具备 `.input` / `.output` / `.close()`），并额外提供：
   - **`[async]`** `await conn.setNoDelay(noDelay = true): Promise<boolean>` — 开关 `TCP_NODELAY`
+  - `[sync]` `conn.setKeepAlive(enabled = true)` / `conn.setTimeout(ms)`
+  - `[sync]` `conn.localAddress` / `conn.peerAddress` / `conn.fd`
 
-### 11.3 描述符探测辅助 `[sync]`
+### 11.3 `Socket.bind(options?)` 与 `DatagramSocket` (UDP / Unix DGRAM) `[async]`
+
+```js
+const udp = await Socket.bind({
+  family: 'ipv4',          // 'ipv4'(默认) | 'ipv6' | 'unix'
+  host: '0.0.0.0',         // 绑定地址
+  port: 0,                 // 0 自动分配端口
+  path: null,              // family: 'unix' 时的套接字路径
+  type: null,              // unix 地址类型
+  reuseAddress: true,      // SO_REUSEADDR
+  broadcast: false,        // SO_BROADCAST
+  multicastLoopback: true, // IP_MULTICAST_LOOP
+  multicastTtl: 1,         // [0, 255]
+});
+```
+
+- `[sync]` `udp.localAddress`、`udp.port`、`udp.path`、`udp.fd`
+- **`[async]`** `await udp.send(data, { host, port } | { path, type? }, options?)` 或 `await udp.send(data, host, port, options?): Promise<number>`（`data` 支持 `string`/`ArrayBuffer`/`TypedArray`/`number[]`；支持 `{ signal, timeout }`）
+- **`[async]`** `await udp.receive(maxSize = 65536, options?: { signal?, timeout? }): Promise<{ data: ArrayBuffer, address: { ip, port } | { path } | null }>`
+- `[sync]` `udp.setBroadcast(enabled)`、`udp.setMulticastTtl(ttl)`、`udp.setMulticastLoopback(enabled)`、`udp.joinMulticastGroup(group, iface?)`、`udp.leaveMulticastGroup(group, iface?)`
+- **`[async]`** `await udp.close(): Promise<void>`
+
+### 11.4 描述符探测辅助 `[sync]`
 
 - `Socket.type(fd): 'tcp' | 'udp' | 'tcp6' | 'udp6' | 'unix:stream' | 'unix:dgram' | null`
 - `Socket.localAddress(fd)` / `Socket.peerAddress(fd)`: `{ ip, port } | { path } | null`
