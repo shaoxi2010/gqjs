@@ -23,10 +23,10 @@ struct _GumQuickDBus
   JSClassID connection_class;
   JSClassID async_inv_box_class;
 
-  GPtrArray * exports;
+  GHashTable * exports;
   guint next_export_id;
-  GPtrArray * subscriptions;
-  GPtrArray * owned_names;
+  GHashTable * subscriptions;
+  GHashTable * owned_names;
   gboolean flushing;
 };
 

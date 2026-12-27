@@ -9,14 +9,23 @@
 #include "gumquickmacros.h"
 
 typedef struct _GumDatabase GumDatabase;
+typedef struct _GumStatement GumStatement;
 typedef guint GumStorage;
 
 struct _GumDatabase
 {
+  gint ref_count;
   sqlite3 * handle;
   gchar * path;
   GumStorage storage;
   GumQuickDatabase * parent;
+  GHashTable * statements;
+};
+
+struct _GumStatement
+{
+  sqlite3_stmt * handle;
+  GumDatabase * db;
 };
 
 enum _GumStorage
@@ -39,7 +48,8 @@ GUMJS_DECLARE_FUNCTION (gumjs_database_dump)
 
 static JSValue gum_database_new (JSContext * ctx, sqlite3 * handle,
     const gchar * path, GumStorage storage, GumQuickDatabase * parent);
-static void gum_database_free (GumDatabase * self);
+static GumDatabase * gum_database_ref (GumDatabase * self);
+static void gum_database_unref (GumDatabase * self);
 static void gum_database_close (GumDatabase * self);
 
 GUMJS_DECLARE_FINALIZER (gumjs_statement_finalize)
@@ -56,7 +66,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_statement_step)
 GUMJS_DECLARE_FUNCTION (gumjs_statement_reset)
 
 static JSValue gum_statement_new (JSContext * ctx, sqlite3_stmt * handle,
-    GumQuickDatabase * parent);
+    GumDatabase * db, GumQuickDatabase * parent);
 
 static JSValue gum_parse_row (JSContext * ctx, sqlite3_stmt * statement);
 static JSValue gum_parse_column (JSContext * ctx, sqlite3_stmt * statement,
@@ -134,7 +144,8 @@ _gum_quick_database_init (GumQuickDatabase * self,
       G_N_ELEMENTS (gumjs_statement_entries));
 
   self->memory_vfs = gum_memory_vfs_new ();
-  sqlite3_vfs_register (&self->memory_vfs->vfs, FALSE);
+  if (sqlite3_vfs_register (&self->memory_vfs->vfs, FALSE) != SQLITE_OK)
+    g_clear_pointer (&self->memory_vfs, gum_memory_vfs_free);
 }
 
 void
@@ -146,8 +157,11 @@ _gum_quick_database_dispose (GumQuickDatabase * self)
 void
 _gum_quick_database_finalize (GumQuickDatabase * self)
 {
-  sqlite3_vfs_unregister (&self->memory_vfs->vfs);
-  gum_memory_vfs_free (self->memory_vfs);
+  if (self->memory_vfs != NULL)
+  {
+    sqlite3_vfs_unregister (&self->memory_vfs->vfs);
+    g_clear_pointer (&self->memory_vfs, gum_memory_vfs_free);
+  }
 }
 
 static GumQuickDatabase *
@@ -161,7 +175,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_open)
   GumQuickDatabase * self;
   const gchar * path;
   gint flags;
-  sqlite3 * handle;
+  sqlite3 * handle = NULL;
   gint status;
 
   self = gumjs_get_parent_module (core);
@@ -169,12 +183,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_open)
   if (!_gum_quick_args_parse (args, "si", &path, &flags))
     return JS_EXCEPTION;
 
-  handle = NULL;
-
-
   status = sqlite3_open_v2 (path, &handle, flags, NULL);
-
-
   if (status != SQLITE_OK)
     goto invalid_database;
 
@@ -182,11 +191,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_open)
 
 invalid_database:
   {
-  
+    gchar * msg = g_strdup (handle != NULL
+        ? sqlite3_errmsg (handle)
+        : sqlite3_errstr (status));
     sqlite3_close_v2 (handle);
-
-  
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    _gum_quick_throw_literal (ctx, msg);
+    g_free (msg);
+    return JS_EXCEPTION;
   }
 }
 
@@ -198,46 +209,40 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_open_inline)
   gsize size;
   gboolean valid;
   const gchar * path;
-  sqlite3 * handle;
+  sqlite3 * handle = NULL;
   gint status;
 
   self = gumjs_get_parent_module (core);
 
   if (!_gum_quick_args_parse (args, "s", &encoded_contents))
     return JS_EXCEPTION;
+  if (self->memory_vfs == NULL)
+    return _gum_quick_throw_literal (ctx, "in-memory SQLite VFS unavailable");
 
   valid =
       gum_memory_vfs_contents_from_string (encoded_contents, &contents, &size);
   if (!valid)
-    goto invalid_data;
+    return _gum_quick_throw_literal (ctx, "invalid data");
 
   path = gum_memory_vfs_add_file (self->memory_vfs, contents, size);
 
-  handle = NULL;
-
-
   status = sqlite3_open_v2 (path, &handle, SQLITE_OPEN_READWRITE,
       self->memory_vfs->name);
-
-
   if (status != SQLITE_OK)
     goto invalid_database;
 
   return gum_database_new (ctx, handle, path, GUM_STORAGE_MEMORY, self);
 
-invalid_data:
-  {
-    return _gum_quick_throw_literal (ctx, "invalid data");
-  }
 invalid_database:
   {
-  
+    gchar * msg = g_strdup (handle != NULL
+        ? sqlite3_errmsg (handle)
+        : sqlite3_errstr (status));
     sqlite3_close_v2 (handle);
-
-  
     gum_memory_vfs_remove_file (self->memory_vfs, path);
-
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    _gum_quick_throw_literal (ctx, msg);
+    g_free (msg);
+    return JS_EXCEPTION;
   }
 }
 
@@ -282,13 +287,11 @@ GUMJS_DEFINE_FINALIZER (gumjs_database_finalize)
 {
   GumDatabase * db;
 
-  db = JS_GetOpaque (val, gumjs_get_parent_module (core)->database_class);
+  db = JS_GetOpaque (val, JS_GetClassID (val));
   if (db == NULL)
     return;
 
-
-  gum_database_free (db);
-
+  gum_database_unref (db);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_database_close)
@@ -298,9 +301,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_close)
   if (!gum_database_get_unchecked (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-
   gum_database_close (self);
-
 
   return JS_UNDEFINED;
 }
@@ -355,14 +356,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_prepare)
     return JS_EXCEPTION;
   }
 
-  return gum_statement_new (ctx, statement, gumjs_get_parent_module (core));
+  return gum_statement_new (ctx, statement, self,
+      gumjs_get_parent_module (core));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_database_dump)
 {
   JSValue result;
   GumDatabase * self;
-  gpointer data = NULL, malloc_data = NULL;
+  gconstpointer data = NULL;
+  GBytes * snapshot = NULL;
+  gchar * malloc_data = NULL;
   gsize size = 0;
   GError * error = NULL;
   gchar * data_str;
@@ -372,22 +376,25 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_dump)
 
   if (self->storage == GUM_STORAGE_MEMORY)
   {
-    if (!gum_memory_vfs_get_file_contents (self->parent->memory_vfs, self->path,
-        &data, &size))
+    snapshot = gum_memory_vfs_dup_file_contents (self->parent->memory_vfs,
+        self->path);
+    if (snapshot == NULL)
       return _gum_quick_throw_literal (ctx, "failed to read in-memory database");
+    data = g_bytes_get_data (snapshot, &size);
   }
   else
   {
     if (g_strcmp0 (self->path, ":memory:") == 0)
       return _gum_quick_throw_literal (ctx, "cannot dump ':memory:' database");
 
-    if (!g_file_get_contents (self->path, (gchar **) &data, &size, &error))
+    if (!g_file_get_contents (self->path, &malloc_data, &size, &error))
       return _gum_quick_throw_error (ctx, &error);
 
-    malloc_data = data;
+    data = malloc_data;
   }
 
   data_str = gum_memory_vfs_contents_to_string (data, size);
+  g_clear_pointer (&snapshot, g_bytes_unref);
   g_free (malloc_data);
   if (data_str == NULL)
     return _gum_quick_throw_literal (ctx, "failed to compress database");
@@ -409,84 +416,158 @@ gum_database_new (JSContext * ctx,
   GumDatabase * db;
 
   wrapper = JS_NewObjectClass (ctx, parent->database_class);
+  if (JS_IsException (wrapper))
+  {
+    sqlite3_close_v2 (handle);
+    if (storage == GUM_STORAGE_MEMORY && parent->memory_vfs != NULL)
+      gum_memory_vfs_remove_file (parent->memory_vfs, path);
+    return JS_EXCEPTION;
+  }
 
   db = g_slice_new (GumDatabase);
+  db->ref_count = 1;
   db->handle = handle;
   db->path = g_strdup (path);
   db->storage = storage;
   db->parent = parent;
+  db->statements = g_hash_table_new (NULL, NULL);
 
   JS_SetOpaque (wrapper, db);
 
   return wrapper;
 }
 
-static void
-gum_database_free (GumDatabase * self)
+static GumDatabase *
+gum_database_ref (GumDatabase * self)
 {
+  g_atomic_int_inc (&self->ref_count);
+  return self;
+}
+
+static void
+gum_database_unref (GumDatabase * self)
+{
+  if (!g_atomic_int_dec_and_test (&self->ref_count))
+    return;
+
   gum_database_close (self);
-
+  g_clear_pointer (&self->statements, g_hash_table_unref);
   g_free (self->path);
-
   g_slice_free (GumDatabase, self);
 }
 
 static void
 gum_database_close (GumDatabase * self)
 {
+  GHashTableIter iter;
+  gpointer key;
+
   if (self->handle == NULL)
     return;
+
+  if (self->statements != NULL)
+  {
+    g_hash_table_iter_init (&iter, self->statements);
+    while (g_hash_table_iter_next (&iter, &key, NULL))
+    {
+      GumStatement * stmt = key;
+      g_clear_pointer (&stmt->handle, sqlite3_finalize);
+    }
+  }
 
   sqlite3_close_v2 (self->handle);
   self->handle = NULL;
 
-  if (self->storage == GUM_STORAGE_MEMORY)
+  if (self->storage == GUM_STORAGE_MEMORY && self->parent->memory_vfs != NULL)
+  {
+    gchar * journal_path = g_strconcat (self->path, "-journal", NULL);
+    gum_memory_vfs_remove_file (self->parent->memory_vfs, journal_path);
+    g_free (journal_path);
     gum_memory_vfs_remove_file (self->parent->memory_vfs, self->path);
+  }
 }
 
 static gboolean
 gum_statement_get (JSContext * ctx,
                    JSValueConst val,
                    GumQuickCore * core,
-                   sqlite3_stmt ** statement)
+                   GumStatement ** statement)
 {
-  return _gum_quick_unwrap (ctx, val,
-      gumjs_get_parent_module (core)->statement_class, core,
-      (gpointer *) statement);
+  GumStatement * s;
+
+  if (!_gum_quick_unwrap (ctx, val,
+      gumjs_get_parent_module (core)->statement_class, core, (gpointer *) &s))
+    return FALSE;
+
+  if (s->handle == NULL)
+  {
+    _gum_quick_throw_literal (ctx, "database is closed");
+    return FALSE;
+  }
+
+  *statement = s;
+  return TRUE;
+}
+
+static JSValue
+gum_statement_throw_status (JSContext * ctx,
+                            GumStatement * self,
+                            gint status)
+{
+  const gchar * msg = (self->db != NULL && self->db->handle != NULL)
+      ? sqlite3_errmsg (self->db->handle)
+      : sqlite3_errstr (status);
+  return _gum_quick_throw_literal (ctx, msg);
 }
 
 GUMJS_DEFINE_FINALIZER (gumjs_statement_finalize)
 {
-  sqlite3_stmt * s;
-
-  s = JS_GetOpaque (val, gumjs_get_parent_module (core)->statement_class);
+  GumStatement * s = JS_GetOpaque (val, JS_GetClassID (val));
   if (s == NULL)
     return;
 
+  if (s->db != NULL)
+  {
+    if (s->db->statements != NULL)
+      g_hash_table_remove (s->db->statements, s);
+    g_clear_pointer (&s->handle, sqlite3_finalize);
+    gum_database_unref (s->db);
+    s->db = NULL;
+  }
+  else
+  {
+    g_clear_pointer (&s->handle, sqlite3_finalize);
+  }
 
-  sqlite3_finalize (s);
-
+  g_slice_free (GumStatement, s);
 }
 
 GUMJS_DEFINE_GETTER (gumjs_statement_get_column_names)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   JSValue result;
   gint num_columns, i;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  num_columns = sqlite3_column_count (self);
+  num_columns = sqlite3_column_count (self->handle);
 
   result = JS_NewArray (ctx);
+  if (JS_IsException (result))
+    return JS_EXCEPTION;
 
   for (i = 0; i != num_columns; i++)
   {
-    const char * name = sqlite3_column_name (self, i);
-    JS_DefinePropertyValueUint32 (ctx, result, i,
-        JS_NewString (ctx, name != NULL ? name : ""),
-        JS_PROP_C_W_E);
+    const char * name = sqlite3_column_name (self->handle, i);
+    JSValue val = JS_NewString (ctx, name != NULL ? name : "");
+    if (JS_IsException (val) ||
+        JS_DefinePropertyValueUint32 (ctx, result, (uint32_t) i, val,
+            JS_PROP_C_W_E) < 0)
+    {
+      JS_FreeValue (ctx, result);
+      return JS_EXCEPTION;
+    }
   }
 
   return result;
@@ -494,23 +575,30 @@ GUMJS_DEFINE_GETTER (gumjs_statement_get_column_names)
 
 GUMJS_DEFINE_GETTER (gumjs_statement_get_column_types)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   JSValue result;
   gint num_columns, i;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  num_columns = sqlite3_column_count (self);
+  num_columns = sqlite3_column_count (self->handle);
 
   result = JS_NewArray (ctx);
+  if (JS_IsException (result))
+    return JS_EXCEPTION;
 
   for (i = 0; i != num_columns; i++)
   {
-    JS_DefinePropertyValueUint32 (ctx, result, i,
-        JS_NewString (ctx,
-            gum_column_type_to_string (sqlite3_column_type (self, i))),
-        JS_PROP_C_W_E);
+    JSValue val = JS_NewString (ctx,
+        gum_column_type_to_string (sqlite3_column_type (self->handle, i)));
+    if (JS_IsException (val) ||
+        JS_DefinePropertyValueUint32 (ctx, result, (uint32_t) i, val,
+            JS_PROP_C_W_E) < 0)
+    {
+      JS_FreeValue (ctx, result);
+      return JS_EXCEPTION;
+    }
   }
 
   return result;
@@ -518,23 +606,31 @@ GUMJS_DEFINE_GETTER (gumjs_statement_get_column_types)
 
 GUMJS_DEFINE_GETTER (gumjs_statement_get_declared_types)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   JSValue result;
   gint num_columns, i;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  num_columns = sqlite3_column_count (self);
+  num_columns = sqlite3_column_count (self->handle);
 
   result = JS_NewArray (ctx);
+  if (JS_IsException (result))
+    return JS_EXCEPTION;
 
   for (i = 0; i != num_columns; i++)
   {
-    const char * decl_type = sqlite3_column_decltype (self, i);
-    JS_DefinePropertyValueUint32 (ctx, result, i,
-        (decl_type != NULL) ? JS_NewString (ctx, decl_type) : JS_NULL,
-        JS_PROP_C_W_E);
+    const char * decl_type = sqlite3_column_decltype (self->handle, i);
+    JSValue val = (decl_type != NULL) ? JS_NewString (ctx, decl_type)
+                                      : JS_NULL;
+    if (JS_IsException (val) ||
+        JS_DefinePropertyValueUint32 (ctx, result, (uint32_t) i, val,
+            JS_PROP_C_W_E) < 0)
+    {
+      JS_FreeValue (ctx, result);
+      return JS_EXCEPTION;
+    }
   }
 
   return result;
@@ -542,17 +638,17 @@ GUMJS_DEFINE_GETTER (gumjs_statement_get_declared_types)
 
 GUMJS_DEFINE_GETTER (gumjs_statement_get_params_count)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  return JS_NewInt32 (ctx, sqlite3_bind_parameter_count (self));
+  return JS_NewInt32 (ctx, sqlite3_bind_parameter_count (self->handle));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_integer)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   gint index;
   gint64 value;
   gint status;
@@ -563,19 +659,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_integer)
   if (!_gum_quick_args_parse (args, "iq", &index, &value))
     return JS_EXCEPTION;
 
-
-  status = sqlite3_bind_int64 (self, index, value);
-
-
+  status = sqlite3_bind_int64 (self->handle, index, value);
   if (status != SQLITE_OK)
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    return gum_statement_throw_status (ctx, self, status);
 
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_float)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   gint index;
   gdouble value;
   gint status;
@@ -586,42 +679,46 @@ GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_float)
   if (!_gum_quick_args_parse (args, "in", &index, &value))
     return JS_EXCEPTION;
 
-
-  status = sqlite3_bind_double (self, index, value);
-
-
+  status = sqlite3_bind_double (self->handle, index, value);
   if (status != SQLITE_OK)
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    return gum_statement_throw_status (ctx, self, status);
 
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_text)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   gint index;
-  const gchar * value;
+  JSValue text_val;
+  const char * value;
+  size_t len = 0;
   gint status;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  if (!_gum_quick_args_parse (args, "is", &index, &value))
+  if (!_gum_quick_args_parse (args, "iv", &index, &text_val))
+    return JS_EXCEPTION;
+  if (!JS_IsString (text_val))
+    return _gum_quick_throw_literal (ctx, "expected a string");
+
+  value = JS_ToCStringLen (ctx, &len, text_val);
+  if (value == NULL)
     return JS_EXCEPTION;
 
-
-  status = sqlite3_bind_text (self, index, value, -1, SQLITE_TRANSIENT);
-
-
+  status = sqlite3_bind_text64 (self->handle, index, value, len,
+      SQLITE_TRANSIENT, SQLITE_UTF8);
+  JS_FreeCString (ctx, value);
   if (status != SQLITE_OK)
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    return gum_statement_throw_status (ctx, self, status);
 
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_blob)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   gint index;
   GBytes * bytes;
   gpointer data;
@@ -641,22 +738,22 @@ GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_blob)
   {
     /* Passing NULL to sqlite3_bind_blob64 binds SQL NULL instead of empty X''. */
     g_free (data);
-    status = sqlite3_bind_blob64 (self, index, "", 0, SQLITE_STATIC);
+    status = sqlite3_bind_blob64 (self->handle, index, "", 0, SQLITE_STATIC);
   }
   else
   {
-    status = sqlite3_bind_blob64 (self, index, data, size, g_free);
+    status = sqlite3_bind_blob64 (self->handle, index, data, size, g_free);
   }
 
   if (status != SQLITE_OK)
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    return gum_statement_throw_status (ctx, self, status);
 
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_null)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   gint index, status;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
@@ -665,53 +762,45 @@ GUMJS_DEFINE_FUNCTION (gumjs_statement_bind_null)
   if (!_gum_quick_args_parse (args, "i", &index))
     return JS_EXCEPTION;
 
-
-  status = sqlite3_bind_null (self, index);
-
-
+  status = sqlite3_bind_null (self->handle, index);
   if (status != SQLITE_OK)
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    return gum_statement_throw_status (ctx, self, status);
 
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_statement_step)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   gint status;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-
-  status = sqlite3_step (self);
-
+  status = sqlite3_step (self->handle);
 
   switch (status)
   {
     case SQLITE_ROW:
-      return gum_parse_row (ctx, self);
+      return gum_parse_row (ctx, self->handle);
     case SQLITE_DONE:
       return JS_NULL;
     default:
-      return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+      return gum_statement_throw_status (ctx, self, status);
   }
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_statement_reset)
 {
-  sqlite3_stmt * self;
+  GumStatement * self;
   gint status;
 
   if (!gum_statement_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-
-  status = sqlite3_reset (self);
-
-
+  status = sqlite3_reset (self->handle);
   if (status != SQLITE_OK)
-    return _gum_quick_throw_literal (ctx, sqlite3_errstr (status));
+    return gum_statement_throw_status (ctx, self, status);
 
   return JS_UNDEFINED;
 }
@@ -719,11 +808,24 @@ GUMJS_DEFINE_FUNCTION (gumjs_statement_reset)
 static JSValue
 gum_statement_new (JSContext * ctx,
                    sqlite3_stmt * handle,
+                   GumDatabase * db,
                    GumQuickDatabase * parent)
 {
   JSValue wrapper = JS_NewObjectClass (ctx, parent->statement_class);
+  GumStatement * stmt;
 
-  JS_SetOpaque (wrapper, handle);
+  if (JS_IsException (wrapper))
+  {
+    sqlite3_finalize (handle);
+    return JS_EXCEPTION;
+  }
+
+  stmt = g_slice_new (GumStatement);
+  stmt->handle = handle;
+  stmt->db = gum_database_ref (db);
+  g_hash_table_add (db->statements, stmt);
+
+  JS_SetOpaque (wrapper, stmt);
 
   return wrapper;
 }
@@ -736,14 +838,21 @@ gum_parse_row (JSContext * ctx,
   gint num_columns, i;
 
   row = JS_NewArray (ctx);
+  if (JS_IsException (row))
+    return JS_EXCEPTION;
 
   num_columns = sqlite3_column_count (statement);
 
   for (i = 0; i != num_columns; i++)
   {
-    JS_DefinePropertyValueUint32 (ctx, row, i,
-        gum_parse_column (ctx, statement, i),
-        JS_PROP_C_W_E);
+    JSValue col = gum_parse_column (ctx, statement, (guint) i);
+    if (JS_IsException (col) ||
+        JS_DefinePropertyValueUint32 (ctx, row, (uint32_t) i, col,
+            JS_PROP_C_W_E) < 0)
+    {
+      JS_FreeValue (ctx, row);
+      return JS_EXCEPTION;
+    }
   }
 
   return row;
@@ -768,8 +877,11 @@ gum_parse_column (JSContext * ctx,
                            : JS_NewString (ctx, "");
     }
     case SQLITE_BLOB:
-      return JS_NewArrayBufferCopy (ctx, sqlite3_column_blob (statement, index),
-          sqlite3_column_bytes (statement, index));
+    {
+      const void * blob = sqlite3_column_blob (statement, index);
+      int nbytes = sqlite3_column_bytes (statement, index);
+      return JS_NewArrayBufferCopy (ctx, blob, (size_t) nbytes);
+    }
     case SQLITE_NULL:
       return JS_NULL;
     default:

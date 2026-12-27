@@ -30,8 +30,10 @@ struct _GumMemoryFile
 struct _GumMemoryFileEntry
 {
   gint ref_count;
+  GMutex mutex;
   guint8 * data;
   gsize size;
+  gsize capacity;
   gint lock_level;
 };
 
@@ -77,7 +79,7 @@ static int gum_memory_file_control (sqlite3_file * file, int op, void * arg);
 static int gum_memory_file_sector_size (sqlite3_file * file);
 static int gum_memory_file_device_characteristics (sqlite3_file * file);
 
-static gint gum_vfs_next_id = 1;
+static guint gum_vfs_next_id = 1;
 
 static const sqlite3_io_methods gum_memory_file_methods = {
   1,
@@ -107,8 +109,8 @@ gum_memory_vfs_new (void)
   self = g_new0 (GumMemoryVfs, 1);
   g_mutex_init (&self->mutex);
 
-  self->name = g_strdup_printf ("gum-%d",
-      g_atomic_int_add (&gum_vfs_next_id, 1));
+  self->name = g_strdup_printf ("gum-%u",
+      (guint) g_atomic_int_add ((gint *) &gum_vfs_next_id, 1));
   self->default_vfs = sqlite3_vfs_find (NULL);
   g_assert (self->default_vfs != NULL);
   self->entries = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
@@ -117,7 +119,7 @@ gum_memory_vfs_new (void)
 
   vfs = &self->vfs;
 
-  vfs->iVersion = 3;
+  vfs->iVersion = MIN (2, self->default_vfs->iVersion);
   vfs->szOsFile = sizeof (GumMemoryFile);
   vfs->mxPathname = self->default_vfs->mxPathname;
   vfs->zName = self->name;
@@ -126,15 +128,20 @@ gum_memory_vfs_new (void)
   vfs->xDelete = gum_memory_vfs_delete;
   vfs->xAccess = gum_memory_vfs_access;
   vfs->xFullPathname = gum_memory_vfs_full_pathname;
-  vfs->xDlOpen = gum_memory_vfs_dlopen;
-  vfs->xDlError = gum_memory_vfs_dlerror;
-  vfs->xDlSym = gum_memory_vfs_dlsym;
-  vfs->xDlClose = gum_memory_vfs_dlclose;
+  if (self->default_vfs->xDlOpen != NULL)
+    vfs->xDlOpen = gum_memory_vfs_dlopen;
+  if (self->default_vfs->xDlError != NULL)
+    vfs->xDlError = gum_memory_vfs_dlerror;
+  if (self->default_vfs->xDlSym != NULL)
+    vfs->xDlSym = gum_memory_vfs_dlsym;
+  if (self->default_vfs->xDlClose != NULL)
+    vfs->xDlClose = gum_memory_vfs_dlclose;
   vfs->xRandomness = gum_memory_vfs_randomness;
   vfs->xSleep = gum_memory_vfs_sleep;
   vfs->xCurrentTime = gum_memory_vfs_current_time;
 
-  vfs->xCurrentTimeInt64 = gum_memory_vfs_current_time_int64;
+  if (vfs->iVersion >= 2 && self->default_vfs->xCurrentTimeInt64 != NULL)
+    vfs->xCurrentTimeInt64 = gum_memory_vfs_current_time_int64;
 
   return self;
 }
@@ -171,26 +178,32 @@ gum_memory_vfs_remove_file (GumMemoryVfs * self,
   self->vfs.xDelete (&self->vfs, path, FALSE);
 }
 
-gboolean
-gum_memory_vfs_get_file_contents (GumMemoryVfs * self,
-                                  const gchar * path,
-                                  gpointer * contents,
-                                  gsize * size)
+GBytes *
+gum_memory_vfs_dup_file_contents (GumMemoryVfs * self,
+                                  const gchar * path)
 {
-  GumMemoryFileEntry * entry;
-  gboolean found = FALSE;
+  GumMemoryFileEntry * entry = NULL;
+  GBytes * snapshot = NULL;
+
+  if (path == NULL)
+    return NULL;
 
   g_mutex_lock (&self->mutex);
   entry = g_hash_table_lookup (self->entries, path);
   if (entry != NULL)
-  {
-    *contents = entry->data;
-    *size = entry->size;
-    found = TRUE;
-  }
+    gum_memory_file_entry_ref (entry);
   g_mutex_unlock (&self->mutex);
 
-  return found;
+  if (entry == NULL)
+    return NULL;
+
+  g_mutex_lock (&entry->mutex);
+  snapshot = g_bytes_new (entry->data != NULL ? (gconstpointer) entry->data : "",
+      entry->size);
+  g_mutex_unlock (&entry->mutex);
+
+  gum_memory_file_entry_unref (entry);
+  return snapshot;
 }
 
 static GumMemoryFileEntry *
@@ -203,8 +216,10 @@ gum_memory_vfs_add_entry (GumMemoryVfs * self,
 
   entry = g_new (GumMemoryFileEntry, 1);
   entry->ref_count = 1;
+  g_mutex_init (&entry->mutex);
   entry->data = data;
   entry->size = size;
+  entry->capacity = (data != NULL) ? size : 0;
   entry->lock_level = SQLITE_LOCK_NONE;
   g_hash_table_replace (self->entries, path, entry);
 
@@ -286,6 +301,8 @@ gum_memory_vfs_delete (sqlite3_vfs * vfs,
   gboolean removed;
 
   (void) sync_dir;
+  if (name == NULL)
+    return SQLITE_IOERR_DELETE_NOENT;
 
   g_mutex_lock (&self->mutex);
   removed = g_hash_table_remove (self->entries, name);
@@ -303,6 +320,11 @@ gum_memory_vfs_access (sqlite3_vfs * vfs,
   GumMemoryVfs * self = GUM_MEMORY_VFS (vfs);
 
   (void) flags;
+  if (name == NULL)
+  {
+    *res_out = 0;
+    return SQLITE_OK;
+  }
 
   g_mutex_lock (&self->mutex);
   *res_out = g_hash_table_contains (self->entries, name);
@@ -316,19 +338,15 @@ gum_memory_vfs_full_pathname (sqlite3_vfs * vfs,
                               int n_out,
                               char * z_out)
 {
-  gchar * full_path;
-  gboolean buffer_too_small;
+  gint written;
 
-  full_path = (name[0] == '/')
-      ? g_strdup (name)
-      : g_strconcat ("/", name, NULL);
+  (void) vfs;
+  if (name == NULL || z_out == NULL || n_out <= 0)
+    return SQLITE_CANTOPEN;
 
-  g_strlcpy (z_out, full_path, n_out);
-  buffer_too_small = strlen (full_path) >= (gsize) n_out;
-
-  g_free (full_path);
-
-  return buffer_too_small ? SQLITE_CANTOPEN : SQLITE_OK;
+  written = g_snprintf (z_out, (gulong) n_out, "%s%s",
+      (name[0] == '/') ? "" : "/", name);
+  return (written < 0 || written >= n_out) ? SQLITE_CANTOPEN : SQLITE_OK;
 }
 
 static void *
@@ -418,6 +436,7 @@ gum_memory_file_entry_unref (GumMemoryFileEntry * self)
 {
   if (g_atomic_int_dec_and_test (&self->ref_count))
   {
+    g_mutex_clear (&self->mutex);
     g_free (self->data);
     g_free (self);
   }
@@ -447,14 +466,20 @@ gum_memory_file_read (sqlite3_file * file,
   GumMemoryFile * self = GUM_MEMORY_FILE (file);
   GumMemoryFileEntry * entry = self->entry;
   gsize available, n;
+  int rc = SQLITE_OK;
 
   if (offset < 0 || amount < 0)
     return SQLITE_IOERR_READ;
+  if (amount == 0)
+    return SQLITE_OK;
 
-  if ((gsize) offset >= entry->size)
+  g_mutex_lock (&entry->mutex);
+
+  if ((guint64) offset >= (guint64) entry->size)
   {
     memset (buffer, 0, (gsize) amount);
-    return SQLITE_IOERR_SHORT_READ;
+    rc = SQLITE_IOERR_SHORT_READ;
+    goto done;
   }
 
   available = entry->size - (gsize) offset;
@@ -466,10 +491,12 @@ gum_memory_file_read (sqlite3_file * file,
   if (n < (gsize) amount)
   {
     memset ((guint8 *) buffer + n, 0, (gsize) amount - n);
-    return SQLITE_IOERR_SHORT_READ;
+    rc = SQLITE_IOERR_SHORT_READ;
   }
 
-  return SQLITE_OK;
+done:
+  g_mutex_unlock (&entry->mutex);
+  return rc;
 }
 
 static int
@@ -484,24 +511,46 @@ gum_memory_file_write (sqlite3_file * file,
 
   if (offset < 0 || amount < 0)
     return SQLITE_IOERR_WRITE;
-  if ((guint64) offset > G_MAXSIZE - (gsize) amount)
+  if (amount == 0)
+    return SQLITE_OK;
+  if ((guint64) offset > (guint64) G_MAXSIZE - (guint64) amount)
     return SQLITE_IOERR_NOMEM;
 
   required_size = (gsize) offset + (gsize) amount;
+
+  g_mutex_lock (&entry->mutex);
+
+  if (required_size > entry->capacity)
+  {
+    gsize next_cap = (entry->capacity == 0) ? 4096
+        : ((entry->capacity <= G_MAXSIZE / 2) ? entry->capacity * 2
+                                              : G_MAXSIZE);
+    gsize new_cap = MAX (required_size, next_cap);
+    guint8 * grown = g_try_realloc (entry->data, new_cap);
+    if (grown == NULL && new_cap > required_size)
+    {
+      new_cap = required_size;
+      grown = g_try_realloc (entry->data, new_cap);
+    }
+    if (grown == NULL)
+    {
+      g_mutex_unlock (&entry->mutex);
+      return SQLITE_IOERR_NOMEM;
+    }
+    entry->data = grown;
+    entry->capacity = new_cap;
+  }
+
   if (required_size > entry->size)
   {
-    guint8 * grown = g_try_realloc (entry->data, required_size);
-    if (grown == NULL)
-      return SQLITE_IOERR_NOMEM;
     if ((gsize) offset > entry->size)
-      memset (grown + entry->size, 0, (gsize) offset - entry->size);
-    entry->data = grown;
+      memset (entry->data + entry->size, 0, (gsize) offset - entry->size);
     entry->size = required_size;
   }
 
-  if (amount > 0)
-    memcpy (entry->data + offset, buffer, (gsize) amount);
+  memcpy (entry->data + offset, buffer, (gsize) amount);
 
+  g_mutex_unlock (&entry->mutex);
   return SQLITE_OK;
 }
 
@@ -515,19 +564,30 @@ gum_memory_file_truncate (sqlite3_file * file,
   if (size < 0)
     return SQLITE_IOERR_TRUNCATE;
 
-  if ((gsize) size == 0)
+  g_mutex_lock (&entry->mutex);
+
+  if (size == 0)
   {
     g_clear_pointer (&entry->data, g_free);
     entry->size = 0;
+    entry->capacity = 0;
   }
-  else if ((gsize) size < entry->size)
+  else if ((guint64) size < (guint64) entry->size)
   {
-    guint8 * shrunk = g_try_realloc (entry->data, (gsize) size);
-    if (shrunk != NULL)
-      entry->data = shrunk;
-    entry->size = (gsize) size;
+    gsize new_size = (gsize) size;
+    entry->size = new_size;
+    if (entry->capacity > new_size * 2)
+    {
+      guint8 * shrunk = g_try_realloc (entry->data, new_size);
+      if (shrunk != NULL)
+      {
+        entry->data = shrunk;
+        entry->capacity = new_size;
+      }
+    }
   }
 
+  g_mutex_unlock (&entry->mutex);
   return SQLITE_OK;
 }
 
@@ -535,6 +595,8 @@ static int
 gum_memory_file_sync (sqlite3_file * file,
                       int flags)
 {
+  (void) file;
+  (void) flags;
   return SQLITE_OK;
 }
 
@@ -543,8 +605,11 @@ gum_memory_file_size (sqlite3_file * file,
                       sqlite3_int64 * size)
 {
   GumMemoryFile * self = GUM_MEMORY_FILE (file);
+  GumMemoryFileEntry * entry = self->entry;
 
-  *size = self->entry->size;
+  g_mutex_lock (&entry->mutex);
+  *size = (sqlite3_int64) entry->size;
+  g_mutex_unlock (&entry->mutex);
   return SQLITE_OK;
 }
 
@@ -553,8 +618,11 @@ gum_memory_file_lock (sqlite3_file * file,
                       int level)
 {
   GumMemoryFile * self = GUM_MEMORY_FILE (file);
+  GumMemoryFileEntry * entry = self->entry;
 
-  self->entry->lock_level = level;
+  g_mutex_lock (&entry->mutex);
+  entry->lock_level = level;
+  g_mutex_unlock (&entry->mutex);
 
   return SQLITE_OK;
 }
@@ -566,10 +634,10 @@ gum_memory_file_unlock (sqlite3_file * file,
   GumMemoryFile * self = GUM_MEMORY_FILE (file);
   GumMemoryFileEntry * entry = self->entry;
 
-  if (entry->lock_level < level)
-    return SQLITE_OK;
-
-  entry->lock_level = level;
+  g_mutex_lock (&entry->mutex);
+  if (entry->lock_level >= level)
+    entry->lock_level = level;
+  g_mutex_unlock (&entry->mutex);
 
   return SQLITE_OK;
 }
@@ -579,8 +647,11 @@ gum_memory_file_check_reserved_lock (sqlite3_file * file,
                                      int * result)
 {
   GumMemoryFile * self = GUM_MEMORY_FILE (file);
+  GumMemoryFileEntry * entry = self->entry;
 
-  *result = self->entry->lock_level > SQLITE_LOCK_SHARED;
+  g_mutex_lock (&entry->mutex);
+  *result = entry->lock_level > SQLITE_LOCK_SHARED;
+  g_mutex_unlock (&entry->mutex);
   return SQLITE_OK;
 }
 
@@ -589,12 +660,16 @@ gum_memory_file_control (sqlite3_file * file,
                          int op,
                          void * arg)
 {
+  (void) file;
+  (void) op;
+  (void) arg;
   return SQLITE_NOTFOUND;
 }
 
 static int
 gum_memory_file_sector_size (sqlite3_file * file)
 {
+  (void) file;
   return 4096;
 }
 
@@ -620,8 +695,11 @@ gum_memory_vfs_contents_to_string (gconstpointer contents,
   gssize spliced;
   gchar * encoded_contents = NULL;
 
+  if (size > (gsize) G_MAXSSIZE)
+    return NULL;
+
   uncompressed_input =
-      g_memory_input_stream_new_from_data (contents, size, NULL);
+      g_memory_input_stream_new_from_data (contents, (gssize) size, NULL);
 
   compressed_output = g_memory_output_stream_new_resizable ();
   compressed_output_memory = G_MEMORY_OUTPUT_STREAM (compressed_output);

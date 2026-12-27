@@ -38,7 +38,7 @@ struct _GumQuickDBusCallOperation
 struct _GumQuickDBusSignalSub
 {
   gint ref_count;
-  gboolean active;
+  gint active;
   GumQuickDBus * module;
   GDBusConnection * conn;
   guint sub_id;
@@ -48,8 +48,9 @@ struct _GumQuickDBusSignalSub
 struct _GumQuickDBusOwnedName
 {
   gint ref_count;
-  gboolean active;
+  gint active;
   GumQuickDBus * module;
+  GDBusConnection * conn;
   guint name_id;
   JSValue callback;
   gboolean settled;
@@ -58,7 +59,7 @@ struct _GumQuickDBusOwnedName
 struct _GumQuickDBusExport
 {
   gint ref_count;
-  gboolean active;
+  gint active;
   GumQuickDBus * module;
   guint export_id;
   GDBusConnection * conn;
@@ -145,9 +146,10 @@ dbus_signal_sub_unref (GumQuickDBusSignalSub * s)
 static void
 dbus_signal_sub_detach (GumQuickDBusSignalSub * s)
 {
-  if (s->active)
+  if (g_atomic_int_compare_and_exchange (&s->active, TRUE, FALSE))
   {
-    s->active = FALSE;
+    GumQuickDBus * module = s->module;
+    s->module = NULL;
     if (s->sub_id != 0 && s->conn != NULL)
     {
       guint id = s->sub_id;
@@ -156,7 +158,7 @@ dbus_signal_sub_detach (GumQuickDBusSignalSub * s)
     }
     if (!JS_IsUndefined (s->callback))
     {
-      JS_FreeValue (s->module->core->ctx, s->callback);
+      JS_FreeValue (module->core->ctx, s->callback);
       s->callback = JS_UNDEFINED;
     }
   }
@@ -175,15 +177,17 @@ dbus_owned_name_unref (GumQuickDBusOwnedName * o)
 {
   if (!g_atomic_int_dec_and_test (&o->ref_count))
     return;
+  g_clear_object (&o->conn);
   g_free (o);
 }
 
 static void
 dbus_owned_name_detach (GumQuickDBusOwnedName * o)
 {
-  if (o->active)
+  if (g_atomic_int_compare_and_exchange (&o->active, TRUE, FALSE))
   {
-    o->active = FALSE;
+    GumQuickDBus * module = o->module;
+    o->module = NULL;
     if (o->name_id != 0)
     {
       guint id = o->name_id;
@@ -192,7 +196,7 @@ dbus_owned_name_detach (GumQuickDBusOwnedName * o)
     }
     if (!JS_IsUndefined (o->callback))
     {
-      JS_FreeValue (o->module->core->ctx, o->callback);
+      JS_FreeValue (module->core->ctx, o->callback);
       o->callback = JS_UNDEFINED;
     }
   }
@@ -220,9 +224,10 @@ dbus_export_unref (GumQuickDBusExport * ex)
 static void
 dbus_export_detach (GumQuickDBusExport * ex)
 {
-  if (ex->active)
+  if (g_atomic_int_compare_and_exchange (&ex->active, TRUE, FALSE))
   {
-    ex->active = FALSE;
+    GumQuickDBus * module = ex->module;
+    ex->module = NULL;
     if (ex->reg_ids != NULL && ex->conn != NULL)
     {
       for (guint i = 0; i < ex->reg_ids->len; i++)
@@ -234,7 +239,7 @@ dbus_export_detach (GumQuickDBusExport * ex)
     }
     if (!JS_IsUndefined (ex->handlers))
     {
-      JS_FreeValue (ex->module->core->ctx, ex->handlers);
+      JS_FreeValue (module->core->ctx, ex->handlers);
       ex->handlers = JS_UNDEFINED;
     }
   }
@@ -252,12 +257,12 @@ _gum_quick_dbus_init (GumQuickDBus * self,
   self->core = core;
   self->flushing = FALSE;
   self->next_export_id = 0;
-  self->exports = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) dbus_export_detach);
-  self->subscriptions = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) dbus_signal_sub_detach);
-  self->owned_names = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) dbus_owned_name_detach);
+  self->exports = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+      NULL, (GDestroyNotify) dbus_export_detach);
+  self->subscriptions = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+      NULL, (GDestroyNotify) dbus_signal_sub_detach);
+  self->owned_names = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+      NULL, (GDestroyNotify) dbus_owned_name_detach);
 
   _gum_quick_core_store_module_data (core, "dbus", self);
   _gum_quick_object_manager_init (&self->objects, self, core);
@@ -286,9 +291,12 @@ gum_quick_dbus_clear_registrations (GumQuickDBus * self)
 {
   self->flushing = TRUE;
 
-  g_ptr_array_set_size (self->exports, 0);
-  g_ptr_array_set_size (self->subscriptions, 0);
-  g_ptr_array_set_size (self->owned_names, 0);
+  if (self->exports != NULL)
+    g_hash_table_remove_all (self->exports);
+  if (self->subscriptions != NULL)
+    g_hash_table_remove_all (self->subscriptions);
+  if (self->owned_names != NULL)
+    g_hash_table_remove_all (self->owned_names);
 }
 
 void
@@ -308,17 +316,18 @@ void
 _gum_quick_dbus_finalize (GumQuickDBus * self)
 {
   _gum_quick_object_manager_free (&self->objects);
-  g_clear_pointer (&self->exports, g_ptr_array_unref);
-  g_clear_pointer (&self->subscriptions, g_ptr_array_unref);
-  g_clear_pointer (&self->owned_names, g_ptr_array_unref);
+  g_clear_pointer (&self->exports, g_hash_table_unref);
+  g_clear_pointer (&self->subscriptions, g_hash_table_unref);
+  g_clear_pointer (&self->owned_names, g_hash_table_unref);
 }
 
 gboolean
 _gum_quick_dbus_has_pending_activity (GumQuickDBus * self)
 {
-  return (self->exports != NULL && self->exports->len > 0) ||
-      (self->subscriptions != NULL && self->subscriptions->len > 0) ||
-      (self->owned_names != NULL && self->owned_names->len > 0);
+  return (self->exports != NULL && g_hash_table_size (self->exports) > 0) ||
+      (self->subscriptions != NULL &&
+          g_hash_table_size (self->subscriptions) > 0) ||
+      (self->owned_names != NULL && g_hash_table_size (self->owned_names) > 0);
 }
 
 static GumQuickDBus *
@@ -339,23 +348,42 @@ gum_dbus_connection_get (JSContext * ctx,
 }
 
 static gboolean
-is_single_wrapped_tuple (const gchar * sig)
+gum_dbus_is_valid_single_signature (const gchar * sig)
 {
-  gint depth = 0;
-  if (sig[0] != '(')
-    return FALSE;
-  for (const gchar * p = sig; *p != '\0'; p++)
-  {
-    if (*p == '(')
-      depth++;
-    else if (*p == ')')
-    {
-      depth--;
-      if (depth == 0)
-        return p[1] == '\0';
-    }
-  }
-  return FALSE;
+  return sig != NULL && sig[0] != '\0' &&
+      g_variant_is_signature (sig) &&
+      g_variant_type_string_is_valid (sig);
+}
+
+static gchar *
+dbus_sanitize_utf8_message (const gchar * msg,
+                            gsize len,
+                            const gchar * fallback)
+{
+  if (msg == NULL)
+    return g_strdup (fallback);
+  if (_gum_quick_utf8_validate ((const guint8 *) msg, len,
+      GUM_UTF8_VALIDATE_NO_NUL, NULL))
+    return g_strndup (msg, len);
+  return g_utf8_make_valid (msg, (gssize) len);
+}
+
+static gchar *
+dbus_js_value_to_utf8_message (JSContext * ctx,
+                               JSValueConst val,
+                               const gchar * fallback)
+{
+  size_t len = 0;
+  const char * msg = JS_ToCStringLen (ctx, &len, val);
+  gchar * sanitized;
+
+  if (msg == NULL && JS_HasException (ctx))
+    JS_FreeValue (ctx, JS_GetException (ctx));
+
+  sanitized = dbus_sanitize_utf8_message (msg, len, fallback);
+  if (msg != NULL)
+    JS_FreeCString (ctx, msg);
+  return sanitized;
 }
 
 static GVariant *
@@ -373,6 +401,13 @@ build_dbus_tuple (JSContext * ctx,
   if (sig == NULL || sig[0] == '\0')
     return NULL;
 
+  if (!g_variant_is_signature (sig))
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+        "invalid D-Bus signature '%s'", sig);
+    return NULL;
+  }
+
   if (JS_IsUndefined (args_val) || JS_IsNull (args_val))
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
@@ -380,9 +415,7 @@ build_dbus_tuple (JSContext * ctx,
     return NULL;
   }
 
-  tsig = is_single_wrapped_tuple (sig)
-      ? g_strdup (sig)
-      : g_strdup_printf ("(%s)", sig);
+  tsig = g_strdup_printf ("(%s)", sig);
   if (!g_variant_type_string_is_valid (tsig))
   {
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
@@ -394,12 +427,22 @@ build_dbus_tuple (JSContext * ctx,
   if (!JS_IsArray (args_val))
   {
     wrapped = JS_NewArray (ctx);
-    JS_DefinePropertyValueUint32 (ctx, wrapped, 0, JS_DupValue (ctx, args_val),
-        JS_PROP_C_W_E);
+    if (JS_IsException (wrapped) ||
+        JS_DefinePropertyValueUint32 (ctx, wrapped, 0,
+            JS_DupValue (ctx, args_val), JS_PROP_C_W_E) < 0)
+    {
+      if (JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      JS_FreeValue (ctx, wrapped);
+      g_free (tsig);
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "out of memory");
+      return NULL;
+    }
     target = wrapped;
   }
 
-  v = _gum_quick_js_to_variant_typed (ctx, target, G_VARIANT_TYPE (tsig), core, error);
+  v = _gum_quick_js_to_variant_typed (ctx, target, G_VARIANT_TYPE (tsig), core,
+      error);
   if (!JS_IsUndefined (wrapped))
     JS_FreeValue (ctx, wrapped);
   g_free (tsig);
@@ -444,6 +487,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_get)
     return JS_EXCEPTION;
   if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
+  if (parent->flushing)
+    return _gum_quick_throw_literal (ctx, "script is unloading");
 
   if (strcmp (bus_name, "session") == 0)
     bus_type = G_BUS_TYPE_SESSION;
@@ -465,13 +510,9 @@ static void
 gum_quick_dbus_get_op_start (GumQuickDBusGetOperation * self)
 {
   GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
-  GMainContext * js_ctx =
-      op->core->js_context;
 
-  g_main_context_push_thread_default (js_ctx);
   g_bus_get (self->bus_type, op->cancellable,
       (GAsyncReadyCallback) gum_quick_dbus_get_op_finish, self);
-  g_main_context_pop_thread_default (js_ctx);
 }
 
 static void
@@ -493,6 +534,14 @@ gum_quick_dbus_get_op_finish (GObject * source,
 
   _gum_quick_scope_enter (&scope, core);
 
+  if (conn != NULL && module->flushing)
+  {
+    g_object_unref (conn);
+    conn = NULL;
+    g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+        "script is unloading");
+  }
+
   if (conn != NULL)
   {
     /* g_bus_get() returns a process-wide singleton; reuse existing wrapper if already tracked. */
@@ -511,12 +560,11 @@ gum_quick_dbus_get_op_finish (GObject * source,
       if (JS_IsException (wrapper))
       {
         g_object_unref (conn);
-        wrapper = JS_NULL;
+        argv[0] = JS_GetException (ctx);
+        argv[1] = JS_NULL;
+        goto deliver;
       }
-      else
-      {
-        _gum_quick_object_manager_add (&module->objects, ctx, wrapper, conn);
-      }
+      _gum_quick_object_manager_add (&module->objects, ctx, wrapper, conn);
     }
 
     argv[0] = JS_NULL;
@@ -528,6 +576,7 @@ gum_quick_dbus_get_op_finish (GObject * source,
     argv[1] = JS_NULL;
   }
 
+deliver:
   _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED,
       G_N_ELEMENTS (argv), argv);
 
@@ -547,6 +596,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_dbus_connection_construct)
 
 GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
 {
+  GumQuickDBus * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
   const gchar * bus_name, * object_path, * interface_name, * method_name;
   const gchar * sig;
@@ -564,6 +614,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
     return JS_EXCEPTION;
   if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
+  if (parent->flushing)
+    return _gum_quick_throw_literal (ctx, "script is unloading");
 
   /* Validate D-Bus identifiers before GDBus calls to prevent g_return_if_fail hangs. */
   if (bus_name != NULL && !g_dbus_is_name (bus_name))
@@ -607,16 +659,12 @@ static void
 gum_quick_dbus_call_op_start (GumQuickDBusCallOperation * self)
 {
   GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-  GMainContext * js_ctx =
-      op->core->js_context;
 
-  g_main_context_push_thread_default (js_ctx);
   g_dbus_connection_call (G_DBUS_CONNECTION (op->object->handle),
       self->bus_name, self->object_path, self->interface_name,
       self->method_name, self->parameters, NULL, G_DBUS_CALL_FLAGS_NONE, -1,
       op->cancellable,
       (GAsyncReadyCallback) gum_quick_dbus_call_op_finish, self);
-  g_main_context_pop_thread_default (js_ctx);
 }
 
 static void
@@ -639,9 +687,17 @@ gum_quick_dbus_call_op_finish (GObject * source,
 
   if (ret != NULL)
   {
-    argv[0] = JS_NULL;
     argv[1] = unpack_dbus_tuple (ctx, ret);
     g_variant_unref (ret);
+    if (JS_IsException (argv[1]))
+    {
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
+    else
+    {
+      argv[0] = JS_NULL;
+    }
   }
   else
   {
@@ -671,25 +727,35 @@ on_dbus_signal (GDBusConnection * conn,
                 gpointer user_data)
 {
   GumQuickDBusSignalSub * s = dbus_signal_sub_ref (user_data);
-  GumQuickCore * core = s->module->core;
-  JSContext * ctx = core->ctx;
+  GumQuickDBus * parent;
+  GumQuickCore * core;
   GumQuickScope scope;
-  JSValue cb, val;
 
   (void) conn; (void) sender; (void) path; (void) iface; (void) member;
-  if (!s->active || s->module->flushing)
+  if (!g_atomic_int_get (&s->active) || (parent = s->module) == NULL ||
+      parent->flushing)
   {
     dbus_signal_sub_unref (s);
     return;
   }
 
+  core = parent->core;
   _gum_quick_scope_enter (&scope, core);
-  if (s->active && !s->module->flushing && !JS_IsUndefined (s->callback))
+  if (g_atomic_int_get (&s->active) && s->module != NULL && !parent->flushing &&
+      !JS_IsUndefined (s->callback))
   {
-    cb = JS_DupValue (ctx, s->callback);
-    val = unpack_dbus_tuple (ctx, params);
-    _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 1, &val);
-    JS_FreeValue (ctx, val);
+    JSContext * ctx = core->ctx;
+    JSValue cb = JS_DupValue (ctx, s->callback);
+    JSValue val = unpack_dbus_tuple (ctx, params);
+    if (JS_IsException (val))
+    {
+      _gum_quick_scope_catch_and_emit (&scope);
+    }
+    else
+    {
+      _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 1, &val);
+      JS_FreeValue (ctx, val);
+    }
     JS_FreeValue (ctx, cb);
   }
   _gum_quick_scope_leave (&scope);
@@ -710,6 +776,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_subscribe_signal)
   if (!_gum_quick_args_parse (args, "s?s?s?s?F", &sender, &iface, &member,
       &path, &callback))
     return JS_EXCEPTION;
+  if (parent->flushing)
+    return _gum_quick_throw_literal (ctx, "script is unloading");
 
   if (sender != NULL && !g_dbus_is_name (sender))
     return _gum_quick_throw (ctx, "invalid D-Bus sender '%s'", sender);
@@ -736,15 +804,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_subscribe_signal)
 
   if (sub->sub_id == 0)
   {
-    sub->active = FALSE;
-    JS_FreeValue (ctx, sub->callback);
-    sub->callback = JS_UNDEFINED;
-    dbus_signal_sub_unref (sub);
+    dbus_signal_sub_detach (sub);
     dbus_signal_sub_unref (sub);
     return _gum_quick_throw_literal (ctx, "failed to subscribe to D-Bus signal");
   }
 
-  g_ptr_array_add (parent->subscriptions, sub);
+  g_hash_table_insert (parent->subscriptions, GUINT_TO_POINTER (sub->sub_id),
+      sub);
   return JS_NewUint32 (ctx, sub->sub_id);
 }
 
@@ -753,20 +819,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_unsubscribe_signal)
   GumQuickDBus * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
   guint sub_id;
+  GumQuickDBusSignalSub * s;
 
   if (!gum_dbus_connection_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "u", &sub_id))
     return JS_EXCEPTION;
 
-  for (guint i = 0; i < parent->subscriptions->len; i++)
+  s = g_hash_table_lookup (parent->subscriptions, GUINT_TO_POINTER (sub_id));
+  if (s != NULL && s->conn == self->handle)
   {
-    GumQuickDBusSignalSub * s = g_ptr_array_index (parent->subscriptions, i);
-    if (s->sub_id == sub_id && s->conn == self->handle)
-    {
-      g_ptr_array_remove_index_fast (parent->subscriptions, i);
-      return JS_TRUE;
-    }
+    g_hash_table_remove (parent->subscriptions, GUINT_TO_POINTER (sub_id));
+    return JS_TRUE;
   }
   return JS_FALSE;
 }
@@ -779,27 +843,35 @@ on_dbus_name_acquired (GDBusConnection * conn,
                        gpointer user_data)
 {
   GumQuickDBusOwnedName * o = dbus_owned_name_ref (user_data);
-  GumQuickCore * core = o->module->core;
-  JSContext * ctx = core->ctx;
+  GumQuickDBus * parent;
+  GumQuickCore * core;
   GumQuickScope scope;
-  JSValue cb, argv[2];
 
   (void) conn; (void) name;
-  if (!o->active || o->settled || o->module->flushing)
+  if (!g_atomic_int_get (&o->active) || (parent = o->module) == NULL ||
+      parent->flushing)
   {
     dbus_owned_name_unref (o);
     return;
   }
-  o->settled = TRUE;
 
+  core = parent->core;
   _gum_quick_scope_enter (&scope, core);
-  cb = o->callback;
-  o->callback = JS_UNDEFINED;
-  argv[0] = JS_NULL;
-  argv[1] = JS_NewUint32 (ctx, o->name_id);
-  _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 2, argv);
-  JS_FreeValue (ctx, argv[1]);
-  JS_FreeValue (ctx, cb);
+  if (g_atomic_int_get (&o->active) && o->module != NULL && !parent->flushing &&
+      !o->settled)
+  {
+    JSContext * ctx = core->ctx;
+    JSValue cb = o->callback;
+    JSValue argv[2];
+
+    o->settled = TRUE;
+    o->callback = JS_UNDEFINED;
+    argv[0] = JS_NULL;
+    argv[1] = JS_NewUint32 (ctx, o->name_id);
+    _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 2, argv);
+    JS_FreeValue (ctx, argv[1]);
+    JS_FreeValue (ctx, cb);
+  }
   _gum_quick_scope_leave (&scope);
   dbus_owned_name_unref (o);
 }
@@ -810,36 +882,47 @@ on_dbus_name_lost (GDBusConnection * conn,
                    gpointer user_data)
 {
   GumQuickDBusOwnedName * o = dbus_owned_name_ref (user_data);
-  GumQuickDBus * parent = o->module;
-  GumQuickCore * core = parent->core;
-  JSContext * ctx = core->ctx;
+  GumQuickDBus * parent;
+  GumQuickCore * core;
   GumQuickScope scope;
-  GError * err;
-  JSValue cb, argv[2];
 
   (void) conn;
-  if (!o->active || parent->flushing)
+  if (!g_atomic_int_get (&o->active) || (parent = o->module) == NULL ||
+      parent->flushing)
   {
     dbus_owned_name_unref (o);
     return;
   }
 
+  core = parent->core;
   _gum_quick_scope_enter (&scope, core);
-  if (!o->settled)
+  if (g_atomic_int_get (&o->active) && o->module != NULL && !parent->flushing)
   {
-    o->settled = TRUE;
-    cb = o->callback;
-    o->callback = JS_UNDEFINED;
-    err = g_error_new (GUM_ERROR, GUM_ERROR_FAILED,
-        "Lost or failed to acquire D-Bus name '%s'", name);
-    argv[0] = _gum_quick_error_new_take_error (ctx, &err, core);
-    argv[1] = JS_NULL;
-    _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 2, argv);
-    JS_FreeValue (ctx, argv[0]);
-    JS_FreeValue (ctx, cb);
+    JSContext * ctx = core->ctx;
+    guint name_id = o->name_id;
+
+    if (!o->settled)
+    {
+      GError * err = g_error_new (GUM_ERROR, GUM_ERROR_FAILED,
+          "Lost or failed to acquire D-Bus name '%s'", name);
+      JSValue cb = o->callback;
+      JSValue argv[2];
+
+      o->settled = TRUE;
+      o->callback = JS_UNDEFINED;
+      argv[0] = _gum_quick_error_new_take_error (ctx, &err, core);
+      argv[1] = JS_NULL;
+      _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 2, argv);
+      JS_FreeValue (ctx, argv[0]);
+      JS_FreeValue (ctx, cb);
+    }
+    /* Release entry so failed or lost bus names never keep the event loop alive. */
+    if (parent->owned_names != NULL &&
+        g_hash_table_lookup (parent->owned_names, GUINT_TO_POINTER (name_id)) == o)
+    {
+      g_hash_table_remove (parent->owned_names, GUINT_TO_POINTER (name_id));
+    }
   }
-  /* Release entry so failed or lost bus names never keep the event loop alive. */
-  g_ptr_array_remove_fast (parent->owned_names, o);
   _gum_quick_scope_leave (&scope);
   dbus_owned_name_unref (o);
 }
@@ -857,6 +940,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_own_name)
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "sF", &name, &callback))
     return JS_EXCEPTION;
+  if (parent->flushing)
+    return _gum_quick_throw_literal (ctx, "script is unloading");
 
   if (!g_dbus_is_name (name) || g_dbus_is_unique_name (name))
     return _gum_quick_throw (ctx, "invalid D-Bus well-known bus name '%s'", name);
@@ -865,12 +950,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_own_name)
   o->ref_count = 1;
   o->active = TRUE;
   o->module = parent;
+  o->conn = g_object_ref (G_DBUS_CONNECTION (self->handle));
   o->callback = JS_DupValue (ctx, callback);
 
   js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
-  o->name_id = g_bus_own_name_on_connection (G_DBUS_CONNECTION (self->handle),
-      name,
+  o->name_id = g_bus_own_name_on_connection (o->conn, name,
       G_BUS_NAME_OWNER_FLAGS_ALLOW_REPLACEMENT | G_BUS_NAME_OWNER_FLAGS_REPLACE,
       on_dbus_name_acquired, on_dbus_name_lost, dbus_owned_name_ref (o),
       (GDestroyNotify) dbus_owned_name_unref);
@@ -878,15 +963,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_own_name)
 
   if (o->name_id == 0)
   {
-    o->active = FALSE;
-    JS_FreeValue (ctx, o->callback);
-    o->callback = JS_UNDEFINED;
-    dbus_owned_name_unref (o);
+    dbus_owned_name_detach (o);
     dbus_owned_name_unref (o);
     return _gum_quick_throw (ctx, "failed to own D-Bus name '%s'", name);
   }
 
-  g_ptr_array_add (parent->owned_names, o);
+  g_hash_table_insert (parent->owned_names, GUINT_TO_POINTER (o->name_id), o);
   return JS_UNDEFINED;
 }
 
@@ -895,20 +977,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_unown_name)
   GumQuickDBus * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
   guint name_id;
+  GumQuickDBusOwnedName * o;
 
   if (!gum_dbus_connection_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "u", &name_id))
     return JS_EXCEPTION;
 
-  for (guint i = 0; i < parent->owned_names->len; i++)
+  o = g_hash_table_lookup (parent->owned_names, GUINT_TO_POINTER (name_id));
+  if (o != NULL && o->conn == self->handle)
   {
-    GumQuickDBusOwnedName * o = g_ptr_array_index (parent->owned_names, i);
-    if (o->name_id == name_id)
-    {
-      g_ptr_array_remove_index_fast (parent->owned_names, i);
-      return JS_TRUE;
-    }
+    g_hash_table_remove (parent->owned_names, GUINT_TO_POINTER (name_id));
+    return JS_TRUE;
   }
   return JS_FALSE;
 }
@@ -943,21 +1023,34 @@ complete_dbus_reply (JSContext * ctx,
   if (n_out == 1)
   {
     wrapped = JS_NewArray (ctx);
-    JS_DefinePropertyValueUint32 (ctx, wrapped, 0, JS_DupValue (ctx, val),
-        JS_PROP_C_W_E);
+    if (JS_IsException (wrapped) ||
+        JS_DefinePropertyValueUint32 (ctx, wrapped, 0,
+            JS_DupValue (ctx, val), JS_PROP_C_W_E) < 0)
+    {
+      if (JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      JS_FreeValue (ctx, wrapped);
+      g_string_free (sig, TRUE);
+      g_dbus_method_invocation_return_dbus_error (inv,
+          "org.gumqjs.Error.Marshal", "out of memory");
+      return;
+    }
     target = wrapped;
   }
 
-  ret = _gum_quick_js_to_variant_typed (ctx, target, G_VARIANT_TYPE (sig->str), core,
-      &err);
+  ret = _gum_quick_js_to_variant_typed (ctx, target, G_VARIANT_TYPE (sig->str),
+      core, &err);
   if (!JS_IsUndefined (wrapped))
     JS_FreeValue (ctx, wrapped);
   g_string_free (sig, TRUE);
 
   if (err != NULL)
   {
+    gchar * msg = dbus_sanitize_utf8_message (err->message,
+        err->message != NULL ? strlen (err->message) : 0, "Marshal error");
     g_dbus_method_invocation_return_dbus_error (inv,
-        "org.gumqjs.Error.Marshal", err->message);
+        "org.gumqjs.Error.Marshal", msg);
+    g_free (msg);
     g_error_free (err);
     return;
   }
@@ -996,17 +1089,9 @@ dbus_take_js_exception_message (JSContext * ctx,
                                 const gchar * fallback)
 {
   JSValue exc = JS_GetException (ctx);
-  const char * msg = JS_ToCString (ctx, exc);
-  gchar * copy;
-
-  if (msg == NULL && JS_HasException (ctx))
-    JS_FreeValue (ctx, JS_GetException (ctx));
-
-  copy = g_strdup (msg != NULL ? msg : fallback);
-  if (msg != NULL)
-    JS_FreeCString (ctx, msg);
+  gchar * msg = dbus_js_value_to_utf8_message (ctx, exc, fallback);
   JS_FreeValue (ctx, exc);
-  return copy;
+  return msg;
 }
 
 static JSValue
@@ -1041,13 +1126,10 @@ on_exported_promise_settled (JSContext * ctx,
     }
     else
     {
-      const char * msg = JS_ToCString (ctx, arg);
-      if (msg == NULL && JS_HasException (ctx))
-        JS_FreeValue (ctx, JS_GetException (ctx));
+      gchar * msg = dbus_js_value_to_utf8_message (ctx, arg, "Rejected");
       g_dbus_method_invocation_return_dbus_error (ai->invocation,
-          "org.gumqjs.Error.Failed", msg ? msg : "Rejected");
-      if (msg != NULL)
-        JS_FreeCString (ctx, msg);
+          "org.gumqjs.Error.Failed", msg);
+      g_free (msg);
     }
   }
 
@@ -1085,9 +1167,10 @@ on_dbus_method_call (GDBusConnection * conn,
                      gpointer user_data)
 {
   GumQuickDBusExport * ex = dbus_export_ref ((GumQuickDBusExport *) user_data);
-  GumQuickCore * core = ex->module->core;
-  JSContext * ctx = core->ctx;
-  JSClassID async_box_class = ex->module->async_inv_box_class;
+  GumQuickDBus * parent;
+  GumQuickCore * core;
+  JSContext * ctx;
+  JSClassID async_box_class;
   const GDBusMethodInfo * minfo;
   GumQuickScope scope;
   JSValue cont, methods, fn, ret, then_fn;
@@ -1095,7 +1178,8 @@ on_dbus_method_call (GDBusConnection * conn,
   JSValue * argv;
 
   (void) conn; (void) sender; (void) path;
-  if (!ex->active || ex->module->flushing)
+  if (!g_atomic_int_get (&ex->active) || (parent = ex->module) == NULL ||
+      parent->flushing)
   {
     g_dbus_method_invocation_return_dbus_error (inv,
         "org.gumqjs.Error.Unloaded", "Script unloaded");
@@ -1103,9 +1187,21 @@ on_dbus_method_call (GDBusConnection * conn,
     return;
   }
 
+  core = parent->core;
+  async_box_class = parent->async_inv_box_class;
   minfo = g_dbus_method_invocation_get_method_info (inv);
   _gum_quick_scope_enter (&scope, core);
 
+  if (!g_atomic_int_get (&ex->active) || ex->module == NULL || parent->flushing)
+  {
+    _gum_quick_scope_leave (&scope);
+    g_dbus_method_invocation_return_dbus_error (inv,
+        "org.gumqjs.Error.Unloaded", "Script unloaded");
+    dbus_export_unref (ex);
+    return;
+  }
+
+  ctx = core->ctx;
   cont = find_iface_handlers (ctx, ex->handlers, iface);
   methods = JS_GetPropertyStr (ctx, cont, "methods");
   if (JS_IsException (methods))
@@ -1141,6 +1237,22 @@ on_dbus_method_call (GDBusConnection * conn,
     GVariant * c = g_variant_get_child_value (params, i);
     argv[i] = gum_quick_variant_to_js (ctx, c);
     g_variant_unref (c);
+    if (JS_IsException (argv[i]))
+    {
+      gchar * msg = dbus_take_js_exception_message (ctx,
+          "Failed to unmarshal D-Bus arguments");
+      for (gsize j = 0; j < i; j++)
+        JS_FreeValue (ctx, argv[j]);
+      g_free (argv);
+      JS_FreeValue (ctx, fn);
+      JS_FreeValue (ctx, cont);
+      g_dbus_method_invocation_return_dbus_error (inv,
+          "org.gumqjs.Error.Failed", msg);
+      g_free (msg);
+      _gum_quick_scope_leave (&scope);
+      dbus_export_unref (ex);
+      return;
+    }
   }
 
   ret = JS_Call (ctx, fn, cont, (int) n_args, (JSValueConst *) argv);
@@ -1176,22 +1288,36 @@ on_dbus_method_call (GDBusConnection * conn,
   }
   if (JS_IsFunction (ctx, then_fn))
   {
-    GumQuickDBusAsyncInv * ai = g_new0 (GumQuickDBusAsyncInv, 1);
+    JSValue box = JS_NewObjectClass (ctx, async_box_class);
+    JSValue on_ok = JS_UNDEFINED;
+    JSValue on_err = JS_UNDEFINED;
+    GumQuickDBusAsyncInv * ai;
+
+    if (JS_IsException (box))
+    {
+      gchar * msg = dbus_take_js_exception_message (ctx, "Out of memory");
+      g_dbus_method_invocation_return_dbus_error (inv,
+          "org.gumqjs.Error.Failed", msg);
+      g_free (msg);
+      JS_FreeValue (ctx, then_fn);
+      JS_FreeValue (ctx, ret);
+      _gum_quick_scope_leave (&scope);
+      dbus_export_unref (ex);
+      return;
+    }
+
+    ai = g_new0 (GumQuickDBusAsyncInv, 1);
     ai->invocation = g_object_ref (inv);
     ai->method_info = minfo;
-    JSValue box = JS_NewObjectClass (ctx, async_box_class);
     JS_SetOpaque (box, ai);
-    JSValue on_ok = JS_NewCFunctionData (ctx, on_exported_promise_settled,
+
+    on_ok = JS_NewCFunctionData (ctx, on_exported_promise_settled,
         1, 0, 1, &box);
-    JSValue on_err = JS_NewCFunctionData (ctx, on_exported_promise_settled,
+    on_err = JS_NewCFunctionData (ctx, on_exported_promise_settled,
         1, 1, 1, &box);
-    JSValue targs[2] = { on_ok, on_err };
-    JSValue chained = JS_Call (ctx, then_fn, ret, 2, targs);
-    if (JS_IsException (chained))
+    if (JS_IsException (on_ok) || JS_IsException (on_err))
     {
-      gchar * msg = dbus_take_js_exception_message (ctx,
-          "Error attaching .then");
-      /* Re-fetch opaque: synchronous settle inside .then() may have already freed ai. */
+      gchar * msg = dbus_take_js_exception_message (ctx, "Out of memory");
       GumQuickDBusAsyncInv * cur = JS_GetOpaque (box, async_box_class);
       if (cur != NULL && !cur->done)
       {
@@ -1201,7 +1327,26 @@ on_dbus_method_call (GDBusConnection * conn,
       }
       g_free (msg);
     }
-    JS_FreeValue (ctx, chained);
+    else
+    {
+      JSValue targs[2] = { on_ok, on_err };
+      JSValue chained = JS_Call (ctx, then_fn, ret, 2, targs);
+      if (JS_IsException (chained))
+      {
+        gchar * msg = dbus_take_js_exception_message (ctx,
+            "Error attaching .then");
+        /* Re-fetch opaque: synchronous settle inside .then() may have already freed ai. */
+        GumQuickDBusAsyncInv * cur = JS_GetOpaque (box, async_box_class);
+        if (cur != NULL && !cur->done)
+        {
+          cur->done = TRUE;
+          g_dbus_method_invocation_return_dbus_error (cur->invocation,
+              "org.gumqjs.Error.Failed", msg);
+        }
+        g_free (msg);
+      }
+      JS_FreeValue (ctx, chained);
+    }
     JS_FreeValue (ctx, on_ok);
     JS_FreeValue (ctx, on_err);
     JS_FreeValue (ctx, box);
@@ -1229,27 +1374,49 @@ on_dbus_get_property (GDBusConnection * conn,
                       gpointer user_data)
 {
   GumQuickDBusExport * ex = dbus_export_ref ((GumQuickDBusExport *) user_data);
-  GumQuickCore * core = ex->module->core;
-  JSContext * ctx = core->ctx;
+  GumQuickDBus * parent;
+  GumQuickCore * core;
+  JSContext * ctx;
   GDBusInterfaceInfo * ii;
   const GDBusPropertyInfo * pi;
   GumQuickScope scope;
   JSValue cont, props, val = JS_UNDEFINED;
   gboolean found = FALSE;
+  gboolean write_only = FALSE;
   GVariant * res = NULL;
 
   (void) conn; (void) sender; (void) path;
-  if (!ex->active || ex->module->flushing)
+  if (!g_atomic_int_get (&ex->active) || (parent = ex->module) == NULL ||
+      parent->flushing)
   {
-    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "Script unloaded");
+    g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+        "Script unloaded");
     dbus_export_unref (ex);
     return NULL;
   }
 
   ii = g_dbus_node_info_lookup_interface (ex->node, iface);
   pi = (ii != NULL) ? g_dbus_interface_info_lookup_property (ii, prop) : NULL;
+  if (pi != NULL && (pi->flags & G_DBUS_PROPERTY_INFO_FLAGS_READABLE) == 0)
+  {
+    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+        "Property '%s' is not readable", prop);
+    dbus_export_unref (ex);
+    return NULL;
+  }
 
+  core = parent->core;
   _gum_quick_scope_enter (&scope, core);
+  if (!g_atomic_int_get (&ex->active) || ex->module == NULL || parent->flushing)
+  {
+    g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+        "Script unloaded");
+    _gum_quick_scope_leave (&scope);
+    dbus_export_unref (ex);
+    return NULL;
+  }
+
+  ctx = core->ctx;
   cont = find_iface_handlers (ctx, ex->handlers, iface);
   props = JS_GetPropertyStr (ctx, cont, "properties");
   if (JS_IsException (props))
@@ -1267,17 +1434,33 @@ on_dbus_get_property (GDBusConnection * conn,
       {
         val = JS_EXCEPTION;
       }
+      else if (JS_IsObject (entry))
+      {
+        JSValue getter = JS_GetPropertyStr (ctx, entry, "get");
+        if (JS_IsException (getter))
+        {
+          val = JS_EXCEPTION;
+        }
+        else if (JS_IsFunction (ctx, getter))
+        {
+          val = JS_Call (ctx, getter, cont, 0, NULL);
+        }
+        else
+        {
+          JSValue setter = JS_GetPropertyStr (ctx, entry, "set");
+          if (JS_IsException (setter))
+            val = JS_EXCEPTION;
+          else if (JS_IsFunction (ctx, setter))
+            write_only = TRUE;
+          else
+            val = JS_DupValue (ctx, entry);
+          JS_FreeValue (ctx, setter);
+        }
+        JS_FreeValue (ctx, getter);
+      }
       else
       {
-        JSValue getter = JS_IsObject (entry)
-            ? JS_GetPropertyStr (ctx, entry, "get") : JS_UNDEFINED;
-        if (JS_IsException (getter))
-          val = JS_EXCEPTION;
-        else if (JS_IsFunction (ctx, getter))
-          val = JS_Call (ctx, getter, cont, 0, NULL);
-        else
-          val = JS_DupValue (ctx, entry);
-        JS_FreeValue (ctx, getter);
+        val = JS_DupValue (ctx, entry);
       }
     }
     JS_FreeValue (ctx, entry);
@@ -1290,6 +1473,11 @@ on_dbus_get_property (GDBusConnection * conn,
     g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
         "Property '%s' not implemented", prop);
   }
+  else if (write_only)
+  {
+    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+        "Property '%s' is write-only", prop);
+  }
   else if (JS_IsException (val))
   {
     gchar * msg = dbus_take_js_exception_message (ctx,
@@ -1299,10 +1487,20 @@ on_dbus_get_property (GDBusConnection * conn,
   }
   else
   {
+    GError * marshal_err = NULL;
     res = _gum_quick_js_to_variant_typed (ctx, val,
         pi ? G_VARIANT_TYPE (pi->signature) : G_VARIANT_TYPE_VARIANT,
-        core, error);
+        core, &marshal_err);
     JS_FreeValue (ctx, val);
+    if (marshal_err != NULL)
+    {
+      gchar * msg = dbus_sanitize_utf8_message (marshal_err->message,
+          marshal_err->message != NULL ? strlen (marshal_err->message) : 0,
+          "Marshal error");
+      g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
+      g_free (msg);
+      g_error_free (marshal_err);
+    }
   }
   _gum_quick_scope_leave (&scope);
   dbus_export_unref (ex);
@@ -1320,58 +1518,95 @@ on_dbus_set_property (GDBusConnection * conn,
                       gpointer user_data)
 {
   GumQuickDBusExport * ex = dbus_export_ref ((GumQuickDBusExport *) user_data);
-  GumQuickCore * core = ex->module->core;
-  JSContext * ctx = core->ctx;
+  GumQuickDBus * parent;
+  GumQuickCore * core;
+  JSContext * ctx;
   GumQuickScope scope;
-  JSValue cont, props, entry, setter;
+  JSValue cont, props, entry = JS_UNDEFINED, setter = JS_UNDEFINED;
   gboolean ok = FALSE;
 
   (void) conn; (void) sender; (void) path;
-  if (!ex->active || ex->module->flushing)
+  if (!g_atomic_int_get (&ex->active) || (parent = ex->module) == NULL ||
+      parent->flushing)
   {
-    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "Script unloaded");
+    g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+        "Script unloaded");
     dbus_export_unref (ex);
     return FALSE;
   }
 
+  core = parent->core;
   _gum_quick_scope_enter (&scope, core);
+  if (!g_atomic_int_get (&ex->active) || ex->module == NULL || parent->flushing)
+  {
+    g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+        "Script unloaded");
+    _gum_quick_scope_leave (&scope);
+    dbus_export_unref (ex);
+    return FALSE;
+  }
+
+  ctx = core->ctx;
   cont = find_iface_handlers (ctx, ex->handlers, iface);
   props = JS_GetPropertyStr (ctx, cont, "properties");
   if (JS_IsException (props))
   {
-    JS_FreeValue (ctx, JS_GetException (ctx));
-    props = JS_UNDEFINED;
+    gchar * msg = dbus_take_js_exception_message (ctx,
+        "Error reading properties");
+    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
+    g_free (msg);
+    goto done;
   }
-  entry = JS_IsObject (props) ? JS_GetPropertyStr (ctx, props, prop)
-                              : JS_UNDEFINED;
-  if (JS_IsException (entry))
+  if (JS_IsObject (props))
   {
-    JS_FreeValue (ctx, JS_GetException (ctx));
-    entry = JS_UNDEFINED;
+    entry = JS_GetPropertyStr (ctx, props, prop);
+    if (JS_IsException (entry))
+    {
+      gchar * msg = dbus_take_js_exception_message (ctx,
+          "Error reading property descriptor");
+      g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
+      g_free (msg);
+      goto done;
+    }
   }
-  setter = JS_IsObject (entry) ? JS_GetPropertyStr (ctx, entry, "set")
-                               : JS_UNDEFINED;
-  if (JS_IsException (setter))
+  if (JS_IsObject (entry))
   {
-    JS_FreeValue (ctx, JS_GetException (ctx));
-    setter = JS_UNDEFINED;
+    setter = JS_GetPropertyStr (ctx, entry, "set");
+    if (JS_IsException (setter))
+    {
+      gchar * msg = dbus_take_js_exception_message (ctx,
+          "Error reading property setter");
+      g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
+      g_free (msg);
+      goto done;
+    }
   }
   if (JS_IsFunction (ctx, setter))
   {
     JSValue arg = gum_quick_variant_to_js (ctx, value);
-    JSValue ret = JS_Call (ctx, setter, cont, 1, &arg);
-    JS_FreeValue (ctx, arg);
-    if (JS_IsException (ret))
+    if (JS_IsException (arg))
     {
       gchar * msg = dbus_take_js_exception_message (ctx,
-          "Property setter threw");
+          "Failed to unmarshal D-Bus property value");
       g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
       g_free (msg);
     }
     else
     {
-      JS_FreeValue (ctx, ret);
-      ok = TRUE;
+      JSValue ret = JS_Call (ctx, setter, cont, 1, &arg);
+      JS_FreeValue (ctx, arg);
+      if (JS_IsException (ret))
+      {
+        gchar * msg = dbus_take_js_exception_message (ctx,
+            "Property setter threw");
+        g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
+        g_free (msg);
+      }
+      else
+      {
+        JS_FreeValue (ctx, ret);
+        ok = TRUE;
+      }
     }
   }
   else
@@ -1379,6 +1614,8 @@ on_dbus_set_property (GDBusConnection * conn,
     g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_PROPERTY_READ_ONLY,
         "Property '%s' is not writable", prop);
   }
+
+done:
   JS_FreeValue (ctx, setter);
   JS_FreeValue (ctx, entry);
   JS_FreeValue (ctx, props);
@@ -1386,6 +1623,106 @@ on_dbus_set_property (GDBusConnection * conn,
   _gum_quick_scope_leave (&scope);
   dbus_export_unref (ex);
   return ok;
+}
+
+static gboolean
+gum_dbus_validate_args (GDBusArgInfo * const * arg_list,
+                        const gchar * kind,
+                        GError ** error)
+{
+  if (arg_list == NULL)
+    return TRUE;
+  for (int i = 0; arg_list[i] != NULL; i++)
+  {
+    if (!gum_dbus_is_valid_single_signature (arg_list[i]->signature))
+    {
+      g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "invalid D-Bus %s argument signature '%s'",
+          kind, arg_list[i]->signature ? arg_list[i]->signature : "");
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+static gboolean
+gum_dbus_validate_node_info (const GDBusNodeInfo * node,
+                             GError ** error)
+{
+  if (node->interfaces == NULL || node->interfaces[0] == NULL)
+  {
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+        "XML defines no interfaces");
+    return FALSE;
+  }
+
+  for (int i = 0; node->interfaces[i] != NULL; i++)
+  {
+    const GDBusInterfaceInfo * iface = node->interfaces[i];
+
+    if (iface->name == NULL || !g_dbus_is_interface_name (iface->name))
+    {
+      g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "invalid D-Bus interface name '%s'", iface->name ? iface->name : "");
+      return FALSE;
+    }
+
+    if (iface->methods != NULL)
+    {
+      for (int m = 0; iface->methods[m] != NULL; m++)
+      {
+        const GDBusMethodInfo * mi = iface->methods[m];
+        if (mi->name == NULL || !g_dbus_is_member_name (mi->name))
+        {
+          g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+              "invalid D-Bus method name '%s'", mi->name ? mi->name : "");
+          return FALSE;
+        }
+        if (!gum_dbus_validate_args (mi->in_args, "in", error) ||
+            !gum_dbus_validate_args (mi->out_args, "out", error))
+          return FALSE;
+      }
+    }
+
+    if (iface->signals != NULL)
+    {
+      for (int s = 0; iface->signals[s] != NULL; s++)
+      {
+        const GDBusSignalInfo * si = iface->signals[s];
+        if (si->name == NULL || !g_dbus_is_member_name (si->name))
+        {
+          g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+              "invalid D-Bus signal name '%s'", si->name ? si->name : "");
+          return FALSE;
+        }
+        if (!gum_dbus_validate_args (si->args, "signal", error))
+          return FALSE;
+      }
+    }
+
+    if (iface->properties != NULL)
+    {
+      for (int p = 0; iface->properties[p] != NULL; p++)
+      {
+        const GDBusPropertyInfo * pi = iface->properties[p];
+        if (pi->name == NULL || pi->name[0] == '\0')
+        {
+          g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+              "invalid empty D-Bus property name");
+          return FALSE;
+        }
+        if (!gum_dbus_is_valid_single_signature (pi->signature))
+        {
+          g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+              "invalid D-Bus property signature '%s'",
+              pi->signature ? pi->signature : "");
+          return FALSE;
+        }
+      }
+    }
+  }
+
+  return TRUE;
 }
 
 static const GDBusInterfaceVTable gum_quick_dbus_vtable =
@@ -1419,10 +1756,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_export_object)
   if (node == NULL)
     return _gum_quick_throw_error (ctx, &error);
 
-  if (node->interfaces == NULL || node->interfaces[0] == NULL)
+  if (!gum_dbus_validate_node_info (node, &error))
   {
     g_dbus_node_info_unref (node);
-    return _gum_quick_throw_literal (ctx, "XML defines no interfaces");
+    return _gum_quick_throw_error (ctx, &error);
   }
 
   ex = g_new0 (GumQuickDBusExport, 1);
@@ -1446,14 +1783,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_export_object)
       dbus_export_unref (ex);
       g_main_context_pop_thread_default (js_ctx);
       dbus_export_detach (ex);
-      return _gum_quick_throw_error (ctx, &error);
+      if (error != NULL)
+        return _gum_quick_throw_error (ctx, &error);
+      return _gum_quick_throw_literal (ctx, "failed to register D-Bus object");
     }
     g_array_append_val (ex->reg_ids, rid);
   }
   g_main_context_pop_thread_default (js_ctx);
 
   ex->export_id = ++parent->next_export_id;
-  g_ptr_array_add (parent->exports, ex);
+  g_hash_table_insert (parent->exports, GUINT_TO_POINTER (ex->export_id), ex);
   return JS_NewUint32 (ctx, ex->export_id);
 }
 
@@ -1462,20 +1801,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_unexport_object)
   GumQuickDBus * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
   guint export_id;
+  GumQuickDBusExport * ex;
 
   if (!gum_dbus_connection_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "u", &export_id))
     return JS_EXCEPTION;
 
-  for (guint i = 0; i < parent->exports->len; i++)
+  ex = g_hash_table_lookup (parent->exports, GUINT_TO_POINTER (export_id));
+  if (ex != NULL && ex->conn == self->handle)
   {
-    GumQuickDBusExport * ex = g_ptr_array_index (parent->exports, i);
-    if (ex->export_id == export_id && ex->conn == self->handle)
-    {
-      g_ptr_array_remove_index_fast (parent->exports, i);
-      return JS_TRUE;
-    }
+    g_hash_table_remove (parent->exports, GUINT_TO_POINTER (export_id));
+    return JS_TRUE;
   }
   return JS_FALSE;
 }

@@ -68,18 +68,24 @@ gum_quick_signal_watcher_unref (GumQuickSignalWatcher * w)
 static void
 gum_quick_signal_watcher_cancel_internal (GumQuickSignalWatcher * w)
 {
-  GumQuickGlib * parent = w->parent;
-  JSContext * ctx = parent->core->ctx;
+  GumQuickGlib * parent;
+  JSContext * ctx;
 
   if (!g_atomic_int_compare_and_exchange (&w->cancelled, FALSE, TRUE))
     return;
 
   gum_quick_signal_watcher_ref (w);
+  parent = w->parent;
+  w->parent = NULL;
 
-  if (!JS_IsNull (w->callback))
+  if (parent != NULL)
   {
-    JS_FreeValue (ctx, w->callback);
-    w->callback = JS_NULL;
+    ctx = parent->core->ctx;
+    if (!JS_IsNull (w->callback))
+    {
+      JS_FreeValue (ctx, w->callback);
+      w->callback = JS_NULL;
+    }
   }
 
   if (w->source != NULL)
@@ -89,7 +95,7 @@ gum_quick_signal_watcher_cancel_internal (GumQuickSignalWatcher * w)
     g_source_unref (s);
   }
 
-  if (parent->signal_sources != NULL &&
+  if (parent != NULL && parent->signal_sources != NULL &&
       g_hash_table_remove (parent->signal_sources, w))
   {
     gum_quick_signal_watcher_unref (w);
@@ -214,21 +220,31 @@ static gboolean
 on_unix_signal_dispatch (gpointer user_data)
 {
   GumQuickSignalWatcher * w = gum_quick_signal_watcher_ref (user_data);
-  GumQuickCore * core = w->parent->core;
-  JSContext * ctx = core->ctx;
+  GumQuickGlib * parent;
+  GumQuickCore * core;
+  JSContext * ctx;
   GumQuickScope scope;
   JSValue cb, res;
   gboolean keep = TRUE;
 
+  if (g_atomic_int_get (&w->cancelled) || (parent = w->parent) == NULL)
+  {
+    gum_quick_signal_watcher_unref (w);
+    return G_SOURCE_REMOVE;
+  }
+
+  core = parent->core;
   _gum_quick_scope_enter (&scope, core);
 
-  if (g_atomic_int_get (&w->cancelled) || JS_IsNull (w->callback))
+  if (g_atomic_int_get (&w->cancelled) || w->parent == NULL ||
+      JS_IsNull (w->callback))
   {
     _gum_quick_scope_leave (&scope);
     gum_quick_signal_watcher_unref (w);
     return G_SOURCE_REMOVE;
   }
 
+  ctx = core->ctx;
   cb = JS_DupValue (ctx, w->callback);
   res = _gum_quick_scope_call (&scope, cb, JS_UNDEFINED, 0, NULL);
   JS_FreeValue (ctx, cb);

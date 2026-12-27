@@ -32,8 +32,8 @@ G_GNUC_INTERNAL const gchar * gum_memory_vfs_add_file (GumMemoryVfs * self,
     gpointer contents, gsize size);
 G_GNUC_INTERNAL void gum_memory_vfs_remove_file (GumMemoryVfs * self,
     const gchar * path);
-G_GNUC_INTERNAL gboolean gum_memory_vfs_get_file_contents (GumMemoryVfs * self,
-    const gchar * path, gpointer * contents, gsize * size);
+G_GNUC_INTERNAL GBytes * gum_memory_vfs_dup_file_contents (GumMemoryVfs * self,
+    const gchar * path);
 
 G_GNUC_INTERNAL gchar * gum_memory_vfs_contents_to_string (
     gconstpointer contents, gsize size);
