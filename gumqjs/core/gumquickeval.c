@@ -81,6 +81,25 @@ _gum_quick_set_error_from_exception (JSContext * ctx,
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, stack_str);
   }
+  else if (JS_IsSymbol (exception))
+  {
+    JSValue desc = JS_GetPropertyStr (ctx, exception, "description");
+    if (!JS_IsException (desc) && JS_IsString (desc))
+    {
+      const char * d = JS_ToCString (ctx, desc);
+      g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED, "Symbol(%s)",
+          d != NULL ? d : "");
+      if (d != NULL)
+        JS_FreeCString (ctx, d);
+    }
+    else
+    {
+      if (JS_IsException (desc))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "Symbol()");
+    }
+    JS_FreeValue (ctx, desc);
+  }
   else
   {
     msg_str = JS_ToCString (ctx, exception);
