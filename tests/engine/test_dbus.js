@@ -382,6 +382,7 @@
       T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [int64(99)]), 99);
       await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [null]));
       await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [undefined]));
+      await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [() => {}]));
 
       /* Per-call AbortSignal & timeout on DBusConnection.call and DBus.session */
       const preDbus = await T.rejects(() => DBus.session({ signal: AbortSignal.abort('no-dbus') }));

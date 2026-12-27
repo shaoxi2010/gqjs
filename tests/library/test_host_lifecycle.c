@@ -1466,6 +1466,10 @@ static gpointer concurrent_close_worker(gpointer ud) {
     return NULL;
 }
 
+static JSValue dyn_version_fn(GumQjsCall *call, gpointer user_data) {
+    return JS_NewInt32(call->ctx, GPOINTER_TO_INT(user_data));
+}
+
 static void test_hardening_regressions(void) {
     GError *err = NULL;
     SensorBinding b = { 0 };
@@ -1591,6 +1595,79 @@ static void test_hardening_regressions(void) {
         gum_qjs_vm_terminate(tvm);
         gum_qjs_vm_close(tvm);
     }
+
+    /* Review regressions: GC-owned host entries, ESM regex/template scanner,
+     * import.meta.url normalization, and bounded ES-module microtask drain. */
+    GumQjsVm *rev_vm = gum_qjs_vm_new(&err);
+    g_assert_no_error(err);
+
+    for (int i = 1; i <= 300; i++) {
+        gum_qjs_vm_register_func(rev_vm, "dynFn", dyn_version_fn, 0,
+            GINT_TO_POINTER(i), NULL);
+    }
+    GVariant *dyn_res = gum_qjs_vm_eval(rev_vm, "gc(); dynFn();", "dyn.js", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(g_variant_get_int32(dyn_res), ==, 300);
+    g_variant_unref(dyn_res);
+
+    g_assert_true(gum_qjs_vm_exec(rev_vm,
+        "const re = /['\"]/; const tpl = `a ${\"b\"} c`;\n"
+        "export const ok = re.test(\"'\") && tpl === 'a b c';\n"
+        "globalThis.esmScanOk = ok;\n",
+        "scan.js", &err));
+    g_assert_no_error(err);
+    GVariant *scan_ok = gum_qjs_vm_get_global(rev_vm, "esmScanOk", &err);
+    g_assert_no_error(err);
+    g_assert_true(g_variant_get_boolean(scan_ok));
+    g_variant_unref(scan_ok);
+
+    g_assert_true(gum_qjs_vm_exec(rev_vm,
+        "const obj = { import: { meta: 7 } }; globalThis.nonEsmVal = obj.import.meta;",
+        "plain.js", &err));
+    g_assert_no_error(err);
+    GVariant *non_esm = gum_qjs_vm_get_global(rev_vm, "nonEsmVal", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(g_variant_get_int32(non_esm), ==, 7);
+    g_variant_unref(non_esm);
+
+    g_assert_true(gum_qjs_vm_exec(rev_vm,
+        "globalThis.evalMetaUrl = import.meta.url; globalThis.evalMetaDir = import.meta.dirname;",
+        NULL, &err));
+    g_assert_no_error(err);
+    GVariant *eval_url = gum_qjs_vm_get_global(rev_vm, "evalMetaUrl", &err);
+    GVariant *eval_dir = gum_qjs_vm_get_global(rev_vm, "evalMetaDir", &err);
+    g_assert_cmpstr(g_variant_get_string(eval_url, NULL), ==, "<eval>");
+    g_assert_cmpstr(g_variant_get_string(eval_dir, NULL), ==, ".");
+    g_variant_unref(eval_url);
+    g_variant_unref(eval_dir);
+
+    g_assert_true(gum_qjs_vm_exec(rev_vm,
+        "globalThis.spaceMetaUrl = import.meta.url;",
+        "/tmp/my dir/a#1.mjs", &err));
+    g_assert_no_error(err);
+    GVariant *space_url = gum_qjs_vm_get_global(rev_vm, "spaceMetaUrl", &err);
+    g_assert_cmpstr(g_variant_get_string(space_url, NULL), ==, "file:///tmp/my%20dir/a%231.mjs");
+    g_variant_unref(space_url);
+
+    g_assert_true(gum_qjs_vm_exec(rev_vm,
+        "export {};\n"
+        "let stop = false, n = 0;\n"
+        "setTimeout(() => { stop = true; }, 10);\n"
+        "function spin() {\n"
+        "  n++;\n"
+        "  if (stop) globalThis.modMicroCount = n;\n"
+        "  else queueMicrotask(spin);\n"
+        "}\n"
+        "spin();\n",
+        "micro_mod.mjs", &err));
+    g_assert_no_error(err);
+    gum_qjs_vm_run(rev_vm, TRUE);
+    GVariant *mod_cnt = gum_qjs_vm_get_global(rev_vm, "modMicroCount", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(g_variant_get_int32(mod_cnt), >=, 10000);
+    g_variant_unref(mod_cnt);
+
+    gum_qjs_vm_close(rev_vm);
 }
 
 int main(void) {

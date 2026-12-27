@@ -44,7 +44,6 @@ struct _GumQjsVm
 
   GMutex state_mutex;
   gboolean flushed;               /* protected by state_mutex */
-  GPtrArray * host_entries;
   GPtrArray * user_data_boxes;
   GPtrArray * bindings;
   GHashTable * callbacks;
@@ -54,6 +53,7 @@ struct _GumQjsVm
   GPtrArray * pending_sync_sources;     /* reffed GSource* for cross-thread run_sync */
 
   JSClassID async_call_box_class;
+  JSClassID host_entry_box_class;
   JSClassID host_ctor_class;
 };
 
@@ -135,12 +135,20 @@ static const JSClassDef gum_qjs_async_call_box_def =
   .finalizer = gum_qjs_async_call_box_finalize,
 };
 
+static void gum_qjs_host_entry_finalize (JSRuntime * rt, JSValue val);
+static const JSClassDef gum_qjs_host_entry_box_def =
+{
+  .class_name = "GumQjsHostEntryBox",
+  .finalizer = gum_qjs_host_entry_finalize,
+};
+
 static JSValue gum_qjs_vm_host_ctor_call (JSContext * ctx,
     JSValueConst func_obj, JSValueConst this_val, int argc,
     JSValueConst * argv, int flags);
 static const JSClassDef gum_qjs_host_ctor_def =
 {
   .class_name = "GumQjsHostCtor",
+  .finalizer = gum_qjs_host_entry_finalize,
   .call = gum_qjs_vm_host_ctor_call,
 };
 
@@ -639,8 +647,6 @@ static void
 gum_qjs_vm_init (GumQjsVm * self)
 {
   g_mutex_init (&self->state_mutex);
-  self->host_entries = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) gum_qjs_host_entry_free);
   self->user_data_boxes = g_ptr_array_new_with_free_func (
       (GDestroyNotify) gum_qjs_user_data_box_free);
   self->bindings = g_ptr_array_new_with_free_func (
@@ -821,7 +827,6 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
   gboolean on_owner;
   GPtrArray * sync_sources_to_cancel = NULL;
   GPtrArray * bindings_to_free;
-  GPtrArray * host_entries_to_free;
   GPtrArray * user_data_to_free;
 
   /* Leave self->closed FALSE during unload_sync() so a concurrent owner-thread
@@ -909,9 +914,6 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
   bindings_to_free = self->bindings;
   self->bindings = g_ptr_array_new_with_free_func (
       (GDestroyNotify) gum_qjs_binding_entry_free);
-  host_entries_to_free = self->host_entries;
-  self->host_entries = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) gum_qjs_host_entry_free);
   user_data_to_free = self->user_data_boxes;
   self->user_data_boxes = g_ptr_array_new_with_free_func (
       (GDestroyNotify) gum_qjs_user_data_box_free);
@@ -921,7 +923,6 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
   while (bindings_to_free->len > 0)
     g_ptr_array_remove_index (bindings_to_free, bindings_to_free->len - 1);
   g_ptr_array_unref (bindings_to_free);
-  g_ptr_array_unref (host_entries_to_free);
   g_ptr_array_unref (user_data_to_free);
 }
 
@@ -952,7 +953,6 @@ gum_qjs_vm_finalize (GObject * object)
   g_clear_pointer (&self->callbacks, g_hash_table_unref);
   g_clear_pointer (&self->promises, g_hash_table_unref);
   g_clear_pointer (&self->bindings, g_ptr_array_unref);
-  g_clear_pointer (&self->host_entries, g_ptr_array_unref);
   g_clear_pointer (&self->user_data_boxes, g_ptr_array_unref);
   g_clear_pointer (&self->js_context, g_main_context_unref);
   g_mutex_clear (&self->state_mutex);
@@ -975,6 +975,10 @@ gum_qjs_vm_init_runtime_classes (GumQjsVm * self,
   JS_NewClassID (core->rt, &self->async_call_box_class);
   JS_NewClass (core->rt, self->async_call_box_class,
       &gum_qjs_async_call_box_def);
+
+  JS_NewClassID (core->rt, &self->host_entry_box_class);
+  JS_NewClass (core->rt, self->host_entry_box_class,
+      &gum_qjs_host_entry_box_def);
 
   JS_NewClassID (core->rt, &self->host_ctor_class);
   JS_NewClass (core->rt, self->host_ctor_class, &gum_qjs_host_ctor_def);
@@ -1449,6 +1453,16 @@ gum_qjs_vm_invoke_entry (GumQjsHostEntry * entry,
   return result;
 }
 
+static void
+gum_qjs_host_entry_finalize (JSRuntime * rt,
+                             JSValue val)
+{
+  GumQjsHostEntry * entry = JS_GetOpaque (val, JS_GetClassID (val));
+  (void) rt;
+  if (entry != NULL)
+    gum_qjs_host_entry_free (entry);
+}
+
 static JSValue
 gum_qjs_vm_trampoline (JSContext * ctx,
                        JSValueConst this_val,
@@ -1460,7 +1474,6 @@ gum_qjs_vm_trampoline (JSContext * ctx,
   GumQuickCore * core = JS_GetContextOpaque (ctx);
   GumQjsVm * vm;
   GumQjsHostEntry * entry;
-  int32_t idx = 0;
 
   (void) magic;
 
@@ -1468,8 +1481,9 @@ gum_qjs_vm_trampoline (JSContext * ctx,
   if (vm == NULL)
     return _gum_quick_throw_literal (ctx, "VM is no longer active");
 
-  JS_ToInt32 (ctx, &idx, func_data[0]);
-  entry = g_ptr_array_index (vm->host_entries, (guint) idx);
+  entry = JS_GetOpaque (func_data[0], vm->host_entry_box_class);
+  if (entry == NULL)
+    return _gum_quick_throw_literal (ctx, "host function is no longer active");
   return gum_qjs_vm_invoke_entry (entry, ctx, this_val, argc, argv);
 }
 
@@ -1539,23 +1553,24 @@ gum_qjs_vm_make_func_val (GumQjsVm * self,
                           gint length,
                           gpointer user_data)
 {
-  GumQjsHostEntry * e = g_new0 (GumQjsHostEntry, 1);
-  JSValue idx_val, wrapper;
-  guint idx;
+  GumQjsHostEntry * e;
+  JSValue box, wrapper;
 
+  box = JS_NewObjectClass (ctx, self->host_entry_box_class);
+  if (JS_IsException (box))
+    return JS_EXCEPTION;
+
+  e = g_new0 (GumQjsHostEntry, 1);
   e->vm = self;
   e->name = g_strdup (name);
   e->func = func;
   e->length = length;
   e->user_data = user_data;
+  JS_SetOpaque (box, e);
 
-  idx = self->host_entries->len;
-  g_ptr_array_add (self->host_entries, e);
-
-  idx_val = JS_NewInt32 (ctx, (int32_t) idx);
   wrapper = JS_NewCFunctionData (ctx, gum_qjs_vm_trampoline, e->length,
-      0, 1, &idx_val);
-  JS_FreeValue (ctx, idx_val);
+      0, 1, &box);
+  JS_FreeValue (ctx, box);
 
   return wrapper;
 }
@@ -1573,14 +1588,17 @@ gum_qjs_vm_define_funcs_locked (GumQjsVm * self,
     GumQjsUserDataBox * box = g_new (GumQjsUserDataBox, 1);
     box->data = user_data;
     box->destroy = destroy;
+    g_mutex_lock (&self->state_mutex);
     g_ptr_array_add (self->user_data_boxes, box);
+    g_mutex_unlock (&self->state_mutex);
   }
 
   for (const GumQjsFuncDef * f = funcs; f->name != NULL; f++)
   {
     JSValue wrapper = gum_qjs_vm_make_func_val (self, ctx, f->name, f->func,
         f->length, user_data);
-    JS_DefinePropertyValueStr (ctx, target, f->name, wrapper, JS_PROP_C_W_E);
+    if (!JS_IsException (wrapper))
+      JS_DefinePropertyValueStr (ctx, target, f->name, wrapper, JS_PROP_C_W_E);
   }
 }
 
@@ -1809,7 +1827,6 @@ gum_qjs_vm_new_constructor (GumQjsVm * self,
   e->func = ctor;
   e->length = length;
   e->user_data = user_data;
-  g_ptr_array_add (self->host_entries, e);
 
   JS_SetOpaque (fn, e);
   JS_SetConstructorBit (ctx, fn, true);
@@ -1926,12 +1943,15 @@ gum_qjs_check_module_eval_result (GumQuickCore * core,
     return clean_exit;
   }
 
-  /* Drain microtasks so top-level await microtask rejections settle before checking state. */
+  /* Drain microtasks (bounded) so TLA rejections settle without starving the loop. */
   rt = JS_GetRuntime (ctx);
   {
-    int job_rc;
-    while ((job_rc = JS_ExecutePendingJob (rt, &pctx)) > 0)
+    int job_rc = 0;
+    guint jobs_run = 0;
+    while (jobs_run < GUM_QUICK_MAX_JOBS_PER_TURN &&
+        (job_rc = JS_ExecutePendingJob (rt, &pctx)) > 0)
     {
+      jobs_run++;
     }
     if (job_rc < 0)
     {
@@ -1975,11 +1995,119 @@ gum_qjs_check_module_eval_result (GumQuickCore * core,
 }
 
 static gboolean
+gum_qjs_word_allows_regex (const gchar * start,
+                           gsize len)
+{
+  static const gchar * const k_words[] = {
+    "return", "throw", "case", "typeof", "void", "delete",
+    "in", "instanceof", "new", "of", "await", "yield", "else", "do",
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (k_words); i++)
+  {
+    if (strlen (k_words[i]) == len && strncmp (start, k_words[i], len) == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static const gchar *
+gum_qjs_skip_regex_literal (const gchar * p)
+{
+  gboolean in_class = FALSE;
+
+  p++; /* skip opening '/' */
+  while (*p != '\0' && *p != '\n' && *p != '\r')
+  {
+    if (*p == '\\' && p[1] != '\0')
+    {
+      p += 2;
+      continue;
+    }
+    if (*p == '[')
+      in_class = TRUE;
+    else if (*p == ']' && in_class)
+      in_class = FALSE;
+    else if (*p == '/' && !in_class)
+    {
+      p++;
+      while (g_ascii_isalpha (*p))
+        p++;
+      return p;
+    }
+    p++;
+  }
+  return p;
+}
+
+static const gchar *
+gum_qjs_skip_template_literal (const gchar * p)
+{
+  p++; /* skip opening '`' */
+  while (*p != '\0')
+  {
+    if (*p == '\\' && p[1] != '\0')
+    {
+      p += 2;
+      continue;
+    }
+    if (*p == '`')
+      return p + 1;
+    if (*p == '$' && p[1] == '{')
+    {
+      gint depth = 1;
+      p += 2;
+      while (*p != '\0' && depth > 0)
+      {
+        if (*p == '/' && p[1] == '/')
+        {
+          p += 2;
+          while (*p != '\0' && *p != '\n')
+            p++;
+        }
+        else if (*p == '/' && p[1] == '*')
+        {
+          p += 2;
+          while (*p != '\0' && !(p[0] == '*' && p[1] == '/'))
+            p++;
+          if (*p != '\0')
+            p += 2;
+        }
+        else if (*p == '\'' || *p == '"')
+        {
+          gchar q = *p++;
+          while (*p != '\0' && *p != q)
+            p += (*p == '\\' && p[1] != '\0') ? 2 : 1;
+          if (*p == q)
+            p++;
+        }
+        else if (*p == '`')
+        {
+          p = gum_qjs_skip_template_literal (p);
+        }
+        else
+        {
+          if (*p == '{')
+            depth++;
+          else if (*p == '}')
+            depth--;
+          p++;
+        }
+      }
+      continue;
+    }
+    p++;
+  }
+  return p;
+}
+
+static gboolean
 gum_qjs_source_is_module (const gchar * source,
                           const gchar * filename)
 {
   const gchar * p = source;
   gboolean stmt_start = TRUE;
+  gboolean allow_regex = TRUE;
+  gboolean after_dot = FALSE;
   gint brace_depth = 0;
 
   if (filename != NULL && g_str_has_suffix (filename, ".mjs"))
@@ -2006,6 +2134,8 @@ gum_qjs_source_is_module (const gchar * source,
       p++;
       if (brace_depth == 0)
         stmt_start = TRUE;
+      allow_regex = TRUE;
+      after_dot = FALSE;
       continue;
     }
     if (ch == '/' && p[1] == '/')
@@ -2024,7 +2154,15 @@ gum_qjs_source_is_module (const gchar * source,
         p += 2;
       continue;
     }
-    if (ch == '\'' || ch == '"' || ch == '`')
+    if (ch == '/' && allow_regex)
+    {
+      p = gum_qjs_skip_regex_literal (p);
+      stmt_start = FALSE;
+      allow_regex = FALSE;
+      after_dot = FALSE;
+      continue;
+    }
+    if (ch == '\'' || ch == '"')
     {
       gchar quote = ch;
       p++;
@@ -2038,12 +2176,24 @@ gum_qjs_source_is_module (const gchar * source,
       if (*p == quote)
         p++;
       stmt_start = FALSE;
+      allow_regex = FALSE;
+      after_dot = FALSE;
+      continue;
+    }
+    if (ch == '`')
+    {
+      p = gum_qjs_skip_template_literal (p);
+      stmt_start = FALSE;
+      allow_regex = FALSE;
+      after_dot = FALSE;
       continue;
     }
     if (ch == '{')
     {
       brace_depth++;
       stmt_start = FALSE;
+      allow_regex = TRUE;
+      after_dot = FALSE;
       p++;
       continue;
     }
@@ -2052,6 +2202,8 @@ gum_qjs_source_is_module (const gchar * source,
       if (brace_depth > 0)
         brace_depth--;
       stmt_start = (brace_depth == 0);
+      allow_regex = TRUE;
+      after_dot = FALSE;
       p++;
       continue;
     }
@@ -2082,7 +2234,7 @@ gum_qjs_source_is_module (const gchar * source,
       }
     }
 
-    if (g_str_has_prefix (p, "import"))
+    if (!after_dot && g_str_has_prefix (p, "import"))
     {
       const gchar * q = p + 6;
       if (!g_ascii_isalnum (*q) && *q != '_' && *q != '$')
@@ -2097,12 +2249,26 @@ gum_qjs_source_is_module (const gchar * source,
 
     if (g_ascii_isalpha (ch) || ch == '_' || ch == '$')
     {
+      const gchar * word_start = p;
       p++;
       while (g_ascii_isalnum (*p) || *p == '_' || *p == '$')
         p++;
+      allow_regex = gum_qjs_word_allows_regex (word_start,
+          (gsize) (p - word_start));
+      after_dot = FALSE;
+    }
+    else if (g_ascii_isdigit (ch))
+    {
+      p++;
+      while (g_ascii_isalnum (*p) || *p == '.' || *p == '_')
+        p++;
+      allow_regex = FALSE;
+      after_dot = FALSE;
     }
     else
     {
+      allow_regex = (ch != ')' && ch != ']');
+      after_dot = (ch == '.');
       p++;
     }
     stmt_start = FALSE;
@@ -2206,16 +2372,7 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
     else
     {
       JSModuleDef * mod = JS_VALUE_GET_PTR (compiled);
-      JSValue meta = JS_GetImportMeta (ctx, mod);
-      gchar * url = g_strconcat ("file://", fname, NULL);
-      gchar * dir = g_path_get_dirname (fname);
-      JS_DefinePropertyValueStr (ctx, meta, "url", JS_NewString (ctx, url),
-          JS_PROP_C_W_E);
-      JS_DefinePropertyValueStr (ctx, meta, "dirname", JS_NewString (ctx, dir),
-          JS_PROP_C_W_E);
-      g_free (dir);
-      g_free (url);
-      JS_FreeValue (ctx, meta);
+      _gum_qjs_populate_import_meta (ctx, mod, fname);
 
       JSValue res = JS_EvalFunction (ctx, compiled);
       op->ok = gum_qjs_check_module_eval_result (core, ctx, res, &op->error);

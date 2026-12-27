@@ -214,7 +214,7 @@ int main(int argc, char **argv) {
     cli_signal_watcher_start(&sig_watcher, vm);
 
     gboolean ok = is_eval
-        ? gum_qjs_vm_exec(vm, target, "eval", &err)
+        ? gum_qjs_vm_exec(vm, target, "<eval>", &err)
         : gum_qjs_vm_dofile(vm, target, &err);
 
     if (!ok) {

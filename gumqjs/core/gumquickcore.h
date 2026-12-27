@@ -20,6 +20,9 @@
 
 #define GUM_QUICK_SCOPE_INIT(core) { core, NULL, }
 
+/* Per-turn microtask + nextTick cap before yielding back to GMainContext. */
+#define GUM_QUICK_MAX_JOBS_PER_TURN 10000
+
 G_BEGIN_DECLS
 
 typedef struct _GumQuickCore GumQuickCore;
@@ -79,6 +82,9 @@ struct _GumQuickCore
   GHashTable * scheduled_callbacks;
   guint next_callback_id;
   guint active_keepalive_timers;
+
+  GQueue deferred_tick_callbacks;
+  GSource * pending_jobs_source;
 
   GHashTable * subclasses;
 

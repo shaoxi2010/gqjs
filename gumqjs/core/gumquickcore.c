@@ -154,6 +154,9 @@ static void gum_quick_core_on_promise_rejection (JSContext * ctx,
 static gboolean gum_quick_exception_is_interrupt (JSContext * ctx,
     JSValueConst exception);
 
+static void gum_quick_core_clear_deferred_jobs (GumQuickCore * self);
+static gboolean gum_quick_core_drain_deferred_jobs (GumQuickCore * self);
+
 static void gum_quick_flush_callback_free (GumQuickFlushCallback * self);
 static gboolean gum_quick_flush_callback_notify (GumQuickFlushCallback * self);
 
@@ -653,6 +656,9 @@ _gum_quick_core_init (GumQuickCore * self,
   self->next_callback_id = 1;
   self->active_keepalive_timers = 0;
 
+  g_queue_init (&self->deferred_tick_callbacks);
+  self->pending_jobs_source = NULL;
+
   self->subclasses = g_hash_table_new (NULL, NULL);
 
   JS_SetPropertyFunctionList (ctx, ns, gumjs_root_entries,
@@ -781,6 +787,8 @@ _gum_quick_core_flush (GumQuickCore * self,
   self->flush_data = flush_data;
   self->flush_data_destroy = flush_data_destroy;
 
+  gum_quick_core_clear_deferred_jobs (self);
+
   if (self->usage_count > 1)
     return FALSE;
 
@@ -859,6 +867,8 @@ _gum_quick_core_dispose (GumQuickCore * self)
   JSContext * ctx = self->ctx;
 
   g_assert (g_hash_table_size (self->weak_callbacks) == 0);
+
+  gum_quick_core_clear_deferred_jobs (self);
 
   JS_SetHostPromiseRejectionTracker (self->rt, NULL, NULL);
   if (self->unhandled_rejections != NULL)
@@ -1139,12 +1149,45 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
   }
 }
 
+static void
+gum_quick_core_clear_deferred_jobs (GumQuickCore * self)
+{
+  JSValue * tick_callback;
+
+  if (self->pending_jobs_source != NULL)
+  {
+    g_source_destroy (self->pending_jobs_source);
+    g_clear_pointer (&self->pending_jobs_source, g_source_unref);
+  }
+
+  while ((tick_callback = g_queue_pop_head (&self->deferred_tick_callbacks)) != NULL)
+  {
+    JS_FreeValue (self->ctx, *tick_callback);
+    g_slice_free (JSValue, tick_callback);
+  }
+}
+
+static gboolean
+gum_quick_core_drain_deferred_jobs (GumQuickCore * self)
+{
+  GumQuickScope scope;
+
+  g_clear_pointer (&self->pending_jobs_source, g_source_unref);
+
+  _gum_quick_scope_enter (&scope, self);
+  _gum_quick_scope_leave (&scope);
+
+  return G_SOURCE_REMOVE;
+}
+
 void
 _gum_quick_scope_perform_pending_io (GumQuickScope * self)
 {
   GumQuickCore * core = self->core;
   JSContext * ctx = core->ctx;
+  guint jobs_run = 0;
   gboolean io_performed;
+  gboolean hit_limit = FALSE;
 
   do
   {
@@ -1159,17 +1202,33 @@ _gum_quick_scope_perform_pending_io (GumQuickScope * self)
       int res = JS_ExecutePendingJob (core->rt, &pctx);
       if (res == -1)
         _gum_quick_scope_catch_and_emit (self);
+      if (pctx != NULL && ++jobs_run >= GUM_QUICK_MAX_JOBS_PER_TURN)
+      {
+        hit_limit = TRUE;
+        break;
+      }
     }
     while (pctx != NULL);
 
-    while ((tick_callback = g_queue_pop_head (&self->tick_callbacks)) != NULL)
+    while (!hit_limit)
     {
+      tick_callback = g_queue_pop_head (&core->deferred_tick_callbacks);
+      if (tick_callback == NULL)
+        tick_callback = g_queue_pop_head (&self->tick_callbacks);
+      if (tick_callback == NULL)
+        break;
+
       _gum_quick_scope_call_void (self, *tick_callback, JS_UNDEFINED, 0, NULL);
 
       JS_FreeValue (ctx, *tick_callback);
       g_slice_free (JSValue, tick_callback);
 
       io_performed = TRUE;
+      if (++jobs_run >= GUM_QUICK_MAX_JOBS_PER_TURN)
+      {
+        hit_limit = TRUE;
+        break;
+      }
     }
 
     while ((source = g_queue_pop_head (&self->scheduled_sources)) != NULL)
@@ -1185,7 +1244,35 @@ _gum_quick_scope_perform_pending_io (GumQuickScope * self)
       io_performed = TRUE;
     }
   }
-  while (io_performed);
+  while (io_performed && !hit_limit);
+
+  if (hit_limit)
+  {
+    JSValue * remaining;
+
+    while ((remaining = g_queue_pop_head (&self->tick_callbacks)) != NULL)
+      g_queue_push_tail (&core->deferred_tick_callbacks, remaining);
+
+    if ((JS_IsJobPending (core->rt) ||
+        !g_queue_is_empty (&core->deferred_tick_callbacks)) &&
+        core->pending_jobs_source == NULL)
+    {
+      GSource * src = g_idle_source_new ();
+      g_source_set_priority (src, G_PRIORITY_LOW);
+      g_source_set_callback (src,
+          G_SOURCE_FUNC (gum_quick_core_drain_deferred_jobs), core, NULL);
+      g_source_attach (src,
+          gum_script_scheduler_get_js_context (core->scheduler));
+      core->pending_jobs_source = src;
+    }
+  }
+  else if (core->pending_jobs_source != NULL &&
+      !JS_IsJobPending (core->rt) &&
+      g_queue_is_empty (&core->deferred_tick_callbacks))
+  {
+    g_source_destroy (core->pending_jobs_source);
+    g_clear_pointer (&core->pending_jobs_source, g_source_unref);
+  }
 
   if (core->unhandled_rejections != NULL &&
       g_hash_table_size (core->unhandled_rejections) > 0)

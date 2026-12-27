@@ -141,6 +141,40 @@
     T.ok(T.throws(() => queueMicrotask('not-a-fn')) instanceof TypeError);
   });
 
+  T.test('Bounded microtask & nextTick drain yields to timers', async () => {
+    /* Runaway queueMicrotask loop (>10000 ticks) must still let setTimeout(0) fire. */
+    const microTicks = await new Promise(resolve => {
+      let stopped = false;
+      let ticks = 0;
+      setTimeout(() => { stopped = true; }, 0);
+      function spin() {
+        ticks++;
+        if (stopped)
+          resolve(ticks);
+        else
+          queueMicrotask(spin);
+      }
+      spin();
+    });
+    T.ok(microTicks >= 10000);
+
+    /* Runaway Script.nextTick loop must also yield so timers can break it. */
+    const nextTicks = await new Promise(resolve => {
+      let stopped = false;
+      let ticks = 0;
+      setTimeout(() => { stopped = true; }, 5);
+      function spin() {
+        ticks++;
+        if (stopped)
+          resolve(ticks);
+        else
+          Script.nextTick(spin);
+      }
+      spin();
+    });
+    T.ok(nextTicks >= 10000);
+  });
+
   T.test('Crypto CSPRNG: randomBytes & getRandomValues validation', () => {
     T.eq(Crypto.randomBytes(0).byteLength, 0);
 

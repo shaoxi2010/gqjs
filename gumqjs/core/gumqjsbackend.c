@@ -654,15 +654,62 @@ gum_load_module_during_runtime (JSContext * ctx,
   }
 }
 
+void
+_gum_qjs_populate_import_meta (JSContext * ctx,
+                               JSModuleDef * mod,
+                               const gchar * name)
+{
+  JSValue meta;
+  gchar * url = NULL;
+  gchar * dir = NULL;
+
+  meta = JS_GetImportMeta (ctx, mod);
+  if (JS_IsException (meta))
+    return;
+
+  if (name == NULL || name[0] == '\0' || name[0] == '<')
+  {
+    url = g_strdup (name != NULL ? name : "<eval>");
+    dir = g_strdup (".");
+  }
+  else if (g_path_is_absolute (name))
+  {
+    url = g_filename_to_uri (name, NULL, NULL);
+    if (url == NULL)
+      url = g_strconcat ("file://", name, NULL);
+    dir = g_path_get_dirname (name);
+  }
+  else
+  {
+    gchar * abs = g_canonicalize_filename (name, NULL);
+    url = g_filename_to_uri (abs, NULL, NULL);
+    if (url == NULL)
+      url = g_strconcat ("file://", abs, NULL);
+    dir = g_path_get_dirname (abs);
+    g_free (abs);
+  }
+
+  {
+    JSValue url_val = JS_NewString (ctx, url);
+    if (!JS_IsException (url_val))
+      JS_DefinePropertyValueStr (ctx, meta, "url", url_val, JS_PROP_C_W_E);
+  }
+  {
+    JSValue dir_val = JS_NewString (ctx, dir);
+    if (!JS_IsException (dir_val))
+      JS_DefinePropertyValueStr (ctx, meta, "dirname", dir_val, JS_PROP_C_W_E);
+  }
+  g_free (dir);
+  g_free (url);
+  JS_FreeValue (ctx, meta);
+}
+
 static JSValue
 gum_compile_module (JSContext * ctx,
                     const GumESAsset * asset)
 {
   JSValue val;
   JSModuleDef * mod;
-  JSValue meta;
-  gchar * url;
-  gchar * dir;
 
   if (asset->data == NULL)
     return JS_ThrowInternalError (ctx, "module '%s' has no source", asset->name);
@@ -702,19 +749,7 @@ gum_compile_module (JSContext * ctx,
   }
 
   mod = JS_VALUE_GET_PTR (val);
-
-  meta = JS_GetImportMeta (ctx, mod);
-
-  url = g_strconcat ("file://", asset->name, NULL);
-  dir = g_path_get_dirname (asset->name);
-  JS_DefinePropertyValueStr (ctx, meta, "url", JS_NewString (ctx, url),
-      JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, meta, "dirname", JS_NewString (ctx, dir),
-      JS_PROP_C_W_E);
-  g_free (dir);
-  g_free (url);
-
-  JS_FreeValue (ctx, meta);
+  _gum_qjs_populate_import_meta (ctx, mod, asset->name);
 
   return val;
 }

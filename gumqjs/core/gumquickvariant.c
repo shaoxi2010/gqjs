@@ -319,7 +319,7 @@ js_to_variant_depth (JSContext * ctx,
 
   core = JS_GetContextOpaque (ctx);
 
-  if (JS_IsObject (value))
+  if (JS_IsObject (value) && !JS_IsFunction (ctx, value))
   {
     if (core != NULL)
     {
@@ -711,7 +711,7 @@ js_to_variant_typed_depth (JSContext * ctx,
       if (inner == NULL)
         return NULL;
     }
-    else if (JS_IsObject (val))
+    else if (JS_IsObject (val) && !JS_IsFunction (ctx, val))
     {
       GBytes * b = NULL;
       if (core != NULL)
@@ -758,11 +758,17 @@ js_to_variant_typed_depth (JSContext * ctx,
       if (inner == NULL)
         return NULL;
     }
-    else
+    else if (JS_IsString (val))
     {
       inner = js_to_variant_string_like (ctx, val, G_VARIANT_TYPE_STRING, error);
       if (inner == NULL)
         return NULL;
+    }
+    else
+    {
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "unsupported JS value type for D-Bus variant");
+      return NULL;
     }
     GVariant * boxed = g_variant_ref_sink (g_variant_new_variant (inner));
     g_variant_unref (inner);
@@ -809,7 +815,7 @@ js_to_variant_typed_depth (JSContext * ctx,
       JSPropertyEnum * props = NULL;
       uint32_t count = 0;
 
-      if (!JS_IsObject (val))
+      if (!JS_IsObject (val) || JS_IsFunction (ctx, val))
       {
         g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
             "expected object for dictionary");

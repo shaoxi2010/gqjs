@@ -51,6 +51,8 @@ G_GNUC_INTERNAL GRecMutex * gum_qjs_backend_get_scope_mutex (
 G_GNUC_INTERNAL void gum_qjs_backend_restore_module_loader (JSContext * ctx,
     GumESProgram * program);
 G_GNUC_INTERNAL gchar * _gum_qjs_strip_shebang (const gchar * source);
+G_GNUC_INTERNAL void _gum_qjs_populate_import_meta (JSContext * ctx,
+    JSModuleDef * mod, const gchar * name);
 
 G_GNUC_INTERNAL void gum_es_program_free (GumESProgram * program,
     JSContext * ctx);

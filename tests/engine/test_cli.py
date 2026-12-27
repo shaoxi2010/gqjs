@@ -316,7 +316,13 @@ def main():
     assert r.returncode == 0 and "FAST_EXIT_OK false" in r.stdout, (r.stdout, r.stderr)
     assert elapsed < 2.0, f"AbortSignal.timeout kept event loop alive ({elapsed:.2f}s)"
 
-    print("PASS [test_cli] 20/20 CLI end-to-end tests")
+    # 21. Synthetic eval import.meta.url & regex-literal ESM auto-detection
+    r = run_gqjs("eval", "console.log(import.meta.url, import.meta.dirname);")
+    assert r.returncode == 0 and r.stdout.strip() == "<eval> .", (r.stdout, r.stderr)
+    r = run_gqjs("eval", "const re = /['\"]/; export const ok = re.test(\"'\"); console.log('RE_ESM', ok);")
+    assert r.returncode == 0 and r.stdout.strip() == "RE_ESM true", (r.stdout, r.stderr)
+
+    print("PASS [test_cli] 21/21 CLI end-to-end tests")
 
 
 if __name__ == "__main__":

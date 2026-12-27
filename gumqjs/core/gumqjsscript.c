@@ -552,7 +552,8 @@ gum_qjs_script_has_pending_activity (GumQjsScript * self)
           g_hash_table_size (self->file_monitor.monitors) > 0) ||
       (self->glib.signal_sources != NULL &&
           g_hash_table_size (self->glib.signal_sources) > 0) ||
-      (self->rt != NULL && JS_IsJobPending (self->rt)))
+      (self->rt != NULL && JS_IsJobPending (self->rt)) ||
+      !g_queue_is_empty (&core->deferred_tick_callbacks))
   {
     active = TRUE;
   }
