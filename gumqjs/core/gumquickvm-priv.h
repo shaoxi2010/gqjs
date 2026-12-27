@@ -1,16 +1,136 @@
 /*
  * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
  *
- * GumQJS / gqjs — internal VM hooks shared with GumQuickCore & bindings/
+ * GumQJS / gqjs — internal VM state & hooks shared across core/ and bindings/
  * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
  */
 
 #ifndef __GUM_QUICK_VM_PRIV_H__
 #define __GUM_QUICK_VM_PRIV_H__
 
-#include "gumquickvm.h"
+#include "gumquickcore.h"
 
 G_BEGIN_DECLS
+
+typedef struct _GumQuickVmBuiltins GumQuickVmBuiltins;
+typedef struct _GumLogHandlerBox GumLogHandlerBox;
+typedef struct _GumErrorHandlerBox GumErrorHandlerBox;
+typedef struct _GumQuickUserDataBox GumQuickUserDataBox;
+typedef struct _GumQuickHostEntry GumQuickHostEntry;
+typedef struct _GumQuickBindingEntry GumQuickBindingEntry;
+
+typedef void (* GumVmOpFunc) (GumQuickVm * vm, gpointer data);
+
+struct _GumQuickUserDataBox
+{
+  gpointer data;
+  GDestroyNotify destroy;
+};
+
+struct _GumQuickHostEntry
+{
+  GumQuickVm * vm;
+  gchar * name;
+  GumQuickFunc func;
+  gint length;
+  gpointer user_data;
+};
+
+struct _GumQuickBindingEntry
+{
+  GumQuickBindingDef def;
+  gpointer user_data;
+  gboolean flushed;
+  gboolean disposed;
+};
+
+struct _GumQuickCallback
+{
+  gint ref_count;
+  GWeakRef vm_ref;
+  JSValue func;
+};
+
+struct _GumQuickPromise
+{
+  gint ref_count;
+  GWeakRef vm_ref;
+  JSValue resolve_fn;
+  JSValue reject_fn;
+};
+
+typedef struct
+{
+  JSValue resolve_fn;
+  JSValue reject_fn;
+} GumAbandonedPromiseEntry;
+
+struct _GumQuickVm
+{
+  GObject parent;
+
+  GMainContext * js_context;      /* reffed for VM lifetime; safe for quit() */
+  GMainContext * creator_context;
+  gpointer owner_thread;          /* atomic GThread* for non-threaded VMs */
+  gboolean threaded;
+
+  GMutex thread_mutex;
+  GThread * js_thread;            /* atomic GThread* for threaded VMs */
+  GMainLoop * js_loop;            /* protected by thread_mutex */
+  gboolean thread_stopped;        /* protected by thread_mutex */
+
+  JSRuntime * rt;
+  JSContext * ctx;
+  GumESProgram * program;
+  GRecMutex scope_mutex;
+  GumQuickCore core;
+  GumQuickVmBuiltins * builtins;  /* opaque built-in bindings owned by gumquickvm.c */
+
+  gint loaded;                    /* atomic: JS context initialized & active */
+  gint unloading;                 /* atomic: flush/unload started */
+  gint unloaded;                  /* atomic: JS context destroyed */
+  gint closing;                   /* atomic: teardown started */
+  gint closed;                    /* atomic: teardown complete */
+  gint quit_requested;            /* atomic flag for gum_quick_vm_run / quit */
+  gint interrupt_state;           /* atomic: low 2 bits = kind, bit 2 = executing */
+
+  GMutex unload_mutex;
+  GCond unload_cond;
+
+  GMutex handler_mutex;
+  GumLogHandlerBox * log_box;
+  GumErrorHandlerBox * error_box;
+
+  GMutex process_mutex;
+  gchar ** script_args;
+  gchar * script_path;
+  gint exit_code;                 /* atomic */
+  gint exit_requested;            /* atomic boolean */
+
+  GMutex state_mutex;
+  gboolean flushed;               /* protected by state_mutex */
+  GPtrArray * user_data_boxes;
+  GPtrArray * bindings;
+  GHashTable * callbacks;
+  GHashTable * promises;
+  GArray * deferred_free_vals;          /* JSValue handles awaiting JS-thread free */
+  GArray * deferred_abandoned_promises; /* GumAbandonedPromiseEntry awaiting drain */
+  GPtrArray * pending_sync_sources;     /* reffed GSource* for cross-thread run_sync */
+
+  JSClassID async_call_box_class;
+  JSClassID host_entry_box_class;
+  JSClassID host_ctor_class;
+};
+
+/* ── Internal hooks provided by gumquickvm.c ─────────────────────────────── */
+
+G_GNUC_INTERNAL gboolean _gum_quick_vm_is_live (GumQuickVm * self);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_is_on_js_thread (GumQuickVm * self);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_is_live_in_scope (GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_vm_post_job (GumQuickVm * self,
+    GumVmOpFunc func, gpointer data, GDestroyNotify destroy);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_run_sync (GumQuickVm * self,
+    GumVmOpFunc func, gpointer data);
 
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_entered (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_left (GumQuickVm * self);
@@ -20,6 +140,28 @@ G_GNUC_INTERNAL gchar * _gum_quick_vm_dup_script_path (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_vm_set_exit_code (GumQuickVm * self, gint code);
 G_GNUC_INTERNAL void _gum_quick_vm_request_exit (GumQuickVm * self, gint code);
 G_GNUC_INTERNAL gboolean _gum_quick_vm_is_exit_requested (GumQuickVm * self);
+
+/* ── Internal hooks provided by gumquickeval.c ───────────────────────────── */
+
+G_GNUC_INTERNAL void _gum_quick_eval_register_classes (JSRuntime * rt,
+    GumQuickVm * self);
+G_GNUC_INTERNAL GVariant * _gum_quick_vm_call_internal (GumQuickVm * self,
+    const gchar * func_path, GumQuickCallback * cb_handle, GVariant * args,
+    GError ** error);
+G_GNUC_INTERNAL void _gum_quick_vm_call_async_internal (GumQuickVm * self,
+    const gchar * func_path, GumQuickCallback * cb_handle, GVariant * args,
+    GumQuickAsyncCallReady callback, gpointer user_data,
+    GDestroyNotify destroy);
+
+/* ── Internal hooks provided by gumquickhost.c ───────────────────────────── */
+
+G_GNUC_INTERNAL void _gum_quick_host_register_classes (JSRuntime * rt,
+    JSContext * ctx, JSValue global_obj, GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_host_flush_state (GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_host_dispose_bindings (GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_user_data_box_free (GumQuickUserDataBox * box);
+G_GNUC_INTERNAL void _gum_quick_binding_entry_free (
+    GumQuickBindingEntry * entry);
 
 G_END_DECLS
 

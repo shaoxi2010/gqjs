@@ -163,6 +163,8 @@ endif
 
 gumqjs_core_sources = files(
   'gumqjs/core/gumquickvm.c',
+  'gumqjs/core/gumquickeval.c',
+  'gumqjs/core/gumquickhost.c',
   'gumqjs/core/gumquickesm.c',
   'gumqjs/core/gumquickvalue.c',
   'gumqjs/core/gumquickvariant.c',

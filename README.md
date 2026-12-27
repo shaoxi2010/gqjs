@@ -201,7 +201,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 | 组件 | 核心作用 | 依赖与边界约束 |
 | :--- | :--- | :--- |
 | **`gumqjs/quickjs/`** | 提供纯标准 ES2023+ / ESM / Bytecode 执行引擎 | **100% 零补丁上游快照**（见 `UPSTREAM.md` 校验和），确保后续升级零冲突 |
-| **`gumqjs/core/`** | 1) `gumquickvm.{h,c}` 暴露外部 C 宿主唯一公开 API 并直接管理 `JSRuntime`/`JSContext`、后台线程与四阶段生命周期<br>2) `gumquickesm.{h,c}` 负责磁盘 ESM/`#!`/字节码加载<br>3) `gumquickcore`/`value`/`variant`/`object` 提供 Scope、定时器、共享参数解析、GVariant 编组与 GIO 异步对象托管 | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumquick.h` 及其声明符号 |
+| **`gumqjs/core/`** | 1) `gumquickvm.{h,c}` / `gumquickeval.c` / `gumquickhost.c` 暴露外部 C 宿主唯一公开 API，分别负责 VM 生命周期与线程调度、脚本求值与 C→JS 调用、以及宿主扩展桥<br>2) `gumquickesm.{h,c}` 负责磁盘 ESM/`#!`/字节码加载<br>3) `gumquickcore`/`value`/`variant`/`object` 提供 Scope、定时器、共享参数解析、GVariant 编组与 GIO 异步对象托管 | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumquick.h` 及其声明符号 |
 | **`gumqjs/runtime/`** | 编译期经 `quickcompile` 编为字节码嵌入 `gumquick-runtime.h` | **只放高层薄封装与纯 JS 工具**（`Promise` 包装、`AbortController`/`AbortSignal`、`Cli.parse`、`sleep`、`console`、堆栈美化），**不放热路径编解码或底层 I/O** |
 | **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`signal`/`system`/`path`/`encoding`/`keyfile`/`xml`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`、`GMarkup` XML 解析/序列化）全纯 C 实现 |
 | **`bindings/io/`** | 参照 Rust `std::fs::File` / `std::fs` 分离文件句柄（`File`）与文件系统（`Fs` / `Fs.Dir` / `Fs.watch`），并提供 `Stream` 与 `Socket`（含 TLS 与 `DatagramSocket`） | **严禁反向依赖 `bindings/glib/`**，保持 I/O 层独立内聚 |

@@ -78,8 +78,8 @@ file for the full license text and binary distribution exception.
 --------------------------------------------------------------------------------
 
 Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
-- `gumqjs/core/{gumdefs.h,gumquickvm.h,gumquickvm-priv.h,
-  gumquickvm.c,gumquickvariant.h,gumquickvariant.c}`
+- `gumqjs/core/{gumdefs.h,gumquickvm.h,gumquickvm-priv.h,gumquickvm.c,
+  gumquickeval.c,gumquickhost.c,gumquickvariant.h,gumquickvariant.c}`
 - `gumqjs/runtime/{abort.js,cli.js}`
 - `bindings/glib/{gumquickglib.h,gumquickglib.c,gumquickprocess.c,
   gumquicksystem.c,gumquickpath.c,gumquickencoding.c,gumquicksignal.c,

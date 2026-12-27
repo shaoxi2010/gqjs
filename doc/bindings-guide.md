@@ -195,7 +195,7 @@ _gum_quick_module_operation_schedule (op);
 
 - **挂接点**：`HAVE_SQLITE` 条件编译，暴露 `SqliteDatabase`。每 VM 注册独立互斥锁保护的 `GumMemoryVfs` 支持 `openInline()`/`dump()`，全同步参数绑定与列元数据读取。
 
-### 2.14 宿主统一绑定桥（`gumqjs/core/gumquickvm.{h,c}`）
+### 2.14 宿主统一绑定桥（`gumqjs/core/gumquickvm.h` + `gumquickhost.c` / `gumquickeval.c`）
 
 - **挂接点**：按 VM 实例动态注册函数表（`GumQuickFuncDef`）与四阶段原生类绑定（`GumQuickBindingDef`）。
 - **实现**：
