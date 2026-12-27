@@ -8,7 +8,7 @@ project('gqjs', 'c',
 )
 
 cc = meson.get_compiler('c')
-python = find_program('python3')
+gnome = import('gnome')
 
 glib_dep = dependency('glib-2.0', version: '>=2.66')
 gobject_dep = dependency('gobject-2.0', version: '>=2.66')
@@ -68,62 +68,14 @@ quickjs_dep = declare_dependency(
   dependencies: [threads_dep, dl_dep, m_dep],
 )
 
-# ── Precompiled JS runtime (gumqjs/runtime/) ──────────────────────────────────
+# ── Embedded JS runtime (GLib GResource) ──────────────────────────────────────
 
-quickcompile_deps = [quickjs_dep, gio_dep]
-if meson.is_cross_build()
-  native_cc = meson.get_compiler('c', native: true)
-  native_quickjs_deps = [
-    dependency('threads', native: true),
-    native_cc.find_library('dl', required: false),
-    native_cc.find_library('m', required: false),
-  ]
-  quickjs_native_lib = static_library('quickjs-ng-native',
-    quickjs_sources,
-    include_directories: quickjs_inc,
-    c_args: quickjs_c_args,
-    gnu_symbol_visibility: 'hidden',
-    dependencies: native_quickjs_deps,
-    native: true,
-    install: false,
-  )
-  quickcompile_deps = [
-    declare_dependency(
-      link_with: quickjs_native_lib,
-      include_directories: quickjs_inc,
-      dependencies: native_quickjs_deps,
-    ),
-    dependency('gio-2.0', version: '>=2.66', native: true),
-  ]
-endif
-
-quickcompile = executable('quickcompile',
-  'gumqjs/core/gumquickcompile.c',
-  dependencies: quickcompile_deps,
-  native: meson.is_cross_build(),
-  build_by_default: false,
-)
-
-gumqjs_runtime_sources = files(
-  'gumqjs/runtime/entrypoint.js',
-  'gumqjs/runtime/core.js',
-  'gumqjs/runtime/abort.js',
-  'gumqjs/runtime/error-handler.js',
-  'gumqjs/runtime/console.js',
-)
-
-gumqjs_runtime = custom_target('gumqjs-runtime',
-  input: gumqjs_runtime_sources,
-  output: 'gumquick-runtime.h',
-  command: [
-    python,
-    files('gumqjs/runtime/generate-runtime.py'),
-    meson.current_build_dir(),
-    '@PRIVATE_DIR@',
-    meson.current_source_dir() / 'gumqjs',
-    quickcompile,
-    '@INPUT@',
-  ],
+gumqjs_runtime = gnome.compile_resources('gumquick-runtime',
+  'gumqjs/runtime/runtime.gresource.xml',
+  source_dir: 'gumqjs/runtime',
+  c_name: 'gum_quick_runtime',
+  export: false,
+  extra_args: ['--manual-register'],
 )
 
 # ── GumQJS core + functional bindings ─────────────────────────────────────────
@@ -354,10 +306,13 @@ if get_option('build_tests')
     )
   endif
 
-  test('cli_e2e', python,
-    args: [meson.current_source_dir() / 'tests/engine/test_cli.py', gqjs_cli.full_path()],
-    suite: 'engine',
-  )
+  python = find_program('python3', required: false)
+  if python.found()
+    test('cli_e2e', python,
+      args: [meson.current_source_dir() / 'tests/engine/test_cli.py', gqjs_cli.full_path()],
+      suite: 'engine',
+    )
+  endif
 
   # ── Part 2: Embedded C library host tests (tests/library/) ──────────────────
   test_host_lifecycle = executable('test_host_lifecycle',

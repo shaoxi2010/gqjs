@@ -12,9 +12,9 @@
 
 | 依赖 | Meson `pkg-config` 名称 | 必需 | 用途 |
 | :--- | :--- | :---: | :--- |
-| GLib / GObject / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、异步 I/O、进程、D-Bus、文件监控、`GKeyFile`、`GMarkup` XML、`GVariant` |
+| GLib / GObject / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、异步 I/O、进程、D-Bus、文件监控、`GKeyFile`、`GMarkup` XML、`GVariant` 与 `GResource`（`glib-compile-resources`） |
 | SQLite3 | `sqlite3` | 否 | 可选启用 `SqliteDatabase` 与内存 VFS（`-DHAVE_SQLITE`） |
-| Python 3 + Meson | `meson >= 1.3.0`, `python3` | 构建期 | 编译预内置运行时字节码 `gumquick-runtime.h` |
+| Meson | `meson >= 1.3.0` | 构建期 | 构建与编译内嵌运行时 `GResource`（`python3` 仅测试期 `cli_e2e` 可选） |
 
 > `gumqjs/quickjs/` 内置 100% 未修改的上游 `quickjs-ng v0.9.0` 源码（静态链接进 `libgumqjs`），无需额外安装 QuickJS。
 

@@ -16,7 +16,10 @@
 
 /* quickjs-ng v0.9.0 BC_VERSION */
 #define GUM_QUICKJS_BYTECODE_MAGIC 19
+#define GUM_QUICK_RUNTIME_PREFIX "/gumqjs/runtime"
+#define GUM_QUICK_RUNTIME_ENTRYPOINT "entrypoint.js"
 
+static GResource * gum_quick_get_runtime_resource (void);
 static char * gum_normalize_module_name (JSContext * ctx,
     const char * base_name, const char * name, void * opaque);
 static JSModuleDef * gum_load_module (JSContext * ctx,
@@ -38,26 +41,70 @@ _gum_quick_strip_shebang (const gchar * source)
   return stripped;
 }
 
+static GResource *
+gum_quick_get_runtime_resource (void)
+{
+  static gsize registered = 0;
+
+  /* Explicit lazy registration ensures static libs never lose constructors. */
+  if (g_once_init_enter (&registered))
+  {
+    gum_quick_runtime_register_resource ();
+    g_once_init_leave (&registered, 1);
+  }
+
+  return gum_quick_runtime_get_resource ();
+}
+
 GumESProgram *
 gum_es_program_new_runtime (JSContext * ctx)
 {
   GumESProgram * program;
-  const GumQuickRuntimeModule * cur;
+  GResource * resource;
+  gchar ** children;
 
   program = g_slice_new0 (GumESProgram);
   program->es_assets = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
       (GDestroyNotify) gum_es_asset_unref);
 
-  for (cur = gumjs_runtime_modules; cur->name != NULL; cur++)
+  resource = gum_quick_get_runtime_resource ();
+  children = g_resource_enumerate_children (resource, GUM_QUICK_RUNTIME_PREFIX,
+      G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+
+  if (children != NULL)
   {
-    gchar * name = g_strconcat ("/gumqjs/runtime/", cur->name, NULL);
-    GumESAsset * asset = gum_es_asset_new (name, cur->bytecode,
-        cur->bytecode_size, NULL);
+    for (gsize i = 0; children[i] != NULL; i++)
+    {
+      gchar * path = g_strconcat (GUM_QUICK_RUNTIME_PREFIX "/",
+          children[i], NULL);
+      GBytes * bytes = g_resource_lookup_data (resource, path,
+          G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
 
-    if (program->runtime == NULL)
-      program->runtime = gum_es_asset_ref (asset);
+      if (bytes != NULL)
+      {
+        gsize data_size = 0;
+        const guint8 * raw = g_bytes_get_data (bytes, &data_size);
+        gchar * copy = g_malloc (data_size + 1);
+        GumESAsset * asset;
 
-    g_hash_table_insert (program->es_assets, name, asset);
+        if (data_size > 0)
+          memcpy (copy, raw, data_size);
+        copy[data_size] = '\0';
+        g_bytes_unref (bytes);
+
+        asset = gum_es_asset_new (path, copy, data_size, g_free);
+        if (g_strcmp0 (children[i], GUM_QUICK_RUNTIME_ENTRYPOINT) == 0)
+          program->runtime = gum_es_asset_ref (asset);
+
+        g_hash_table_insert (program->es_assets, path, asset);
+      }
+      else
+      {
+        g_free (path);
+      }
+    }
+
+    g_strfreev (children);
   }
 
   JS_SetModuleLoaderFunc (JS_GetRuntime (ctx),
@@ -87,6 +134,13 @@ gum_es_program_load_runtime (GumESProgram * self,
   JSValue entrypoint, promise;
   JSRuntime * rt;
   JSContext * pctx;
+
+  if (self->runtime == NULL)
+  {
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Built-in runtime entrypoint resource is missing");
+    return FALSE;
+  }
 
   entrypoint = gum_compile_module (ctx, self->runtime);
   if (JS_IsException (entrypoint))

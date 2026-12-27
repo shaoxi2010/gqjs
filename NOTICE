@@ -28,9 +28,9 @@ file for the full license text and binary distribution exception.
 - Scope:
   - `gumqjs/core/` (`gumquickcore.{h,c}`, `gumquickesm.{h,c}`,
     `gumquickvalue.{h,c}`, `gumquickobject.{h,c}`,
-    `gumquickmacros.h`, `gumquickcompile.c`)
+    `gumquickmacros.h`)
   - `gumqjs/runtime/` (`entrypoint.js`, `core.js`, `error-handler.js`,
-    `console.js`, `generate-runtime.py`)
+    `console.js`)
   - `bindings/io/` (`gumquickfile.{h,c}`, `gumquickstream.{h,c}`,
     `gumquicksocket.{h,c}`)
   - `bindings/glib/gumquickchecksum.{h,c}`
@@ -80,7 +80,7 @@ file for the full license text and binary distribution exception.
 Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
 - `gumqjs/core/{gumdefs.h,gumquickvm.h,gumquickvm-priv.h,gumquickvm.c,
   gumquickeval.c,gumquickhost.c,gumquickvariant.h,gumquickvariant.c}`
-- `gumqjs/runtime/abort.js`, `js/cli.js`
+- `gumqjs/runtime/{abort.js,runtime.gresource.xml}`, `js/cli.js`
 - `bindings/glib/{gumquickglib.h,gumquickglib.c,gumquickprocess.c,
   gumquicksystem.c,gumquickpath.c,gumquickencoding.c,gumquicksignal.c,
   gumquickkeyfile.c,gumquickxml.c,gumquicksubprocess.h,gumquicksubprocess.c}`

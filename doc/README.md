@@ -21,7 +21,7 @@ flowchart TD
     PublicAPI --> ESM["GumQuickESM (磁盘 ESM / Shebang / 字节码)"]
     PublicAPI --> Core["GumQuickCore + GumQuickValue + GumQuickVariant + GumQuickObject"]
     Core --> QJS["gumqjs/quickjs (上游 quickjs-ng v0.9.0, 零补丁)"]
-    Core --> RuntimeJS["gumqjs/runtime/*.js (预编译字节码 gumquick-runtime.h)"]
+    Core --> RuntimeJS["gumqjs/runtime/*.js (GLib GResource 压缩内嵌)"]
     PublicAPI --> Bindings["原生功能绑定 bindings/"]
 
     Bindings --> B1["glib: Process (+SignalWatcher), System, Path, TextEncoder/TextDecoder, Base64, KeyFile, Xml, Subprocess, Checksum/Crypto"]
