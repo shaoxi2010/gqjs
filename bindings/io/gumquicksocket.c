@@ -122,6 +122,7 @@ static const JSCFunctionListEntry gumjs_socket_entries[] =
 static const JSClassDef gumjs_socket_listener_def =
 {
   .class_name = "SocketListener",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_socket_listener_entries[] =
@@ -133,6 +134,7 @@ static const JSCFunctionListEntry gumjs_socket_listener_entries[] =
 static const JSClassDef gumjs_socket_connection_def =
 {
   .class_name = "SocketConnection",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_socket_connection_entries[] =

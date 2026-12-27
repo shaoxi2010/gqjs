@@ -104,6 +104,7 @@ static const JSCFunctionListEntry gumjs_dbus_entries[] =
 static const JSClassDef gumjs_dbus_connection_def =
 {
   .class_name = "DBusConnection",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_dbus_connection_entries[] =
@@ -310,6 +311,14 @@ _gum_quick_dbus_finalize (GumQuickDBus * self)
   g_clear_pointer (&self->exports, g_ptr_array_unref);
   g_clear_pointer (&self->subscriptions, g_ptr_array_unref);
   g_clear_pointer (&self->owned_names, g_ptr_array_unref);
+}
+
+gboolean
+_gum_quick_dbus_has_pending_activity (GumQuickDBus * self)
+{
+  return (self->exports != NULL && self->exports->len > 0) ||
+      (self->subscriptions != NULL && self->subscriptions->len > 0) ||
+      (self->owned_names != NULL && self->owned_names->len > 0);
 }
 
 static GumQuickDBus *

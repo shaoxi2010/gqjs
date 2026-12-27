@@ -97,6 +97,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_datagram_socket_leave_multicast_group)
 static const JSClassDef gumjs_datagram_socket_def =
 {
   .class_name = "DatagramSocket",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_datagram_socket_entries[] =

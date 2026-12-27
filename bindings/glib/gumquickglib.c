@@ -44,6 +44,12 @@ _gum_quick_glib_finalize (GumQuickGlib * self)
   _gum_quick_object_manager_free (&self->objects);
 }
 
+gboolean
+_gum_quick_glib_has_pending_activity (GumQuickGlib * self)
+{
+  return _gum_quick_signal_has_pending_activity (self);
+}
+
 JSValue
 _gum_quick_define_namespace (JSContext * ctx,
                              JSValue ns,

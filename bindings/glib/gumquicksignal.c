@@ -136,6 +136,13 @@ _gum_quick_signal_finalize (GumQuickGlib * self)
   g_clear_pointer (&self->signal_sources, g_hash_table_unref);
 }
 
+gboolean
+_gum_quick_signal_has_pending_activity (GumQuickGlib * self)
+{
+  return self->signal_sources != NULL &&
+      g_hash_table_size (self->signal_sources) > 0;
+}
+
 #ifdef G_OS_UNIX
 static gboolean
 parse_unix_signal (JSContext * ctx,

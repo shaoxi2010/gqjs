@@ -96,11 +96,12 @@ G_GNUC_INTERNAL gpointer _gum_quick_object_manager_add (
     gpointer handle);
 G_GNUC_INTERNAL gpointer _gum_quick_object_manager_lookup (
     GumQuickObjectManager * self, gpointer handle);
+G_GNUC_INTERNAL void _gum_quick_object_finalize (JSRuntime * rt, JSValue val);
 
 #define _gum_quick_object_operation_new(type, object, callback, perform, \
-    dispose) _gum_quick_object_operation_alloc (sizeof (type), object, \
-        callback, (GumQuickObjectOperationFunc) perform, \
-        (GumQuickObjectOperationFunc) dispose)
+    dispose) _gum_quick_object_operation_alloc (sizeof (type), (object), \
+        (callback), (GumQuickObjectOperationFunc) (perform), \
+        (GumQuickObjectOperationFunc) (dispose))
 G_GNUC_INTERNAL gpointer _gum_quick_object_operation_alloc (gsize size,
     GumQuickObject * object, JSValue callback,
     GumQuickObjectOperationFunc perform, GumQuickObjectOperationFunc dispose);
@@ -113,9 +114,14 @@ G_GNUC_INTERNAL void _gum_quick_object_operation_finish (
     GumQuickObjectOperation * self);
 
 #define _gum_quick_module_operation_new(type, module, callback, perform, \
-    dispose) _gum_quick_module_operation_alloc (sizeof (type), module, \
-        &(module)->objects, callback, (GumQuickModuleOperationFunc) perform, \
-        (GumQuickModuleOperationFunc) dispose)
+    dispose) \
+    ({ \
+      __typeof__ (module) _gum_mod = (module); \
+      _gum_quick_module_operation_alloc (sizeof (type), _gum_mod, \
+          &_gum_mod->objects, (callback), \
+          (GumQuickModuleOperationFunc) (perform), \
+          (GumQuickModuleOperationFunc) (dispose)); \
+    })
 G_GNUC_INTERNAL gpointer _gum_quick_module_operation_alloc (gsize size,
     gpointer module, GumQuickObjectManager * manager, JSValue callback,
     GumQuickModuleOperationFunc perform, GumQuickModuleOperationFunc dispose);

@@ -13,7 +13,7 @@
 #include "gumquickvm.h"
 
 #define GUM_QUICK_CORE_ATOM(core, name) \
-    core->G_PASTE (atom_for_, name)
+    (core)->G_PASTE (atom_for_, name)
 
 #define GUM_QUICK_SCOPE_INIT(core) { core, }
 
@@ -68,7 +68,6 @@ struct _GumQuickCore
   GHashTable * subclasses;
 
   JSClassID cancellable_class;
-  JSClassID object_finalizer_class;
 
 #define GUM_DECLARE_ATOM(id) \
     JSAtom G_PASTE (atom_for_, id)
@@ -81,7 +80,6 @@ struct _GumQuickCore
   GUM_DECLARE_ATOM (path);
   GUM_DECLARE_ATOM (port);
   GUM_DECLARE_ATOM (prototype);
-  GUM_DECLARE_ATOM (resource);
 
 #undef GUM_DECLARE_ATOM
 };
@@ -112,6 +110,9 @@ G_GNUC_INTERNAL void _gum_quick_core_unpin (GumQuickCore * self);
 G_GNUC_INTERNAL void _gum_quick_core_on_unhandled_exception (
     GumQuickCore * self, JSValue exception);
 
+G_GNUC_INTERNAL void _gum_quick_core_clear_unhandled_rejection (
+    GumQuickCore * self, JSValueConst promise);
+
 G_GNUC_INTERNAL void _gum_quick_core_store_module_data (GumQuickCore * self,
     const gchar * key, gpointer value);
 G_GNUC_INTERNAL gpointer _gum_quick_core_load_module_data (GumQuickCore * self,
@@ -119,8 +120,6 @@ G_GNUC_INTERNAL gpointer _gum_quick_core_load_module_data (GumQuickCore * self,
 
 G_GNUC_INTERNAL gboolean _gum_quick_cancellable_unwrap (JSContext * ctx,
     JSValueConst val, GumQuickCore * core, GCancellable ** out_cancellable);
-G_GNUC_INTERNAL JSValue _gum_quick_object_finalizer_new (JSContext * ctx,
-    gpointer data, GDestroyNotify destroy, GumQuickCore * core);
 
 G_GNUC_INTERNAL void _gum_quick_scope_enter (GumQuickScope * self,
     GumQuickCore * core);

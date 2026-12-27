@@ -141,6 +141,33 @@ _gum_quick_vm_is_live_in_scope (GumQuickVm * self)
   return self->core.current_scope != NULL && self->ctx != NULL;
 }
 
+gboolean
+_gum_quick_vm_is_in_scope (GumQuickVm * self)
+{
+  if (g_atomic_int_get (&self->unloaded) || g_atomic_int_get (&self->closed))
+    return FALSE;
+  if (!_gum_quick_vm_is_on_js_thread (self))
+    return FALSE;
+  return self->core.current_scope != NULL && self->ctx != NULL;
+}
+
+void
+_gum_quick_vm_run_on_js_context (GumQuickVm * self,
+                                 GumVmOpFunc func,
+                                 gpointer data)
+{
+  GMainContext * js_ctx = (self->js_context != NULL)
+      ? g_main_context_ref (self->js_context) : NULL;
+
+  if (js_ctx == NULL)
+    return;
+
+  g_main_context_push_thread_default (js_ctx);
+  func (self, data);
+  g_main_context_pop_thread_default (js_ctx);
+  g_main_context_unref (js_ctx);
+}
+
 static gboolean
 gum_quick_vm_run_async_job (GumVmAsyncJob * job)
 {
@@ -331,6 +358,7 @@ gum_quick_vm_init (GumQuickVm * self)
   g_mutex_init (&self->handler_mutex);
   g_mutex_init (&self->process_mutex);
   g_mutex_init (&self->state_mutex);
+  g_cond_init (&self->activity_cond);
   self->builtins = g_new0 (GumQuickVmBuiltins, 1);
   self->user_data_boxes = g_ptr_array_new_with_free_func (
       (GDestroyNotify) _gum_quick_user_data_box_free);
@@ -424,6 +452,20 @@ gum_quick_vm_emit_error (const GumQuickErrorInfo * info,
     box->handler (info, box->data);
     gum_error_handler_box_unref (box);
   }
+}
+
+static void
+gum_quick_vm_clear_interrupt_state (GumQuickVm * self)
+{
+  gint old_val, new_val;
+
+  do
+  {
+    old_val = g_atomic_int_get (&self->interrupt_state);
+    new_val = (old_val & ~GUM_INTERRUPT_STATE_MASK) | GUM_INTERRUPT_NONE;
+  }
+  while (!g_atomic_int_compare_and_exchange (&self->interrupt_state,
+      old_val, new_val));
 }
 
 static void
@@ -532,6 +574,7 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
   {
     GumQuickScope scope = GUM_QUICK_SCOPE_INIT (core);
 
+    g_rec_mutex_lock (&self->scope_mutex);
     core->current_scope = &scope;
 
     gum_es_program_free (self->program);
@@ -539,14 +582,17 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
 
     JS_FreeContext (self->ctx);
     self->ctx = NULL;
+    core->ctx = NULL;
 
     JS_SetInterruptHandler (self->rt, NULL, NULL);
     g_atomic_int_set (&self->interrupt_state, GUM_INTERRUPT_NONE);
 
     JS_FreeRuntime (self->rt);
     self->rt = NULL;
+    core->rt = NULL;
 
     core->current_scope = NULL;
+    g_rec_mutex_unlock (&self->scope_mutex);
   }
 
   _gum_quick_dbus_finalize (&self->builtins->dbus);
@@ -591,9 +637,9 @@ gum_quick_vm_try_unload (GumQuickVm * self)
   _gum_quick_subprocess_flush (&self->builtins->subprocess);
   _gum_quick_file_monitor_flush (&self->builtins->file_monitor);
   _gum_quick_glib_flush (&self->builtins->glib);
-  _gum_quick_file_flush (&self->builtins->file);
   _gum_quick_socket_flush (&self->builtins->socket);
   _gum_quick_stream_flush (&self->builtins->stream);
+  _gum_quick_file_flush (&self->builtins->file);
   success = _gum_quick_core_flush (&self->core,
       (GumQuickFlushNotify) gum_quick_vm_try_unload,
       g_object_ref (self), g_object_unref);
@@ -621,7 +667,7 @@ gum_quick_vm_do_start_unload (GumQuickVm * self,
   if (!g_atomic_int_compare_and_exchange (&self->unloading, FALSE, TRUE))
     return;
 
-  g_atomic_int_set (&self->interrupt_state, GUM_INTERRUPT_NONE);
+  gum_quick_vm_clear_interrupt_state (self);
   gum_quick_vm_try_unload (self);
 }
 
@@ -706,8 +752,9 @@ gum_quick_vm_close_internal (GumQuickVm * self)
 
   if (on_js && js_ctx != NULL)
   {
+    /* Bounded drain completes VM teardown idles without livelocking shared host loops. */
     g_main_context_push_thread_default (js_ctx);
-    while (g_main_context_iteration (js_ctx, FALSE))
+    for (guint i = 0; i < 64 && g_main_context_iteration (js_ctx, FALSE); i++)
     {
     }
     g_main_context_pop_thread_default (js_ctx);
@@ -716,6 +763,8 @@ gum_quick_vm_close_internal (GumQuickVm * self)
   g_clear_pointer (&js_ctx, g_main_context_unref);
 
   g_mutex_lock (&self->state_mutex);
+  while (self->active_activity_queries > 0)
+    g_cond_wait (&self->activity_cond, &self->state_mutex);
   bindings_to_free = self->bindings;
   self->bindings = g_ptr_array_new_with_free_func (
       (GDestroyNotify) _gum_quick_binding_entry_free);
@@ -759,8 +808,11 @@ gum_quick_vm_finalize (GObject * object)
   g_clear_pointer (&self->user_data_boxes, g_ptr_array_unref);
   g_clear_pointer (&self->builtins, g_free);
   g_clear_pointer (&self->js_context, g_main_context_unref);
+  g_clear_pointer (&self->log_box, gum_log_handler_box_unref);
+  g_clear_pointer (&self->error_box, gum_error_handler_box_unref);
   g_strfreev (self->script_args);
   g_free (self->script_path);
+  g_cond_clear (&self->activity_cond);
   g_mutex_clear (&self->state_mutex);
   g_mutex_clear (&self->process_mutex);
   g_mutex_clear (&self->handler_mutex);
@@ -791,9 +843,24 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   GumQuickScope scope;
 
   rt = JS_NewRuntime ();
+  if (rt == NULL)
+  {
+    g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Failed to allocate QuickJS runtime");
+    op->ok = FALSE;
+    return;
+  }
   JS_SetRuntimeOpaque (rt, core);
 
   ctx = JS_NewContext (rt);
+  if (ctx == NULL)
+  {
+    JS_FreeRuntime (rt);
+    g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Failed to allocate QuickJS context");
+    op->ok = FALSE;
+    return;
+  }
   JS_SetContextOpaque (ctx, core);
 
   program = gum_es_program_new_runtime (ctx);
@@ -843,8 +910,13 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   }
   else
   {
-    gum_quick_vm_destroy_js_context (self);
-    g_atomic_int_set (&self->unloaded, TRUE);
+    g_atomic_int_set (&self->unloading, TRUE);
+    gum_quick_vm_try_unload (self);
+    if (!g_atomic_int_get (&self->unloaded))
+    {
+      gum_quick_vm_destroy_js_context (self);
+      g_atomic_int_set (&self->unloaded, TRUE);
+    }
   }
 }
 
@@ -909,10 +981,17 @@ gum_quick_vm_bind_current_thread (GumQuickVm * self)
   g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
 }
 
+typedef struct
+{
+  gboolean (* fn) (gpointer user_data);
+  gpointer user_data;
+} GumActivityHookSnapshot;
+
 gboolean
 gum_quick_vm_has_pending_activity (GumQuickVm * self)
 {
   gboolean active = FALSE;
+  GArray * hooks = NULL;
 
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
   if (g_atomic_int_get (&self->closed))
@@ -925,14 +1004,11 @@ gum_quick_vm_has_pending_activity (GumQuickVm * self)
     GumQuickCore * core = &self->core;
 
     if (core->usage_count > 0 ||
+        core->user_pin_count > 0 ||
         core->active_keepalive_timers > 0 ||
-        (self->builtins->dbus.exports != NULL && self->builtins->dbus.exports->len > 0) ||
-        (self->builtins->dbus.subscriptions != NULL && self->builtins->dbus.subscriptions->len > 0) ||
-        (self->builtins->dbus.owned_names != NULL && self->builtins->dbus.owned_names->len > 0) ||
-        (self->builtins->file_monitor.monitors != NULL &&
-            g_hash_table_size (self->builtins->file_monitor.monitors) > 0) ||
-        (self->builtins->glib.signal_sources != NULL &&
-            g_hash_table_size (self->builtins->glib.signal_sources) > 0) ||
+        _gum_quick_dbus_has_pending_activity (&self->builtins->dbus) ||
+        _gum_quick_file_monitor_has_pending_activity (&self->builtins->file_monitor) ||
+        _gum_quick_glib_has_pending_activity (&self->builtins->glib) ||
         (self->rt != NULL && JS_IsJobPending (self->rt)) ||
         !g_queue_is_empty (&core->deferred_tick_callbacks))
     {
@@ -944,22 +1020,47 @@ gum_quick_vm_has_pending_activity (GumQuickVm * self)
   if (active)
     return TRUE;
 
+  /* Snapshot external activity hooks under state_mutex, then invoke lock-free. */
   g_mutex_lock (&self->state_mutex);
-  if (!g_atomic_int_get (&self->closed))
+  if (!g_atomic_int_get (&self->closing) && !g_atomic_int_get (&self->closed) &&
+      self->bindings->len > 0)
   {
     for (guint i = 0; i < self->bindings->len; i++)
     {
       GumQuickBindingEntry * b = g_ptr_array_index (self->bindings, i);
-      if (!b->flushed && !b->disposed &&
-          b->def.has_pending_activity != NULL &&
-          b->def.has_pending_activity (b->user_data))
+      if (!b->flushed && !b->disposed && b->def.has_pending_activity != NULL)
+      {
+        GumActivityHookSnapshot s = { b->def.has_pending_activity, b->user_data };
+        if (hooks == NULL)
+          hooks = g_array_sized_new (FALSE, FALSE,
+              sizeof (GumActivityHookSnapshot), self->bindings->len);
+        g_array_append_val (hooks, s);
+      }
+    }
+    if (hooks != NULL)
+      self->active_activity_queries++;
+  }
+  g_mutex_unlock (&self->state_mutex);
+
+  if (hooks != NULL)
+  {
+    for (guint i = 0; i < hooks->len; i++)
+    {
+      GumActivityHookSnapshot * s = &g_array_index (hooks,
+          GumActivityHookSnapshot, i);
+      if (s->fn (s->user_data))
       {
         active = TRUE;
         break;
       }
     }
+    g_array_unref (hooks);
+
+    g_mutex_lock (&self->state_mutex);
+    if (--self->active_activity_queries == 0)
+      g_cond_broadcast (&self->activity_cond);
+    g_mutex_unlock (&self->state_mutex);
   }
-  g_mutex_unlock (&self->state_mutex);
 
   return active;
 }
@@ -981,6 +1082,7 @@ gum_quick_vm_pump (GumQuickVm * self,
   if (ctx == NULL)
     return FALSE;
 
+  g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
   g_main_context_push_thread_default (ctx);
   dispatched = g_main_context_iteration (ctx, may_block);
   g_main_context_pop_thread_default (ctx);
@@ -1080,6 +1182,7 @@ gum_quick_vm_terminate (GumQuickVm * self)
   gum_quick_vm_set_interrupt_forever (self);
   if (g_atomic_int_get (&self->loaded))
     _gum_quick_vm_post_job (self, gum_quick_vm_do_start_unload, NULL, NULL);
+  gum_quick_vm_quit (self);
 }
 
 void
@@ -1089,7 +1192,7 @@ gum_quick_vm_set_log_handler (GumQuickVm * self,
                             GDestroyNotify destroy)
 {
   GumLogHandlerBox * next = NULL;
-  GumLogHandlerBox * prev;
+  GumLogHandlerBox * prev = NULL;
 
   g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
@@ -1113,8 +1216,15 @@ gum_quick_vm_set_log_handler (GumQuickVm * self,
   }
 
   g_mutex_lock (&self->handler_mutex);
-  prev = self->log_box;
-  self->log_box = next;
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+  {
+    prev = next;
+  }
+  else
+  {
+    prev = self->log_box;
+    self->log_box = next;
+  }
   g_mutex_unlock (&self->handler_mutex);
 
   gum_log_handler_box_unref (prev);
@@ -1127,7 +1237,7 @@ gum_quick_vm_set_error_handler (GumQuickVm * self,
                               GDestroyNotify destroy)
 {
   GumErrorHandlerBox * next = NULL;
-  GumErrorHandlerBox * prev;
+  GumErrorHandlerBox * prev = NULL;
 
   g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
@@ -1151,8 +1261,15 @@ gum_quick_vm_set_error_handler (GumQuickVm * self,
   }
 
   g_mutex_lock (&self->handler_mutex);
-  prev = self->error_box;
-  self->error_box = next;
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+  {
+    prev = next;
+  }
+  else
+  {
+    prev = self->error_box;
+    self->error_box = next;
+  }
   g_mutex_unlock (&self->handler_mutex);
 
   gum_error_handler_box_unref (prev);
@@ -1267,7 +1384,9 @@ JSContext *
 gum_quick_vm_get_js_context (GumQuickVm * self)
 {
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
-  if (g_atomic_int_get (&self->unloaded) || g_atomic_int_get (&self->closed))
+  if (g_atomic_int_get (&self->unloading) ||
+      g_atomic_int_get (&self->unloaded) ||
+      g_atomic_int_get (&self->closed))
     return NULL;
   return self->ctx;
 }
@@ -1276,7 +1395,9 @@ JSRuntime *
 gum_quick_vm_get_js_runtime (GumQuickVm * self)
 {
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
-  if (g_atomic_int_get (&self->unloaded) || g_atomic_int_get (&self->closed))
+  if (g_atomic_int_get (&self->unloading) ||
+      g_atomic_int_get (&self->unloaded) ||
+      g_atomic_int_get (&self->closed))
     return NULL;
   return self->rt;
 }
@@ -1286,9 +1407,19 @@ gum_quick_vm_enter_scope (GumQuickVm * self)
 {
   GumQuickScope * scope;
 
-  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && _gum_quick_vm_is_live (self), NULL);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
+  if (!_gum_quick_vm_is_on_js_thread (self))
+    return NULL;
+
+  g_rec_mutex_lock (&self->scope_mutex);
+  if (!_gum_quick_vm_is_live (self) || self->ctx == NULL || self->rt == NULL)
+  {
+    g_rec_mutex_unlock (&self->scope_mutex);
+    return NULL;
+  }
   scope = g_new0 (GumQuickScope, 1);
   _gum_quick_scope_enter (scope, &self->core);
+  g_rec_mutex_unlock (&self->scope_mutex);
   return scope;
 }
 

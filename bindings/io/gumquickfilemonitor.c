@@ -95,6 +95,12 @@ _gum_quick_file_monitor_finalize (GumQuickFileMonitorModule * self)
   g_clear_pointer (&self->monitors, g_hash_table_unref);
 }
 
+gboolean
+_gum_quick_file_monitor_has_pending_activity (GumQuickFileMonitorModule * self)
+{
+  return self->monitors != NULL && g_hash_table_size (self->monitors) > 0;
+}
+
 static GumQuickFileMonitorModule *
 gumjs_get_parent_module (GumQuickCore * core)
 {

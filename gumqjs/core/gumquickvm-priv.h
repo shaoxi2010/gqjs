@@ -101,6 +101,8 @@ struct _GumQuickVm
   gint exit_requested;            /* atomic boolean */
 
   GMutex state_mutex;
+  GCond activity_cond;
+  guint active_activity_queries;
   gboolean flushed;               /* protected by state_mutex */
   GPtrArray * user_data_boxes;
   GPtrArray * bindings;
@@ -126,6 +128,9 @@ struct _GumQuickVm
 G_GNUC_INTERNAL gboolean _gum_quick_vm_is_live (GumQuickVm * self);
 G_GNUC_INTERNAL gboolean _gum_quick_vm_is_on_js_thread (GumQuickVm * self);
 G_GNUC_INTERNAL gboolean _gum_quick_vm_is_live_in_scope (GumQuickVm * self);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_is_in_scope (GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_vm_run_on_js_context (GumQuickVm * self,
+    GumVmOpFunc func, gpointer data);
 G_GNUC_INTERNAL void _gum_quick_vm_post_job (GumQuickVm * self,
     GumVmOpFunc func, gpointer data, GDestroyNotify destroy);
 G_GNUC_INTERNAL gboolean _gum_quick_vm_run_sync (GumQuickVm * self,
@@ -144,6 +149,8 @@ G_GNUC_INTERNAL gboolean _gum_quick_vm_is_exit_requested (GumQuickVm * self);
 
 G_GNUC_INTERNAL void _gum_quick_eval_register_classes (JSRuntime * rt,
     GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_set_error_from_exception (JSContext * ctx,
+    JSValueConst exception, GError ** error);
 G_GNUC_INTERNAL GVariant * _gum_quick_vm_call_internal (GumQuickVm * self,
     const gchar * func_path, GumQuickCallback * cb_handle, GVariant * args,
     GError ** error);

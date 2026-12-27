@@ -734,7 +734,11 @@ static void test_callbacks_and_c_to_js_calls(void) {
         on_async_js_call_ready, &unsettled, on_async_js_call_destroy);
 
     gum_quick_vm_close(vm);
+    g_assert_true(unsettled.async_done);
+    g_assert_nonnull(unsettled.async_err);
     g_assert_true(unsettled.async_destroyed);
+    g_free(unsettled.async_res);
+    g_free(unsettled.async_err);
 
     g_assert_false(gum_quick_callback_is_valid(st.cb));
     GVariant *after = gum_quick_callback_call_va(st.cb, &err, "(i)", 1);

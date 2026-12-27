@@ -66,7 +66,11 @@ _gum_quick_host_flush_state (GumQuickVm * self)
   gpointer key;
 
   /* Phase 2 (flush): cancel pending work on all external bindings in reverse order. */
-  for (gint i = (gint) self->bindings->len - 1; i >= 0; i--)
+  g_mutex_lock (&self->state_mutex);
+  gint n_bindings = (gint) self->bindings->len;
+  g_mutex_unlock (&self->state_mutex);
+
+  for (gint i = n_bindings - 1; i >= 0; i--)
   {
     void (* flush_fn) (GumQuickVm *, JSContext *, gpointer) = NULL;
     gpointer ud = NULL;
@@ -189,7 +193,11 @@ _gum_quick_host_dispose_bindings (GumQuickVm * self)
   JSContext * ctx = self->ctx;
 
   /* Phase 3 (dispose): runs right before JS_FreeContext(). */
-  for (gint i = (gint) self->bindings->len - 1; i >= 0; i--)
+  g_mutex_lock (&self->state_mutex);
+  gint n_bindings = (gint) self->bindings->len;
+  g_mutex_unlock (&self->state_mutex);
+
+  for (gint i = n_bindings - 1; i >= 0; i--)
   {
     void (* dispose_fn) (GumQuickVm *, JSContext *, gpointer) = NULL;
     gpointer ud = NULL;
@@ -345,12 +353,31 @@ gum_quick_get_or_create_target_obj (JSContext * ctx,
     return global_obj;
 
   target = JS_GetPropertyStr (ctx, global_obj, module_name);
+  if (JS_IsException (target))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    JS_FreeValue (ctx, global_obj);
+    return JS_UNDEFINED;
+  }
   if (JS_IsUndefined (target) || JS_IsNull (target))
   {
     JS_FreeValue (ctx, target);
     target = JS_NewObject (ctx);
-    JS_DefinePropertyValueStr (ctx, global_obj, module_name,
-        JS_DupValue (ctx, target), JS_PROP_C_W_E);
+    if (!JS_IsException (target))
+    {
+      if (JS_DefinePropertyValueStr (ctx, global_obj, module_name,
+          JS_DupValue (ctx, target), JS_PROP_C_W_E) < 0)
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+        JS_FreeValue (ctx, target);
+        target = JS_UNDEFINED;
+      }
+    }
+    else
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+      target = JS_UNDEFINED;
+    }
   }
   JS_FreeValue (ctx, global_obj);
   return target;
@@ -394,6 +421,13 @@ gum_quick_vm_define_funcs_locked (GumQuickVm * self,
                                 gpointer user_data,
                                 GDestroyNotify destroy)
 {
+  if (!JS_IsObject (target))
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    return;
+  }
+
   if (destroy != NULL)
   {
     GumQuickUserDataBox * box = g_new (GumQuickUserDataBox, 1);
@@ -406,10 +440,23 @@ gum_quick_vm_define_funcs_locked (GumQuickVm * self,
 
   for (const GumQuickFuncDef * f = funcs; f->name != NULL; f++)
   {
-    JSValue wrapper = gum_quick_vm_make_func_val (self, ctx, f->name, f->func,
+    JSValue wrapper;
+
+    if (f->func == NULL)
+      continue;
+
+    wrapper = gum_quick_vm_make_func_val (self, ctx, f->name, f->func,
         f->length, user_data);
-    if (!JS_IsException (wrapper))
-      JS_DefinePropertyValueStr (ctx, target, f->name, wrapper, JS_PROP_C_W_E);
+    if (JS_IsException (wrapper))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+      continue;
+    }
+    if (JS_DefinePropertyValueStr (ctx, target, f->name, wrapper,
+        JS_PROP_C_W_E) < 0)
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
   }
 }
 
@@ -530,6 +577,22 @@ gum_quick_vm_do_register_binding (GumQuickVm * self,
     g_ptr_array_add (self->bindings, entry);
     g_mutex_unlock (&self->state_mutex);
   }
+  else
+  {
+    if (JS_HasException (ctx))
+    {
+      JSValue exc = JS_GetException (ctx);
+      if (op->error == NULL)
+        _gum_quick_set_error_from_exception (ctx, exc, &op->error);
+      JS_FreeValue (ctx, exc);
+    }
+    if (op->error == NULL)
+    {
+      g_set_error (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
+          "Binding '%s' initialization failed",
+          op->def->name != NULL ? op->def->name : "<unnamed>");
+    }
+  }
 
   _gum_quick_scope_leave (&scope);
 }
@@ -623,8 +686,8 @@ gum_quick_vm_new_constructor (GumQuickVm * self,
   JSValue fn;
 
   g_return_val_if_fail (GUM_IS_QUICK_VM (self) &&
-      _gum_quick_vm_is_live_in_scope (self) && name != NULL && ctor != NULL,
-      JS_EXCEPTION);
+      _gum_quick_vm_is_live_in_scope (self) && name != NULL && ctor != NULL &&
+      JS_IsObject (proto), JS_EXCEPTION);
   core = &self->core;
   ctx = core->ctx;
 
@@ -642,10 +705,18 @@ gum_quick_vm_new_constructor (GumQuickVm * self,
   JS_SetOpaque (fn, e);
   JS_SetConstructorBit (ctx, fn, true);
   JS_SetConstructor (ctx, fn, proto);
-  JS_DefinePropertyValueStr (ctx, fn, "name", JS_NewString (ctx, name),
-      JS_PROP_CONFIGURABLE);
-  JS_DefinePropertyValueStr (ctx, fn, "length", JS_NewInt32 (ctx, length),
-      JS_PROP_CONFIGURABLE);
+  {
+    JSValue name_val = JS_NewString (ctx, name);
+    if (JS_IsException (name_val) ||
+        JS_DefinePropertyValueStr (ctx, fn, "name", name_val,
+            JS_PROP_CONFIGURABLE) < 0 ||
+        JS_DefinePropertyValueStr (ctx, fn, "length", JS_NewInt32 (ctx, length),
+            JS_PROP_CONFIGURABLE) < 0)
+    {
+      JS_FreeValue (ctx, fn);
+      return JS_EXCEPTION;
+    }
+  }
   return fn;
 }
 
@@ -683,8 +754,9 @@ gum_quick_vm_unwrap (GumQuickVm * self,
 {
   GumQuickCore * core;
 
-  g_return_val_if_fail (GUM_IS_QUICK_VM (self) &&
-      _gum_quick_vm_is_live_in_scope (self), FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && out_instance != NULL, FALSE);
+  if (!_gum_quick_vm_is_in_scope (self))
+    return FALSE;
   core = &self->core;
   return _gum_quick_unwrap (core->ctx, (JSValue) val, class_id, core,
       out_instance);
@@ -957,7 +1029,7 @@ gum_quick_callback_unref (GumQuickCallback * self)
     if (need_drain)
     {
       if (_gum_quick_vm_is_on_js_thread (vm))
-        gum_quick_drain_deferred_op (vm, NULL);
+        _gum_quick_vm_run_on_js_context (vm, gum_quick_drain_deferred_op, NULL);
       else
         _gum_quick_vm_post_job (vm, gum_quick_drain_deferred_op, NULL, NULL);
     }
@@ -1126,7 +1198,15 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
       else
         arg = JS_UNDEFINED;
 
-      _gum_quick_scope_call_void (&scope, resolve_fn, JS_UNDEFINED, 1, &arg);
+      if (JS_IsException (arg))
+      {
+        arg = JS_GetException (ctx);
+        _gum_quick_scope_call_void (&scope, reject_fn, JS_UNDEFINED, 1, &arg);
+      }
+      else
+      {
+        _gum_quick_scope_call_void (&scope, resolve_fn, JS_UNDEFINED, 1, &arg);
+      }
     }
     else
     {
@@ -1235,7 +1315,7 @@ gum_quick_promise_unref (GumQuickPromise * self)
     if (need_drain)
     {
       if (_gum_quick_vm_is_on_js_thread (vm))
-        gum_quick_drain_deferred_op (vm, NULL);
+        _gum_quick_vm_run_on_js_context (vm, gum_quick_drain_deferred_op, NULL);
       else
         _gum_quick_vm_post_job (vm, gum_quick_drain_deferred_op, NULL, NULL);
     }
@@ -1303,6 +1383,7 @@ _gum_quick_native_reg_free (gpointer data)
 }
 
 static GMutex g_native_modules_mutex;
+static GMutex g_dl_mutex;
 static GHashTable * g_native_modules = NULL;
 
 static gchar *
@@ -1392,9 +1473,12 @@ gum_quick_is_path_allowed_by_policy (GumQuickVm * self,
 
 static gchar *
 gum_quick_search_native_in_dirs (GumQuickVm * self,
-                                 const gchar * bare_name)
+                                 const gchar * bare_name,
+                                 gboolean enforce_policy)
 {
   gchar * found = NULL;
+  GPtrArray * dirs_copy = NULL;
+  GumQuickNativeModulePolicy policy;
 
   /* Reject path separators or parent traversal in bare module names. */
   if (bare_name == NULL || bare_name[0] == '\0' ||
@@ -1405,10 +1489,26 @@ gum_quick_search_native_in_dirs (GumQuickVm * self,
     return NULL;
   }
 
+  /* Snapshot directories under lock so filesystem syscalls run lock-free. */
   g_mutex_lock (&self->state_mutex);
-  for (guint i = 0; i < self->native_module_dirs->len && found == NULL; i++)
+  policy = self->native_module_policy;
+  if (self->native_module_dirs->len > 0)
   {
-    const gchar * dir = g_ptr_array_index (self->native_module_dirs, i);
+    dirs_copy = g_ptr_array_new_full (self->native_module_dirs->len, g_free);
+    for (guint i = 0; i < self->native_module_dirs->len; i++)
+    {
+      g_ptr_array_add (dirs_copy,
+          g_strdup (g_ptr_array_index (self->native_module_dirs, i)));
+    }
+  }
+  g_mutex_unlock (&self->state_mutex);
+
+  if (dirs_copy == NULL)
+    return NULL;
+
+  for (guint i = 0; i < dirs_copy->len && found == NULL; i++)
+  {
+    const gchar * dir = g_ptr_array_index (dirs_copy, i);
     const gboolean has_so = g_str_has_suffix (bare_name, ".so");
     gchar * candidates[3] = { NULL, NULL, NULL };
     guint n_cand = 0;
@@ -1430,7 +1530,8 @@ gum_quick_search_native_in_dirs (GumQuickVm * self,
         gchar * canon = gum_quick_canonicalize_existing_path (candidates[j]);
         if (canon != NULL)
         {
-          if (self->native_module_policy == GUM_QUICK_NATIVE_MODULES_ALLOW_ALL ||
+          if (!enforce_policy ||
+              policy == GUM_QUICK_NATIVE_MODULES_ALLOW_ALL ||
               gum_quick_path_is_within_dir (canon, dir))
           {
             found = canon;
@@ -1446,7 +1547,7 @@ gum_quick_search_native_in_dirs (GumQuickVm * self,
     for (guint j = 0; j < n_cand; j++)
       g_free (candidates[j]);
   }
-  g_mutex_unlock (&self->state_mutex);
+  g_ptr_array_unref (dirs_copy);
 
   return found;
 }
@@ -1456,7 +1557,8 @@ gum_quick_open_native_module_def (const gchar * canon_path,
                                   GError ** error)
 {
   GumCachedNativeModule * cached;
-  void * handle;
+  void * handle = NULL;
+  void * pinned_handle = NULL;
   GumQuickModuleDescriptorFunc desc_fn;
   const GumQuickModuleDef * def;
 
@@ -1480,15 +1582,18 @@ gum_quick_open_native_module_def (const gchar * canon_path,
     return NULL;
   }
 
-  /* RTLD_NODELETE: GLib GTypes and static strings cannot be safely dlclosed. */
+  /* Serialize dlopen/dlsym/dlerror (dlerror() is not thread-safe) and pin
+   * with RTLD_NODELETE only after descriptor & ABI validation succeed. */
+  g_mutex_lock (&g_dl_mutex);
   (void) dlerror ();
-  handle = dlopen (canon_path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+  handle = dlopen (canon_path, RTLD_LAZY | RTLD_LOCAL);
   if (handle == NULL)
   {
     const char * dl_err = dlerror ();
     g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
         "Failed to load native module '%s': %s",
         canon_path, dl_err != NULL ? dl_err : "dlopen failed");
+    g_mutex_unlock (&g_dl_mutex);
     return NULL;
   }
 
@@ -1497,6 +1602,8 @@ gum_quick_open_native_module_def (const gchar * canon_path,
       GUM_QUICK_MODULE_SYMBOL);
   if (desc_fn == NULL)
   {
+    dlclose (handle);
+    g_mutex_unlock (&g_dl_mutex);
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_DATA,
         "Native module '%s' does not export '%s'",
         canon_path, GUM_QUICK_MODULE_SYMBOL);
@@ -1506,6 +1613,8 @@ gum_quick_open_native_module_def (const gchar * canon_path,
   def = desc_fn ();
   if (def == NULL)
   {
+    dlclose (handle);
+    g_mutex_unlock (&g_dl_mutex);
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_DATA,
         "Native module '%s' returned NULL descriptor", canon_path);
     return NULL;
@@ -1513,19 +1622,33 @@ gum_quick_open_native_module_def (const gchar * canon_path,
 
   if (def->abi_version != GUM_QUICK_MODULE_ABI_VERSION)
   {
+    guint32 got_abi = def->abi_version;
+    dlclose (handle);
+    g_mutex_unlock (&g_dl_mutex);
     g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
         "Native module '%s' ABI version %u does not match runtime ABI %u",
-        canon_path, def->abi_version, GUM_QUICK_MODULE_ABI_VERSION);
+        canon_path, got_abi, GUM_QUICK_MODULE_ABI_VERSION);
     return NULL;
   }
 
   if (def->name == NULL || def->name[0] == '\0' || def->init == NULL)
   {
+    dlclose (handle);
+    g_mutex_unlock (&g_dl_mutex);
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_DATA,
         "Native module '%s' descriptor missing required name or init",
         canon_path);
     return NULL;
   }
+
+  /* RTLD_NODELETE: valid addons may register GLib GTypes or static strings. */
+  pinned_handle = dlopen (canon_path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+  if (pinned_handle != NULL)
+  {
+    dlclose (handle);
+    handle = pinned_handle;
+  }
+  g_mutex_unlock (&g_dl_mutex);
 
   g_mutex_lock (&g_native_modules_mutex);
   cached = g_hash_table_lookup (g_native_modules, canon_path);
@@ -1540,6 +1663,11 @@ gum_quick_open_native_module_def (const gchar * canon_path,
   else
   {
     def = cached->def;
+    g_mutex_unlock (&g_native_modules_mutex);
+    g_mutex_lock (&g_dl_mutex);
+    dlclose (handle);
+    g_mutex_unlock (&g_dl_mutex);
+    return def;
   }
   g_mutex_unlock (&g_native_modules_mutex);
 
@@ -1575,10 +1703,24 @@ gum_quick_instantiate_native_module (GumQuickVm * self,
     JS_FreeValue (ctx, exports);
     if (init_err != NULL)
       g_propagate_error (error, init_err);
-    else
+    else if (!JS_HasException (ctx))
       g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
           "Native module '%s' initialization failed", def->name);
     return JS_EXCEPTION;
+  }
+
+  /* Guard against re-entrant init() having already cached canon_path. */
+  existing = g_hash_table_lookup (self->native_module_exports, canon_path);
+  if (existing != NULL)
+  {
+    if (def->flush != NULL)
+      def->flush (self, ctx, user_data);
+    if (def->dispose != NULL)
+      def->dispose (self, ctx, user_data);
+    if (def->finalize != NULL)
+      def->finalize (user_data);
+    JS_FreeValue (ctx, exports);
+    return JS_DupValue (ctx, *existing);
   }
 
   if (def->flush != NULL || def->dispose != NULL ||
@@ -1708,7 +1850,7 @@ _gum_quick_host_resolve_native_specifier (GumQuickVm * self,
     g_mutex_unlock (&self->state_mutex);
 
     if (policy != GUM_QUICK_NATIVE_MODULES_DISABLED)
-      return gum_quick_search_native_in_dirs (self, specifier);
+      return gum_quick_search_native_in_dirs (self, specifier, TRUE);
   }
 
   return NULL;
@@ -1864,7 +2006,7 @@ gum_quick_vm_do_load_native_module (GumQuickVm * self,
   }
 
   if (strchr (op->path, '/') == NULL)
-    canon = gum_quick_search_native_in_dirs (self, op->path);
+    canon = gum_quick_search_native_in_dirs (self, op->path, FALSE);
   if (canon == NULL)
     canon = gum_quick_canonicalize_existing_path (op->path);
   if (canon == NULL)
@@ -1894,14 +2036,13 @@ gum_quick_vm_do_load_native_module (GumQuickVm * self,
     {
       JSValue exc = JS_GetException (core->ctx);
       if (op->error == NULL)
-      {
-        const char * msg = JS_ToCString (core->ctx, exc);
-        g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
-            msg != NULL ? msg : "Native module initialization threw exception");
-        if (msg != NULL)
-          JS_FreeCString (core->ctx, msg);
-      }
+        _gum_quick_set_error_from_exception (core->ctx, exc, &op->error);
       JS_FreeValue (core->ctx, exc);
+    }
+    if (op->error == NULL)
+    {
+      g_set_error (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
+          "Native module '%s' initialization failed", def->name);
     }
     op->ok = FALSE;
   }
@@ -1910,8 +2051,11 @@ gum_quick_vm_do_load_native_module (GumQuickVm * self,
     if (op->global_name != NULL && op->global_name[0] != '\0')
     {
       JSValue global_obj = JS_GetGlobalObject (core->ctx);
-      JS_DefinePropertyValueStr (core->ctx, global_obj, op->global_name,
-          JS_DupValue (core->ctx, exports), JS_PROP_C_W_E);
+      if (JS_DefinePropertyValueStr (core->ctx, global_obj, op->global_name,
+          JS_DupValue (core->ctx, exports), JS_PROP_C_W_E) < 0)
+      {
+        JS_FreeValue (core->ctx, JS_GetException (core->ctx));
+      }
       JS_FreeValue (core->ctx, global_obj);
     }
     JS_FreeValue (core->ctx, exports);

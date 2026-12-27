@@ -56,6 +56,8 @@ gum_quick_cancel_link_attach (GumQuickCancelLink * link,
   if (user == NULL)
     return;
 
+  g_return_if_fail (link->parent_cancellable == NULL);
+
   parent = link->op_cancellable;
   child = g_cancellable_new ();
 
@@ -129,15 +131,18 @@ _gum_quick_object_manager_free (GumQuickObjectManager * self)
   GHashTableIter iter;
   GumQuickObject * object;
 
-  g_hash_table_iter_init (&iter, self->object_by_handle);
-  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &object))
+  if (self->object_by_handle != NULL)
   {
-    object->manager = NULL;
+    g_hash_table_iter_init (&iter, self->object_by_handle);
+    while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &object))
+    {
+      object->manager = NULL;
+    }
+    g_hash_table_remove_all (self->object_by_handle);
   }
-  g_hash_table_remove_all (self->object_by_handle);
 
-  g_object_unref (self->cancellable);
-  g_hash_table_unref (self->object_by_handle);
+  g_clear_object (&self->cancellable);
+  g_clear_pointer (&self->object_by_handle, g_hash_table_unref);
 }
 
 gpointer
@@ -148,6 +153,9 @@ _gum_quick_object_manager_add (GumQuickObjectManager * self,
 {
   GumQuickCore * core = self->core;
   GumQuickObject * object;
+
+  (void) ctx;
+  g_assert (!g_hash_table_contains (self->object_by_handle, handle));
 
   object = g_slice_new (GumQuickObject);
   object->wrapper = wrapper;
@@ -165,13 +173,18 @@ _gum_quick_object_manager_add (GumQuickObjectManager * self,
 
   JS_SetOpaque (wrapper, object);
 
-  JS_DefinePropertyValue (ctx, wrapper,
-      GUM_QUICK_CORE_ATOM (core, resource),
-      _gum_quick_object_finalizer_new (ctx, object,
-          (GDestroyNotify) gum_quick_object_free, core),
-      0);
-
   return object;
+}
+
+void
+_gum_quick_object_finalize (JSRuntime * rt,
+                            JSValue val)
+{
+  GumQuickObject * object = JS_GetOpaque (val, JS_GetClassID (val));
+
+  (void) rt;
+  if (object != NULL)
+    gum_quick_object_free (object);
 }
 
 gpointer
@@ -288,6 +301,7 @@ gum_quick_object_operation_free (GumQuickObjectOperation * self)
   GumQuickObject * object = self->object;
   GumQuickCore * core = object->core;
   JSContext * ctx = core->ctx;
+  GumQuickObjectOperation * next = NULL;
   GumQuickScope scope;
 
   g_assert (self->pending_dependencies == NULL);
@@ -302,11 +316,9 @@ gum_quick_object_operation_free (GumQuickObjectOperation * self)
 
   if (--object->num_active_operations == 0)
   {
-    gpointer next;
-
     next = g_queue_pop_head (object->pending_operations);
     if (next != NULL)
-      _gum_quick_object_operation_schedule (next);
+      next->object->num_active_operations++;
   }
 
   JS_FreeValue (ctx, self->wrapper);
@@ -317,6 +329,12 @@ gum_quick_object_operation_free (GumQuickObjectOperation * self)
   _gum_quick_scope_leave (&scope);
 
   g_slice_free1 (self->size, self);
+
+  if (next != NULL)
+  {
+    gum_quick_dispatch_on_js_context (next->core->js_context,
+        (void (*) (gpointer)) next->perform, next);
+  }
 }
 
 void

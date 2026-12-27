@@ -116,6 +116,7 @@ static gboolean gum_quick_unix_stream_ctor_args_parse (GumQuickArgs * args,
 static const JSClassDef gumjs_io_stream_def =
 {
   .class_name = "IOStream",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_io_stream_entries[] =
@@ -128,6 +129,7 @@ static const JSCFunctionListEntry gumjs_io_stream_entries[] =
 static const JSClassDef gumjs_input_stream_def =
 {
   .class_name = "InputStream",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_input_stream_entries[] =
@@ -140,6 +142,7 @@ static const JSCFunctionListEntry gumjs_input_stream_entries[] =
 static const JSClassDef gumjs_output_stream_def =
 {
   .class_name = "OutputStream",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_output_stream_entries[] =
@@ -152,11 +155,13 @@ static const JSCFunctionListEntry gumjs_output_stream_entries[] =
 static const JSClassDef gumjs_unix_input_stream_def =
 {
   .class_name = "UnixInputStream",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSClassDef gumjs_unix_output_stream_def =
 {
   .class_name = "UnixOutputStream",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 void

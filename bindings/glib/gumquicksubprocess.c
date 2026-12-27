@@ -54,6 +54,7 @@ static void gum_quick_subprocess_kill_and_unref (GSubprocess * proc);
 static const JSClassDef gumjs_subprocess_def =
 {
   .class_name = "Subprocess",
+  .finalizer = _gum_quick_object_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_subprocess_static_entries[] =

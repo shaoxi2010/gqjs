@@ -32,6 +32,8 @@ G_GNUC_INTERNAL void _gum_quick_glib_init (GumQuickGlib * self, JSValue ns,
 G_GNUC_INTERNAL void _gum_quick_glib_flush (GumQuickGlib * self);
 G_GNUC_INTERNAL void _gum_quick_glib_dispose (GumQuickGlib * self);
 G_GNUC_INTERNAL void _gum_quick_glib_finalize (GumQuickGlib * self);
+G_GNUC_INTERNAL gboolean _gum_quick_glib_has_pending_activity (
+    GumQuickGlib * self);
 
 G_GNUC_INTERNAL void _gum_quick_process_init (GumQuickGlib * self, JSValue ns,
     GumQuickCore * core);
@@ -49,6 +51,8 @@ G_GNUC_INTERNAL void _gum_quick_signal_init (GumQuickGlib * self,
     JSValue process_obj, GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_signal_flush (GumQuickGlib * self);
 G_GNUC_INTERNAL void _gum_quick_signal_finalize (GumQuickGlib * self);
+G_GNUC_INTERNAL gboolean _gum_quick_signal_has_pending_activity (
+    GumQuickGlib * self);
 
 G_GNUC_INTERNAL JSValue _gum_quick_define_namespace (JSContext * ctx,
     JSValue ns, const gchar * name, const JSCFunctionListEntry * entries,

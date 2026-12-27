@@ -35,6 +35,8 @@ G_GNUC_INTERNAL void _gum_quick_dbus_init (GumQuickDBus * self, JSValue ns,
 G_GNUC_INTERNAL void _gum_quick_dbus_flush (GumQuickDBus * self);
 G_GNUC_INTERNAL void _gum_quick_dbus_dispose (GumQuickDBus * self);
 G_GNUC_INTERNAL void _gum_quick_dbus_finalize (GumQuickDBus * self);
+G_GNUC_INTERNAL gboolean _gum_quick_dbus_has_pending_activity (
+    GumQuickDBus * self);
 
 G_END_DECLS
 
