@@ -621,56 +621,6 @@ gum_quick_vm_do_eval (GumQuickVm * self,
   _gum_quick_scope_enter (&scope, core);
   ctx = core->ctx;
 
-  if (g_str_has_prefix (op->source, "📦\n"))
-  {
-    GumESProgram * pkg = gum_es_compile_program (ctx, fname, op->source,
-        &op->error);
-    if (pkg == NULL)
-    {
-      gum_es_restore_module_loader (ctx, core->program);
-      op->ok = FALSE;
-      _gum_quick_scope_leave (&scope);
-      return;
-    }
-
-    if (pkg->es_assets != NULL)
-    {
-      GHashTableIter iter;
-      gpointer k, v;
-      if (core->program->es_assets == NULL)
-      {
-        core->program->es_assets = g_hash_table_new_full (g_str_hash,
-            g_str_equal, g_free, (GDestroyNotify) gum_es_asset_unref);
-      }
-      g_hash_table_iter_init (&iter, pkg->es_assets);
-      while (g_hash_table_iter_next (&iter, &k, &v))
-      {
-        g_hash_table_replace (core->program->es_assets, g_strdup (k),
-            gum_es_asset_ref (v));
-      }
-    }
-    gum_es_restore_module_loader (ctx, core->program);
-
-    op->ok = TRUE;
-    for (guint i = 0; i < pkg->entrypoints->len; i++)
-    {
-      JSValue ep = g_array_index (pkg->entrypoints, JSValue, i);
-      JSValue res = JS_EvalFunction (ctx, ep);
-      g_array_index (pkg->entrypoints, JSValue, i) = JS_UNDEFINED;
-      if (!gum_quick_check_module_eval_result (core, ctx, res, &op->error))
-      {
-        op->ok = FALSE;
-        break;
-      }
-      if (_gum_quick_vm_is_exit_requested (self))
-        break;
-    }
-    /* Remaining unevaluated entrypoints are freed by gum_es_program_free(). */
-    gum_es_program_free (pkg, ctx);
-    _gum_quick_scope_leave (&scope);
-    return;
-  }
-
   stripped = _gum_quick_strip_shebang (op->source);
   src = (stripped != NULL) ? stripped : op->source;
   len = strlen (src);

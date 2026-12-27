@@ -778,7 +778,7 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
 
     core->current_scope = &scope;
 
-    gum_es_program_free (self->program, self->ctx);
+    gum_es_program_free (self->program);
     self->program = NULL;
 
     JS_FreeContext (self->ctx);

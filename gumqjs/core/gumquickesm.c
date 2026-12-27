@@ -16,28 +16,11 @@
 /* quickjs-ng v0.9.0 BC_VERSION */
 #define GUM_QUICKJS_BYTECODE_MAGIC 19
 
-typedef struct _GumCompileProgramOperation GumCompileProgramOperation;
-
-struct _GumCompileProgramOperation
-{
-  GumESProgram * program;
-  GError * error;
-};
-
-static GumESProgram * gum_es_program_new (void);
-static char * gum_normalize_module_name_during_compilation (JSContext * ctx,
+static char * gum_normalize_module_name (JSContext * ctx,
     const char * base_name, const char * name, void * opaque);
-static char * gum_normalize_module_name_during_runtime (JSContext * ctx,
-    const char * base_name, const char * name, void * opaque);
-static JSModuleDef * gum_load_module_during_compilation (JSContext * ctx,
+static JSModuleDef * gum_load_module (JSContext * ctx,
     const char * module_name, void * opaque);
-static JSModuleDef * gum_load_module_during_runtime (JSContext * ctx,
-    const char * module_name, void * opaque);
-static char * gum_es_program_normalize_module_name (GumESProgram * self,
-    JSContext * ctx, const char * base_name, const char * name);
 static JSValue gum_compile_module (JSContext * ctx, const GumESAsset * asset);
-static GError * gum_capture_parse_error (JSContext * ctx,
-    const gchar * filename);
 
 gchar *
 _gum_quick_strip_shebang (const gchar * source)
@@ -54,236 +37,115 @@ _gum_quick_strip_shebang (const gchar * source)
   return stripped;
 }
 
-void
-gum_es_restore_module_loader (JSContext * ctx,
-                              GumESProgram * program)
-{
-  JS_SetModuleLoaderFunc (JS_GetRuntime (ctx),
-      gum_normalize_module_name_during_runtime,
-      gum_load_module_during_runtime,
-      program);
-}
-
 GumESProgram *
 gum_es_program_new_runtime (JSContext * ctx)
 {
-  GumESProgram * program = gum_es_program_new ();
-  gum_es_restore_module_loader (ctx, program);
+  GumESProgram * program;
+  const GumQuickRuntimeModule * cur;
+
+  program = g_slice_new0 (GumESProgram);
+  program->es_assets = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+      (GDestroyNotify) gum_es_asset_unref);
+
+  for (cur = gumjs_runtime_modules; cur->name != NULL; cur++)
+  {
+    gchar * name = g_strconcat ("/gumqjs/runtime/", cur->name, NULL);
+    GumESAsset * asset = gum_es_asset_new (name, cur->bytecode,
+        cur->bytecode_size, NULL);
+
+    if (program->runtime == NULL)
+      program->runtime = gum_es_asset_ref (asset);
+
+    g_hash_table_insert (program->es_assets, name, asset);
+  }
+
+  JS_SetModuleLoaderFunc (JS_GetRuntime (ctx),
+      gum_normalize_module_name,
+      gum_load_module,
+      program);
+
   return program;
 }
 
-GumESProgram *
-gum_es_compile_program (JSContext * ctx,
-                        const gchar * name,
-                        const gchar * source,
-                        GError ** error)
+void
+gum_es_program_free (GumESProgram * program)
 {
-  GumESProgram * program;
-  GumCompileProgramOperation op;
+  if (program == NULL)
+    return;
+
+  g_clear_pointer (&program->runtime, gum_es_asset_unref);
+  g_clear_pointer (&program->es_assets, g_hash_table_unref);
+  g_slice_free (GumESProgram, program);
+}
+
+gboolean
+gum_es_program_load_runtime (GumESProgram * self,
+                             JSContext * ctx,
+                             GError ** error)
+{
+  JSValue entrypoint, promise;
   JSRuntime * rt;
-  const gchar * package_marker = "📦\n";
-  const gchar * delimiter_marker = "\n✄\n";
-  const gchar * alias_marker = "\n↻ ";
-  GumESAsset * entrypoint = NULL;
+  JSContext * pctx;
 
-  program = gum_es_program_new ();
+  entrypoint = gum_compile_module (ctx, self->runtime);
+  if (JS_IsException (entrypoint))
+  {
+    JSValue exc = JS_GetException (ctx);
+    const char * msg = JS_ToCString (ctx, exc);
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+        msg != NULL ? msg : "Failed to load built-in runtime");
+    if (msg != NULL)
+      JS_FreeCString (ctx, msg);
+    JS_FreeValue (ctx, exc);
+    return FALSE;
+  }
 
-  op.program = program;
-  op.error = NULL;
+  if (JS_ResolveModule (ctx, entrypoint) < 0)
+  {
+    /* JS_ResolveModule() frees entrypoint on failure via js_free_modules(). */
+    JSValue exc = JS_GetException (ctx);
+    const char * msg = JS_ToCString (ctx, exc);
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+        msg != NULL ? msg : "Failed to resolve built-in runtime");
+    if (msg != NULL)
+      JS_FreeCString (ctx, msg);
+    JS_FreeValue (ctx, exc);
+    return FALSE;
+  }
+
+  promise = JS_EvalFunction (ctx, entrypoint);
+  if (JS_IsException (promise))
+  {
+    JSValue exc = JS_GetException (ctx);
+    const char * msg = JS_ToCString (ctx, exc);
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+        msg != NULL ? msg : "Failed to evaluate built-in runtime");
+    if (msg != NULL)
+      JS_FreeCString (ctx, msg);
+    JS_FreeValue (ctx, exc);
+    return FALSE;
+  }
 
   rt = JS_GetRuntime (ctx);
-
-  if (g_str_has_prefix (source, package_marker))
+  while (JS_ExecutePendingJob (rt, &pctx) > 0)
   {
-    const gchar * source_end, * header_cursor;
-
-    JS_SetModuleLoaderFunc (rt,
-        gum_normalize_module_name_during_compilation,
-        gum_load_module_during_compilation,
-        &op);
-
-    source_end = source + strlen (source);
-    header_cursor = source + strlen (package_marker);
-
-    do
-    {
-      const gchar * asset_cursor, * header_end;
-      guint i;
-      JSValue val;
-
-      entrypoint = NULL;
-
-      asset_cursor = strstr (header_cursor, delimiter_marker);
-      if (asset_cursor == NULL)
-        goto malformed_package;
-
-      header_end = asset_cursor;
-
-      for (i = 0; header_cursor != header_end; i++)
-      {
-        guint64 asset_size;
-        const gchar * size_end, * rest_start, * rest_end;
-        gchar * asset_name, * asset_data;
-        GumESAsset * asset;
-
-        if (i != 0 && !g_str_has_prefix (asset_cursor, delimiter_marker))
-          goto malformed_package;
-        asset_cursor += strlen (delimiter_marker);
-
-        asset_size = g_ascii_strtoull (header_cursor, (gchar **) &size_end, 10);
-        if (size_end == header_cursor || size_end >= header_end ||
-            *size_end != ' ')
-          goto malformed_package;
-        if (asset_size == 0 || asset_size > GUM_MAX_ASSET_SIZE)
-          goto malformed_package;
-        if ((gsize) (source_end - asset_cursor) < asset_size)
-          goto malformed_package;
-
-        rest_start = size_end + 1;
-        rest_end = memchr (rest_start, '\n', (gsize) (header_end - rest_start));
-        if (rest_end == NULL)
-          rest_end = header_end;
-        if (rest_end == rest_start)
-          goto malformed_package;
-
-        asset_name = g_strndup (rest_start, rest_end - rest_start);
-        if (g_hash_table_contains (program->es_assets, asset_name))
-        {
-          g_free (asset_name);
-          goto malformed_package;
-        }
-
-        asset_data = g_strndup (asset_cursor, asset_size);
-
-        asset = gum_es_asset_new (asset_name, asset_data, asset_size, g_free);
-        g_hash_table_insert (program->es_assets, asset_name, asset);
-
-        while (rest_end < header_end &&
-            g_str_has_prefix (rest_end, alias_marker))
-        {
-          const gchar * alias_start, * alias_end;
-          gchar * asset_alias;
-
-          alias_start = rest_end + strlen (alias_marker);
-          if (alias_start >= header_end)
-            goto malformed_package;
-          alias_end = memchr (alias_start, '\n',
-              (gsize) (header_end - alias_start));
-          if (alias_end == NULL)
-            alias_end = header_end;
-          if (alias_end == alias_start)
-            goto malformed_package;
-
-          asset_alias = g_strndup (alias_start, alias_end - alias_start);
-          if (g_hash_table_contains (program->es_assets, asset_alias))
-          {
-            g_free (asset_alias);
-            goto malformed_package;
-          }
-          g_hash_table_insert (program->es_assets, asset_alias,
-              gum_es_asset_ref (asset));
-
-          rest_end = alias_end;
-        }
-
-        if (entrypoint == NULL && g_str_has_suffix (asset_name, ".js"))
-          entrypoint = asset;
-
-        header_cursor = (rest_end < header_end && *rest_end == '\n')
-            ? rest_end + 1
-            : rest_end;
-        asset_cursor += asset_size;
-      }
-
-      if (entrypoint == NULL)
-        goto malformed_package;
-
-      val = gum_compile_module (ctx, entrypoint);
-      if (JS_IsException (val))
-        goto malformed_entrypoint;
-
-      g_array_append_val (program->entrypoints, val);
-
-      if (g_str_has_prefix (asset_cursor, delimiter_marker))
-        header_cursor = asset_cursor + strlen (delimiter_marker);
-      else
-        header_cursor = NULL;
-    }
-    while (header_cursor != NULL);
-  }
-  else
-  {
-    gchar * stripped = _gum_quick_strip_shebang (source);
-    const gchar * code = (stripped != NULL) ? stripped : source;
-    JSValue val;
-
-    program->global_filename =
-        (g_str_has_suffix (name, ".js") || g_str_has_suffix (name, ".mjs"))
-        ? g_strconcat ("/", name, NULL)
-        : g_strconcat ("/", name, ".js", NULL);
-
-    val = JS_Eval (ctx, code, strlen (code), program->global_filename,
-        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
-
-    if (JS_IsException (val))
-    {
-      g_free (stripped);
-      goto malformed_code;
-    }
-
-    g_array_append_val (program->entrypoints, val);
-    g_free (stripped);
   }
 
-  goto beach;
-
-malformed_package:
+  if (JS_PromiseState (ctx, promise) == JS_PROMISE_REJECTED)
   {
-    op.error = g_error_new (GUM_ERROR, GUM_ERROR_INVALID_DATA,
-        "Malformed package");
-    goto propagate_error;
+    JSValue reason = JS_PromiseResult (ctx, promise);
+    const char * msg = JS_ToCString (ctx, reason);
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+        msg != NULL ? msg : "Built-in runtime rejected during initialization");
+    if (msg != NULL)
+      JS_FreeCString (ctx, msg);
+    JS_FreeValue (ctx, reason);
+    JS_FreeValue (ctx, promise);
+    return FALSE;
   }
-malformed_entrypoint:
-  {
-    if (op.error == NULL)
-      op.error = gum_capture_parse_error (ctx, entrypoint->name);
-    goto propagate_error;
-  }
-malformed_code:
-  {
-    JSValue exception_val, line_val;
-    const char * message;
-    uint32_t line;
 
-    exception_val = JS_GetException (ctx);
-    message = JS_ToCString (ctx, exception_val);
-    line_val = JS_GetPropertyStr (ctx, exception_val, "lineNumber");
-    JS_ToUint32 (ctx, &line, line_val);
-
-    op.error = g_error_new (GUM_ERROR, GUM_ERROR_FAILED,
-        "Script(line %u): %s", line, message);
-
-    JS_FreeValue (ctx, line_val);
-    JS_FreeCString (ctx, message);
-    JS_FreeValue (ctx, exception_val);
-    goto propagate_error;
-  }
-propagate_error:
-  {
-    g_propagate_error (error, op.error);
-    gum_es_program_free (program, ctx);
-    program = NULL;
-    goto beach;
-  }
-beach:
-  {
-    if (program != NULL)
-      gum_es_restore_module_loader (ctx, program);
-    else
-      JS_SetModuleLoaderFunc (rt, NULL, NULL, NULL);
-
-    return program;
-  }
+  JS_FreeValue (ctx, promise);
+  return TRUE;
 }
 
 GBytes *
@@ -293,25 +155,52 @@ gum_es_compile_bytecode (const gchar * name,
 {
   JSRuntime * rt;
   JSContext * ctx;
-  GumESProgram * program;
+  gchar * stripped;
+  const gchar * code;
+  gchar * filename;
+  JSValue val;
   GBytes * bytes = NULL;
-  GError * local_error = NULL;
 
   rt = JS_NewRuntime ();
   ctx = JS_NewContext (rt);
 
-  program = gum_es_compile_program (ctx, name, source, &local_error);
-  if (local_error == NULL)
-  {
-    JSValue val = g_array_index (program->entrypoints, JSValue, 0);
-    uint8_t * code;
-    size_t size;
+  stripped = _gum_quick_strip_shebang (source);
+  code = (stripped != NULL) ? stripped : source;
+  filename = (g_str_has_suffix (name, ".js") || g_str_has_suffix (name, ".mjs"))
+      ? g_strconcat ("/", name, NULL)
+      : g_strconcat ("/", name, ".js", NULL);
 
-    code = JS_WriteObject (ctx, &size, val, JS_WRITE_OBJ_BYTECODE);
-    if (code != NULL)
+  val = JS_Eval (ctx, code, strlen (code), filename,
+      JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
+  g_free (filename);
+  g_free (stripped);
+
+  if (JS_IsException (val))
+  {
+    JSValue exc = JS_GetException (ctx);
+    const char * msg = JS_ToCString (ctx, exc);
+    JSValue line_val = JS_GetPropertyStr (ctx, exc, "lineNumber");
+    uint32_t line = 0;
+
+    JS_ToUint32 (ctx, &line, line_val);
+    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Script(line %u): %s", line, msg != NULL ? msg : "syntax error");
+
+    JS_FreeValue (ctx, line_val);
+    if (msg != NULL)
+      JS_FreeCString (ctx, msg);
+    JS_FreeValue (ctx, exc);
+  }
+  else
+  {
+    uint8_t * bc;
+    size_t size = 0;
+
+    bc = JS_WriteObject (ctx, &size, val, JS_WRITE_OBJ_BYTECODE);
+    if (bc != NULL)
     {
-      bytes = g_bytes_new (code, size);
-      js_free (ctx, code);
+      bytes = g_bytes_new (bc, size);
+      js_free (ctx, bc);
     }
     else
     {
@@ -319,11 +208,7 @@ gum_es_compile_bytecode (const gchar * name,
           "Failed to serialize QuickJS bytecode");
     }
 
-    gum_es_program_free (program, ctx);
-  }
-  else
-  {
-    g_propagate_error (error, local_error);
+    JS_FreeValue (ctx, val);
   }
 
   JS_FreeContext (ctx);
@@ -332,70 +217,10 @@ gum_es_compile_bytecode (const gchar * name,
   return bytes;
 }
 
-static char *
-gum_normalize_module_name_during_compilation (JSContext * ctx,
-                                              const char * base_name,
-                                              const char * name,
-                                              void * opaque)
-{
-  GumCompileProgramOperation * op = opaque;
-
-  return gum_es_program_normalize_module_name (op->program, ctx, base_name,
-      name);
-}
-
-static char *
-gum_normalize_module_name_during_runtime (JSContext * ctx,
-                                          const char * base_name,
-                                          const char * name,
-                                          void * opaque)
-{
-  GumESProgram * program = opaque;
-
-  return gum_es_program_normalize_module_name (program, ctx, base_name, name);
-}
-
 static JSModuleDef *
-gum_load_module_during_compilation (JSContext * ctx,
-                                    const char * module_name,
-                                    void * opaque)
-{
-  GumCompileProgramOperation * op = opaque;
-  GumESAsset * asset;
-  JSValue val;
-
-  asset = g_hash_table_lookup (op->program->es_assets, module_name);
-  if (asset == NULL)
-    goto not_found;
-
-  val = gum_compile_module (ctx, asset);
-  if (JS_IsException (val))
-    goto malformed_module;
-
-  JS_FreeValue (ctx, val);
-  return JS_VALUE_GET_PTR (val);
-
-not_found:
-  {
-    if (op->error == NULL)
-    {
-      op->error = g_error_new (GUM_ERROR, GUM_ERROR_FAILED,
-          "Could not load module '%s'", module_name);
-    }
-    return NULL;
-  }
-malformed_module:
-  {
-    if (op->error == NULL)
-      op->error = gum_capture_parse_error (ctx, asset->name);
-    return NULL;
-  }
-}
-
-static JSModuleDef *
-gum_load_module_during_runtime (JSContext * ctx,
-                                const char * module_name,
-                                void * opaque)
+gum_load_module (JSContext * ctx,
+                 const char * module_name,
+                 void * opaque)
 {
   GumESProgram * program = opaque;
   GumESAsset * asset;
@@ -457,8 +282,8 @@ gum_load_module_during_runtime (JSContext * ctx,
 
 void
 _gum_quick_populate_import_meta (JSContext * ctx,
-                               JSModuleDef * mod,
-                               const gchar * name)
+                                 JSModuleDef * mod,
+                                 const gchar * name)
 {
   JSValue meta;
   gchar * url = NULL;
@@ -555,125 +380,6 @@ gum_compile_module (JSContext * ctx,
   return val;
 }
 
-static GumESProgram *
-gum_es_program_new (void)
-{
-  GumESProgram * program;
-  const GumQuickRuntimeModule * cur;
-
-  program = g_slice_new0 (GumESProgram);
-  program->entrypoints = g_array_new (FALSE, FALSE, sizeof (JSValue));
-  program->es_assets = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
-      (GDestroyNotify) gum_es_asset_unref);
-
-  for (cur = gumjs_runtime_modules; cur->name != NULL; cur++)
-  {
-    gchar * name = g_strconcat ("/gumqjs/runtime/", cur->name, NULL);
-    GumESAsset * asset = gum_es_asset_new (name, cur->bytecode,
-        cur->bytecode_size, NULL);
-
-    if (program->runtime == NULL)
-      program->runtime = gum_es_asset_ref (asset);
-
-    g_hash_table_insert (program->es_assets, name, asset);
-  }
-
-  return program;
-}
-
-void
-gum_es_program_free (GumESProgram * program,
-                     JSContext * ctx)
-{
-  GArray * entrypoints;
-  guint i;
-
-  if (program == NULL)
-    return;
-
-  g_free (program->global_filename);
-
-  g_clear_pointer (&program->runtime, gum_es_asset_unref);
-  g_clear_pointer (&program->es_assets, g_hash_table_unref);
-
-  entrypoints = program->entrypoints;
-  for (i = 0; i != entrypoints->len; i++)
-    JS_FreeValue (ctx, g_array_index (entrypoints, JSValue, i));
-  g_array_free (entrypoints, TRUE);
-
-  g_slice_free (GumESProgram, program);
-}
-
-gboolean
-gum_es_program_load_runtime (GumESProgram * self,
-                             JSContext * ctx,
-                             GError ** error)
-{
-  JSValue entrypoint, promise;
-  JSRuntime * rt;
-  JSContext * pctx;
-
-  entrypoint = gum_compile_module (ctx, self->runtime);
-  if (JS_IsException (entrypoint))
-  {
-    JSValue exc = JS_GetException (ctx);
-    const char * msg = JS_ToCString (ctx, exc);
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
-        msg != NULL ? msg : "Failed to load built-in runtime");
-    if (msg != NULL)
-      JS_FreeCString (ctx, msg);
-    JS_FreeValue (ctx, exc);
-    return FALSE;
-  }
-
-  if (JS_ResolveModule (ctx, entrypoint) < 0)
-  {
-    /* JS_ResolveModule() frees entrypoint on failure via js_free_modules(). */
-    JSValue exc = JS_GetException (ctx);
-    const char * msg = JS_ToCString (ctx, exc);
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
-        msg != NULL ? msg : "Failed to resolve built-in runtime");
-    if (msg != NULL)
-      JS_FreeCString (ctx, msg);
-    JS_FreeValue (ctx, exc);
-    return FALSE;
-  }
-
-  promise = JS_EvalFunction (ctx, entrypoint);
-  if (JS_IsException (promise))
-  {
-    JSValue exc = JS_GetException (ctx);
-    const char * msg = JS_ToCString (ctx, exc);
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
-        msg != NULL ? msg : "Failed to evaluate built-in runtime");
-    if (msg != NULL)
-      JS_FreeCString (ctx, msg);
-    JS_FreeValue (ctx, exc);
-    return FALSE;
-  }
-
-  rt = JS_GetRuntime (ctx);
-  while (JS_ExecutePendingJob (rt, &pctx) > 0)
-  {
-  }
-
-  if (JS_PromiseState (ctx, promise) == JS_PROMISE_REJECTED)
-  {
-    JSValue reason = JS_PromiseResult (ctx, promise);
-    const char * msg = JS_ToCString (ctx, reason);
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
-        msg != NULL ? msg : "Built-in runtime rejected during initialization");
-    if (msg != NULL)
-      JS_FreeCString (ctx, msg);
-    JS_FreeValue (ctx, reason);
-    JS_FreeValue (ctx, promise);
-    return FALSE;
-  }
-
-  JS_FreeValue (ctx, promise);
-  return TRUE;
-}
-
 static gchar *
 gum_try_regular_file (const gchar * path)
 {
@@ -730,11 +436,12 @@ gum_resolve_disk_module_path (const gchar * candidate)
 }
 
 static char *
-gum_es_program_normalize_module_name (GumESProgram * self,
-                                      JSContext * ctx,
-                                      const char * base_name,
-                                      const char * name)
+gum_normalize_module_name (JSContext * ctx,
+                           const char * base_name,
+                           const char * name,
+                           void * opaque)
 {
+  GumESProgram * self = opaque;
   char * result;
   const char * base_dir_end;
   guint base_dir_length;
@@ -876,31 +583,4 @@ gum_es_asset_unref (GumESAsset * asset)
 
   g_free ((gchar *) asset->name);
   g_slice_free (GumESAsset, asset);
-}
-
-static GError *
-gum_capture_parse_error (JSContext * ctx,
-                         const gchar * filename)
-{
-  GError * error;
-  JSValue exception_val, message_val, line_val;
-  const char * message;
-  uint32_t line;
-
-  exception_val = JS_GetException (ctx);
-  message_val = JS_GetPropertyStr (ctx, exception_val, "message");
-  line_val = JS_GetPropertyStr (ctx, exception_val, "lineNumber");
-
-  message = JS_ToCString (ctx, message_val);
-  JS_ToUint32 (ctx, &line, line_val);
-
-  error = g_error_new (GUM_ERROR, GUM_ERROR_FAILED,
-      "Could not parse '%s' line %u: %s", filename, line, message);
-
-  JS_FreeCString (ctx, message);
-  JS_FreeValue (ctx, line_val);
-  JS_FreeValue (ctx, message_val);
-
-  JS_Throw (ctx, exception_val);
-  return error;
 }

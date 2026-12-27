@@ -1532,24 +1532,6 @@ static void test_hardening_regressions(void) {
     g_assert_cmpuint(dv_raw[2], ==, 30);
     g_variant_unref(dv);
 
-    /* P1-11: 📦 package exec + bad package restores module loader cleanly */
-    const char *pkg_main = "import { v } from './dep.js';\nglobalThis.pkgOut = v;";
-    const char *pkg_dep = "export const v = 'PKG_OK';";
-    gchar *pkg_exact = g_strdup_printf(
-        "📦\n%zu /main.js\n%zu /dep.js\n✄\n%s\n✄\n%s",
-        strlen(pkg_main), strlen(pkg_dep), pkg_main, pkg_dep);
-    g_assert_true(gum_quick_vm_exec(vm, pkg_exact, "bundle.pkg", &err));
-    g_free(pkg_exact);
-    g_assert_no_error(err);
-    GVariant *pkg_out = gum_quick_vm_get_global(vm, "pkgOut", &err);
-    g_assert_no_error(err);
-    g_assert_cmpstr(g_variant_get_string(pkg_out, NULL), ==, "PKG_OK");
-    g_variant_unref(pkg_out);
-
-    g_assert_false(gum_quick_vm_exec(vm, "📦\nbroken_package", "bad.pkg", &err));
-    g_assert_nonnull(err);
-    g_clear_error(&err);
-
     /* P1-7: Direct isolated compile from background thread while main VM is live */
     ConcurrentCompileCtx cctx = { .vm = vm, .compile_ok = 0 };
     GThread *ct = g_thread_new("mt-compile", concurrent_compile_worker, &cctx);

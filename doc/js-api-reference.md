@@ -167,7 +167,7 @@ console.log(cli.values, cli.namedPositionals);
 
 - **Shebang (`#!/usr/bin/env gqjs`)**：脚本首行 `#!...` 会自动等长替换为 `//...`，完整保留 1-based 行号与堆栈列偏移（同时支持 `gqjs run`、内核直跑 `./script.js` 与 `gqjs compile`）。
 - **磁盘相对 / 绝对 `import`**：在磁盘脚本中可直接使用静态 `import { foo } from './helper.js'` 或动态 `await import('./helper')`：
-  - 优先查找已通过 `Script.load()` 或 `📦` 包注册的虚拟模块；
+  - 优先查找已通过 `Script.load()` 注册的虚拟模块；
   - 未命中时自动在磁盘按相对/绝对路径解析，依次尝试精确路径、`.js`、`.mjs` 与目录 `/index.js`、`/index.mjs`，并经 `realpath` 规范化确保 ESM 单例语义。
 - **`import.meta`**：所有 ES Module 均自动注入：
   - `import.meta.url: string`（如 `'file:///path/to/app.js'`）
