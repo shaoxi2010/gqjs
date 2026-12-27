@@ -346,6 +346,36 @@
       File.writeAllBytes(badPath, new Uint8Array(c.bytes).buffer);
       T.throws(() => File.readAllText(badPath), c.re);
     }
+
+    /* Procfs 0-st_size file works with chunked File.readBytes / readText */
+    const procFile = new File('/proc/self/cmdline', 'rb');
+    try {
+      const raw = procFile.readBytes();
+      T.ok(raw instanceof ArrayBuffer && raw.byteLength > 0);
+    } finally {
+      procFile.close();
+    }
+
+    /* File.mmap on read-only file produces writable COW ArrayBuffer without altering disk */
+    const roPath = Path.join(workDir, 'ro_mmap.bin');
+    File.writeAllText(roPath, 'ABCD');
+    Fs.chmod(roPath, 0o444);
+    try {
+      const mapped = File.mmap(roPath);
+      const u8 = new Uint8Array(mapped);
+      T.eq(u8.length, 4);
+      u8[0] = 0x5A; /* 'Z' in private COW mapping */
+      T.eq(File.readAllText(roPath), 'ABCD');
+    } finally {
+      Fs.chmod(roPath, 0o644);
+    }
+
+    /* Mode bounds validation & embedded NUL rejection */
+    T.throws(() => Fs.chmod(roPath, -1));
+    T.throws(() => Fs.chmod(roPath, 0o10000));
+    T.throws(() => Fs.chmod(roPath, NaN));
+    T.throws(() => Fs.mkdir(Path.join(workDir, 'badmode'), 0o20000));
+    T.throws(() => new File(roPath + '\0x', 'rb'));
   });
 
   try {

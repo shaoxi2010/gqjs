@@ -449,8 +449,92 @@
       await cli2.close();
       await srv2.close();
 
+      /* 3. Inline tls.ca replaces OS store: matching CA succeeds, mismatched CA rejects */
+      const otherCert = Path.join(workDir, 'other.crt');
+      const otherKey = Path.join(workDir, 'other.key');
+      const gen2 = await Subprocess.exec([
+        'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+        '-keyout', otherKey, '-out', otherCert, '-days', '1',
+        '-subj', '/CN=other',
+      ]);
+      T.eq(gen2.exitCode, 0);
+      const certPem = File.readAllText(certFile);
+      const keyPem = File.readAllText(keyFile);
+      const otherCertPem = File.readAllText(otherCert);
+      const otherKeyPem = File.readAllText(otherKey);
+
+      const acc3 = tlsListener.accept({ timeout: 5000 });
+      const cli3 = await Socket.connect({
+        family: 'ipv4', host: '127.0.0.1', port: tlsListener.port,
+        tls: { ca: certPem, serverName: 'localhost' },
+        timeout: 5000,
+      });
+      const srv3 = await acc3;
+      await cli3.close();
+      await srv3.close();
+
+      const accBad = tlsListener.accept({ timeout: 2000 }).catch(() => null);
+      await T.rejects(() => Socket.connect({
+        family: 'ipv4', host: '127.0.0.1', port: tlsListener.port,
+        tls: { ca: otherCertPem, serverName: 'localhost' },
+        timeout: 5000,
+      }));
+      const badSrv = await accBad;
+      if (badSrv) await badSrv.close();
+
       await tlsListener.close();
+
+      /* 4. Server mTLS with inline ca: accepts valid client cert, rejects wrong CA cert */
+      const mtlsListener = await Socket.listen({
+        family: 'ipv4', host: '127.0.0.1', port: 0,
+        tls: { cert: certPem, key: keyPem, ca: certPem, authMode: 'required' },
+      });
+      const accOk = mtlsListener.accept({ timeout: 5000 });
+      const cliOk = await Socket.connect({
+        family: 'ipv4', host: '127.0.0.1', port: mtlsListener.port,
+        tls: { ca: certPem, cert: certPem, key: keyPem, serverName: 'localhost' },
+        timeout: 5000,
+      });
+      const srvOk = await accOk;
+      await cliOk.close();
+      await srvOk.close();
+
+      const accRej = mtlsListener.accept({ timeout: 2000 }).catch(() => null);
+      await T.rejects(() => Socket.connect({
+        family: 'ipv4', host: '127.0.0.1', port: mtlsListener.port,
+        tls: { ca: certPem, cert: otherCertPem, key: otherKeyPem, serverName: 'localhost' },
+        timeout: 5000,
+      }));
+      const srvRej = await accRej;
+      if (srvRej) await srvRej.close();
+      await mtlsListener.close();
     }
+  });
+
+  T.test('Socket & Stream hardening regressions (no $r, family/null guards, unix anonymous)', async () => {
+    /* Non-object options return rejected Promise instead of throwing synchronously */
+    await T.rejects(() => Socket.listen(null));
+    await T.rejects(() => Socket.connect(null));
+    await T.rejects(() => Socket.bind(null));
+
+    /* host: null rejects promptly without hanging */
+    await T.rejects(() => Socket.connect({ host: null, port: 12345 }));
+
+    /* Family vs address mismatch rejected cleanly */
+    await T.rejects(() => Socket.listen({ family: 'ipv4', host: '::1', port: 0 }));
+    await T.rejects(() => Socket.bind({ family: 'ipv4', host: '::1', port: 0 }));
+
+    /* Unix anonymous listener does not crash or cast to GInetSocketAddress */
+    const anon = await Socket.listen({ family: 'unix', type: 'anonymous' });
+    T.ok(!Object.getOwnPropertyNames(anon).includes('$r'));
+    await anon.close();
+
+    /* UnixInputStream / UnixOutputStream fd >= 0 guard and optional null options */
+    T.throws(() => new UnixInputStream(-1));
+    T.throws(() => new UnixOutputStream(-1));
+    T.throws(() => new UnixInputStream(NaN));
+    const stdinWrap = new UnixInputStream(0, null);
+    T.ok(!Object.getOwnPropertyNames(stdinWrap).includes('$r'));
   });
 
   try {

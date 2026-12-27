@@ -324,7 +324,103 @@ def main():
     r = run_gqjs("eval", "const re = /['\"]/; export const ok = re.test(\"'\"); console.log('RE_ESM', ok);")
     assert r.returncode == 0 and r.stdout.strip() == "RE_ESM true", (r.stdout, r.stderr)
 
-    print("PASS [test_cli] 21/21 CLI end-to-end tests")
+    # 22. Throwing / rejecting Symbol and null-prototype objects exits non-zero (never exits 0)
+    r = run_gqjs("eval", "throw Symbol('sym_boom');")
+    assert r.returncode == 1 and "Symbol(sym_boom)" in r.stderr, (r.returncode, r.stderr)
+    r = run_gqjs("eval", "Promise.reject(Symbol('async_sym'));")
+    assert r.returncode == 1 and "Symbol(async_sym)" in r.stderr, (r.returncode, r.stderr)
+    r = run_gqjs("eval", "Promise.reject(Object.create(null));")
+    assert r.returncode == 1 and r.stderr.strip() != "", (r.returncode, r.stderr)
+    r = run_gqjs("eval", "throw Object.create(null);")
+    assert r.returncode == 1 and r.stderr.strip() != "", (r.returncode, r.stderr)
+
+    # 23. Top-level await auto-detection, single-report ESM throw, caught dynamic import throw
+    r = run_gqjs("eval", 'const out = await Subprocess.exec(["/bin/echo", "TLA_CLI_OK"]); console.log(out.stdout.trim());')
+    assert r.returncode == 0 and r.stdout.strip() == "TLA_CLI_OK", (r.returncode, r.stdout, r.stderr)
+    r = run_gqjs("eval", 'export const x = 1; throw new Error("ESM_ONCE");')
+    assert r.returncode == 1 and r.stderr.count("ESM_ONCE") == 1, (r.returncode, r.stderr)
+
+    with tempfile.TemporaryDirectory(prefix="gqjs_esm_bc_") as td:
+        dep = os.path.join(td, "dep.js")
+        entry = os.path.join(td, "entry.js")
+        out_qjs = os.path.join(td, "entry.qjs")
+        throw_mod = os.path.join(td, "throw_mod.js")
+        with open(dep, "w", encoding="utf-8") as f:
+            f.write("export const answer = 88;\n")
+        with open(entry, "w", encoding="utf-8") as f:
+            f.write(
+                'import { answer } from "./dep.js";\n'
+                "await sleep(10);\n"
+                'console.log("ESM_BC", answer, import.meta.dirname);\n'
+            )
+        with open(throw_mod, "w", encoding="utf-8") as f:
+            f.write('throw new Error("IMP_THROW");\n')
+
+        r = run_gqjs("compile", entry, "-o", out_qjs)
+        assert r.returncode == 0, r.stderr
+        r = subprocess.run([GQJS, "run", out_qjs], cwd="/tmp", capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0 and r.stdout.strip() == f"ESM_BC 88 {os.path.realpath(td)}", (r.returncode, r.stdout, r.stderr)
+
+        r = run_gqjs("eval", f'(async () => {{ try {{ await import({throw_mod!r}); }} catch (e) {{ console.log("CAUGHT", e.message); }} }})();')
+        assert r.returncode == 0 and r.stdout.strip() == "CAUGHT IMP_THROW" and r.stderr == "", (r.returncode, r.stdout, r.stderr)
+
+    # 24. Bare `gumqjs/cli.js` import & path traversal rejection
+    r = run_gqjs("eval", 'import { Cli } from "gumqjs/cli.js"; console.log(typeof Cli.parse);')
+    assert r.returncode == 0 and r.stdout.strip() == "function", (r.returncode, r.stdout, r.stderr)
+    r = run_gqjs("eval", 'import "gumqjs/../README.md";')
+    assert r.returncode != 0
+
+    # 25. Node.js-style SIGTERM coordination: yields to Process.onSignal, resumes default once cancelled
+    proc_grace = subprocess.Popen(
+        [
+            GQJS,
+            "eval",
+            'Process.onSignal("SIGTERM", () => {'
+            '  console.log("GRACE_START");'
+            '  setTimeout(() => { console.log("GRACE_DONE"); Process.exit(0); }, 30);'
+            '  return false;'
+            '});'
+            'console.log("GRACE_READY");',
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc_grace.stdout.readline().strip() == "GRACE_READY"
+        proc_grace.send_signal(signal.SIGTERM)
+        out, err = proc_grace.communicate(timeout=5)
+        assert proc_grace.returncode == 0 and "GRACE_START" in out and "GRACE_DONE" in out, (proc_grace.returncode, out, err)
+    finally:
+        if proc_grace.poll() is None:
+            proc_grace.kill()
+            proc_grace.wait()
+
+    proc_second = subprocess.Popen(
+        [
+            GQJS,
+            "eval",
+            'setInterval(() => {}, 100);'
+            'Process.onSignal("SIGTERM", () => { console.log("ONE_SHOT"); return false; });'
+            'console.log("SECOND_READY");',
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc_second.stdout.readline().strip() == "SECOND_READY"
+        proc_second.send_signal(signal.SIGTERM)
+        assert proc_second.stdout.readline().strip() == "ONE_SHOT"
+        proc_second.send_signal(signal.SIGTERM)
+        out, err = proc_second.communicate(timeout=5)
+        assert proc_second.returncode == 0, (proc_second.returncode, out, err)
+    finally:
+        if proc_second.poll() is None:
+            proc_second.kill()
+            proc_second.wait()
+
+    print("PASS [test_cli] 25/25 CLI end-to-end tests")
 
 
 if __name__ == "__main__":

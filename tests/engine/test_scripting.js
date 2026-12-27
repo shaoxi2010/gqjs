@@ -329,5 +329,54 @@ import { Cli } from '../../js/cli.js';
     }
   });
 
+  T.test('Cli.parse hardening & bare gumqjs/cli.js specifier', async () => {
+    const bareMod = await import('gumqjs/cli.js');
+    T.eq(typeof bareMod.Cli.parse, 'function');
+
+    /* Null spec defaults cleanly to empty spec; non-object spec throws TypeError */
+    T.deepEq(Cli.parse(null, []).positionals, []);
+    T.ok(T.throws(() => Cli.parse(42, [])) instanceof TypeError);
+
+    /* Duplicate short flags rejected */
+    T.throws(() => Cli.parse({
+      exitOnError: false,
+      options: {
+        alpha: { short: 'a', type: 'boolean' },
+        also: { short: 'a', type: 'boolean' },
+      },
+    }, []));
+
+    /* `--` passthrough with non-variadic positionals under strict: true */
+    const p1 = Cli.parse({
+      exitOnError: false,
+      strict: true,
+      positionals: [{ name: 'target', required: true }],
+    }, ['file.txt', '--', '--extra', 'arg']);
+    T.eq(p1.namedPositionals.target, 'file.txt');
+    T.deepEq(p1.rest, ['--extra', 'arg']);
+
+    /* Short boolean explicit false (-v=false) */
+    const p2 = Cli.parse({
+      exitOnError: false,
+      options: { verbose: { short: 'v', type: 'boolean', default: true } },
+    }, ['-v=false']);
+    T.eq(p2.values.verbose, false);
+
+    /* Unknown option in strict: false must not block subcommand dispatch */
+    const p3 = Cli.parse({
+      exitOnError: false,
+      strict: false,
+      commands: { build: { description: 'build target' } },
+    }, ['--unknown', 'build']);
+    T.eq(p3.command, 'build');
+
+    /* Variadic positional default array preserved when omitted */
+    const p4 = Cli.parse({
+      exitOnError: false,
+      positionals: [{ name: 'files', multiple: true, default: ['a.txt', 'b.txt'] }],
+    }, []);
+    T.deepEq(p4.namedPositionals.files, ['a.txt', 'b.txt']);
+  });
+
   await T.run('test_scripting');
 })();

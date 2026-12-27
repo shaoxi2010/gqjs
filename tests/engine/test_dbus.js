@@ -295,6 +295,13 @@
             <arg name="ms" type="i" direction="in"/>
             <arg name="out" type="i" direction="out"/>
           </method>
+          <method name="EchoStruct">
+            <arg name="pair" type="(su)" direction="in"/>
+            <arg name="out" type="(su)" direction="out"/>
+          </method>
+          <method name="ThrowBadSurrogate">
+            <arg name="out" type="s" direction="out"/>
+          </method>
         </interface>
       </node>
     `;
@@ -314,6 +321,8 @@
         await sleep(ms);
         return ms;
       },
+      EchoStruct: pair => pair,
+      ThrowBadSurrogate: () => { throw new Error('bad\uD800surrogate\x00tail'); },
     });
     try {
       const arrOut = await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg',
@@ -392,6 +401,22 @@
       T.ok(callTimeout instanceof Error && callTimeout.name === 'TimeoutError');
       /* Connection remains usable after single-call timeout */
       T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'SlowEcho', 'i', [5], { timeout: 2000 }), 5);
+
+      /* Single-struct signature '(su)' works directly without manual outer parens */
+      const stOut = await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg',
+        'EchoStruct', '(su)', [['item', 42]]);
+      T.deepEq(stOut, ['item', 42]);
+
+      /* Exported method throwing lone surrogate / NUL produces sanitized D-Bus error */
+      await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg',
+        'ThrowBadSurrogate'), /bad/);
+
+      /* exportObject pre-validates XML interface/method names & signatures */
+      T.throws(() => conn.exportObject('/com/gqjs/BadXml',
+        '<node><interface name="bad iface"><method name="M"/></interface></node>', {}));
+      T.throws(() => conn.exportObject('/com/gqjs/BadSig',
+        '<node><interface name="com.gqjs.BadSig"><method name="M"><arg type="not_a_sig" direction="in"/></method></interface></node>', {}));
+      T.eq(conn.unownName(999999), false);
     } finally {
       conn.unexportObject(regId);
       conn.unownName(regNameId);

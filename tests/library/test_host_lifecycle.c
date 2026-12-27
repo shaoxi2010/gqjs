@@ -11,6 +11,7 @@
 #include <gumquick.h>
 #include <glib/gstdio.h>
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -1525,6 +1526,23 @@ static JSValue dyn_version_fn(GumQuickCall *call, gpointer user_data) {
     return JS_NewInt32(call->ctx, GPOINTER_TO_INT(user_data));
 }
 
+typedef struct {
+    gboolean called;
+    gboolean got_error;
+    gboolean destroyed;
+} AbandonedCallState;
+
+static void on_abandoned_call_ready(GVariant *res, const GError *err, gpointer ud) {
+    AbandonedCallState *st = ud;
+    st->called = TRUE;
+    st->got_error = (res == NULL && err != NULL);
+}
+
+static void on_abandoned_call_destroy(gpointer ud) {
+    AbandonedCallState *st = ud;
+    st->destroyed = TRUE;
+}
+
 static void test_hardening_regressions(void) {
     GError *err = NULL;
     SensorBinding b = { 0 };
@@ -1702,6 +1720,82 @@ static void test_hardening_regressions(void) {
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(mod_cnt), >=, 10000);
     g_variant_unref(mod_cnt);
+
+    /* Script.pin() must NOT deadlock close() and Process.exit(0) must still exit cleanly */
+    g_assert_true(gum_quick_vm_exec(rev_vm,
+        "Script.pin(); setTimeout(() => Process.exit(17), 10);",
+        "pinned_exit.js", &err));
+    g_assert_no_error(err);
+    gum_quick_vm_run(rev_vm, TRUE);
+    {
+        gboolean exited = FALSE;
+        gint code = gum_quick_vm_get_exit_code(rev_vm, &exited);
+        g_assert_true(exited);
+        g_assert_cmpint(code, ==, 17);
+    }
+
+    /* gum_quick_vm_has_signal_handler tracks Process.onSignal registration and cancellation */
+    {
+        GumQuickVm *sig_vm = gum_quick_vm_new(NULL, &err);
+        g_assert_no_error(err);
+        guint dispatches = 99;
+        g_assert_false(gum_quick_vm_has_signal_handler(sig_vm, SIGUSR1, &dispatches));
+        g_assert_cmpuint(dispatches, ==, 0);
+        g_assert_true(gum_quick_vm_exec(sig_vm,
+            "globalThis.__sw = Process.onSignal('SIGUSR1', () => {});",
+            "sig.js", &err));
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_has_signal_handler(sig_vm, SIGUSR1, &dispatches));
+        g_assert_true(gum_quick_vm_exec(sig_vm, "globalThis.__sw.cancel();", "sig2.js", &err));
+        g_assert_no_error(err);
+        g_assert_false(gum_quick_vm_has_signal_handler(sig_vm, SIGUSR1, NULL));
+        /* Also verify Script.pin() still closes cleanly without deadlock */
+        g_assert_true(gum_quick_vm_exec(sig_vm, "Script.pin();", "pin.js", &err));
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_has_pending_activity(sig_vm));
+        gum_quick_vm_close(sig_vm);
+    }
+
+    /* Abandoned Promise in gum_quick_vm_call_async must notify callback with error on GC/close */
+    {
+        GMainContext *ab_ctx = g_main_context_new();
+        GumQuickVm *ab_vm = gum_quick_vm_new(ab_ctx, &err);
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_exec(ab_vm,
+            "globalThis.neverSettle = () => new Promise(() => {});",
+            "abandoned.js", &err));
+        g_assert_no_error(err);
+
+        AbandonedCallState st_gc = { 0 };
+        g_main_context_push_thread_default(ab_ctx);
+        gum_quick_vm_call_async(ab_vm, "neverSettle", NULL,
+            on_abandoned_call_ready, &st_gc, on_abandoned_call_destroy);
+        /* Trigger GC while VM is still live: abandoned Promise finalizes and notifies error. */
+        g_assert_true(gum_quick_vm_exec(ab_vm, "gc();", "gc_ab.js", &err));
+        g_assert_no_error(err);
+        while (g_main_context_iteration(ab_ctx, FALSE)) {}
+        g_assert_true(st_gc.called);
+        g_assert_true(st_gc.got_error);
+        g_assert_true(st_gc.destroyed);
+
+        /* Also test Promise held alive until VM close(). */
+        g_assert_true(gum_quick_vm_exec(ab_vm,
+            "globalThis.pinnedNever = new Promise(() => {});"
+            "globalThis.getPinnedNever = () => globalThis.pinnedNever;",
+            "abandoned2.js", &err));
+        g_assert_no_error(err);
+        AbandonedCallState st_close = { 0 };
+        gum_quick_vm_call_async(ab_vm, "getPinnedNever", NULL,
+            on_abandoned_call_ready, &st_close, on_abandoned_call_destroy);
+        gum_quick_vm_close(ab_vm);
+        while (g_main_context_iteration(ab_ctx, FALSE)) {}
+        g_main_context_pop_thread_default(ab_ctx);
+        g_assert_true(st_close.called);
+        g_assert_true(st_close.got_error);
+        g_assert_true(st_close.destroyed);
+
+        g_main_context_unref(ab_ctx);
+    }
 
     gum_quick_vm_close(rev_vm);
 }

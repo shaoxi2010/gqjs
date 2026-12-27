@@ -175,6 +175,27 @@
     const vdb2 = SqliteDatabase.openInline(b64After);
     T.eq(vdb2.prepare('SELECT COUNT(*) FROM items').step()[0], 3);
     vdb2.close();
+
+    /* Statement after db.close() throws cleanly; db GC while stmt lives stays valid */
+    const d1 = SqliteDatabase.open(':memory:');
+    d1.exec('CREATE TABLE t (s TEXT)');
+    const ins1 = d1.prepare('INSERT INTO t VALUES (?)');
+    ins1.bindText(1, 'a\0b');
+    ins1.step();
+    const sel1 = d1.prepare('SELECT s FROM t');
+    T.eq(sel1.step()[0], 'a\0b');
+    sel1.reset();
+    d1.close();
+    T.throws(() => sel1.step(), /closed/i);
+
+    let liveStmt;
+    {
+      const d2 = SqliteDatabase.open(':memory:');
+      d2.exec('CREATE TABLE t2 (x INT); INSERT INTO t2 VALUES (99);');
+      liveStmt = d2.prepare('SELECT x FROM t2');
+    }
+    gc();
+    T.eq(liveStmt.step()[0], 99);
   });
 
   await T.run('test_sqlite');

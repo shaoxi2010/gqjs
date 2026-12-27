@@ -304,6 +304,21 @@
     cyclic.children.push(cyclic);
     T.throws(() => Xml.stringify(cyclic, { maxDepth: 8 }), /depth/i);
     T.throws(() => Xml.textOf(cyclic), /depth/i);
+
+    /* Sparse array length cap, parseStream single-root & duplicate-attr checks, C0 control rejection & textOf maxDepth */
+    const sparse = [];
+    sparse.length = 0x7fffffff;
+    T.throws(() => Xml.stringify({ name: 'r', children: sparse }), /maximum length/i);
+    T.throws(() => Xml.find({ name: 'r', children: sparse }, 'a'), /maximum length/i);
+    T.throws(() => Xml.findAll({ name: 'r', children: sparse }), /maximum length/i);
+
+    T.throws(() => Xml.parseStream('<!-- comment only -->', {}));
+    T.throws(() => Xml.parseStream('<a/><b/>', {}));
+    T.throws(() => Xml.parseStream('<a k="1" k="2"/>', {}));
+
+    T.throws(() => Xml.stringify({ name: 'a', children: ['bad\x01ctrl'] }));
+    T.throws(() => Xml.stringify({ name: 'a', attributes: { k: 'bad\x08ctrl' } }));
+    T.throws(() => Xml.textOf({ name: 'a', children: [{ name: 'b', children: [{ name: 'c', children: ['x'] }] }] }, { maxDepth: 2 }), /depth/i);
   });
 
   await T.run('test_xml');

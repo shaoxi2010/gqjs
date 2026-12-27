@@ -99,6 +99,16 @@
     T.eq(modB.tripled, 126);
 
     await T.rejects(() => Script.load('/es_rt/bad.js', 'export const = ;'));
+
+    /* Relative Script.load populates import.meta and returns namespace directly */
+    const relMod = await Script.load('./rel_virtual_es.js',
+      'export const url = import.meta.url; export const val = 73;');
+    T.eq(relMod.val, 73);
+    T.ok(relMod.url.endsWith('/rel_virtual_es.js'));
+
+    /* Caught runtime throw in Script.load must not leak a phantom unhandled rejection */
+    await T.rejects(() => Script.load('/es_rt/runtime_boom.js',
+      'throw new Error("RT_MOD_BOOM");'), /RT_MOD_BOOM/);
   });
 
   T.test('Timers: setTimeout, clearTimeout, setImmediate, clearImmediate, setInterval', async () => {

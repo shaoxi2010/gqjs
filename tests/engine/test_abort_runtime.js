@@ -228,6 +228,65 @@
     console.timeLog('bench', 'mid');
     console.timeEnd('bench');
     console.assert(true, 'should not log');
+
+    /* Hostile objects / brand-spoofed prototypes / throwing Proxy traps must not throw */
+    const nullProto = Object.create(null);
+    nullProto.x = 1;
+    const fakeDate = Object.create(Date.prototype);
+    const fakeMap = Object.create(Map.prototype);
+    const fakeSet = Object.create(Set.prototype);
+    const fakeAb = Object.create(ArrayBuffer.prototype);
+    const hostileProxy = new Proxy({}, {
+      ownKeys() { throw new Error('no keys'); },
+    });
+    const hostileArr = [1];
+    Object.defineProperty(hostileArr, 0, { get() { throw new Error('bad elem'); } });
+    console.debug(nullProto, fakeDate, fakeMap, fakeSet, fakeAb, hostileProxy, hostileArr);
+    console.table([nullProto, hostileProxy]);
+  });
+
+  T.test('AbortSignal.any GC retention, listener isolation & timer delay normalization', async () => {
+    /* Dependent signal with active listener must survive GC until source aborts */
+    const ac = new AbortController();
+    let fired = null;
+    {
+      const anySig = AbortSignal.any([ac.signal]);
+      anySig.addEventListener('abort', () => { fired = anySig.reason; });
+    }
+    gc();
+    ac.abort('gc-survived');
+    T.eq(fired, 'gc-survived');
+
+    /* Live listener removal & throwing listener isolation */
+    const ac2 = new AbortController();
+    const order = [];
+    const l2 = () => order.push('l2');
+    ac2.signal.addEventListener('abort', () => {
+      order.push('l1');
+      ac2.signal.removeEventListener('abort', l2);
+    });
+    ac2.signal.addEventListener('abort', l2);
+    ac2.signal.addEventListener('abort', () => order.push('l3'));
+    ac2.abort('live');
+    T.deepEq(order, ['l1', 'l3']);
+
+    /* Timer callback validation & Node.js delay normalization (NaN / negative -> 0) */
+    T.ok(T.throws(() => setTimeout('not-a-fn', 10)) instanceof TypeError);
+    T.ok(T.throws(() => setInterval(123, 10)) instanceof TypeError);
+    const ran = await new Promise(resolve => setTimeout(() => resolve('ok'), NaN));
+    T.eq(ran, 'ok');
+    const negRan = await new Promise(resolve => setTimeout(() => resolve('neg'), -50));
+    T.eq(negRan, 'neg');
+    let ivCount = 0;
+    await new Promise(resolve => {
+      const id = setInterval(() => {
+        if (++ivCount >= 2) {
+          clearInterval(id);
+          resolve();
+        }
+      }, 0);
+    });
+    T.eq(ivCount, 2);
   });
 
   try {

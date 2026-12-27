@@ -191,5 +191,40 @@
     T.ok(code !== 0);
   });
 
+  T.test('Subprocess GC safety with live stdio stream & option validation', async () => {
+    /* Dropping Subprocess wrapper while stdout stream is held must NOT kill the child */
+    let outStream;
+    {
+      const child = Subprocess.spawn(['sh', '-c', 'sleep 0.05; printf "STILL_ALIVE"'], { stdout: 'pipe' });
+      outStream = child.stdout;
+    }
+    gc();
+    const dec = new TextDecoder();
+    let out = '';
+    while (true) {
+      const chunk = await outStream.read(256);
+      if (chunk.byteLength === 0) break;
+      out += dec.decode(chunk, { stream: true });
+    }
+    out += dec.decode();
+    T.eq(out, 'STILL_ALIVE');
+    await outStream.close();
+
+    /* Reject embedded NUL in cwd/env, non-plain-object env, and out-of-range signals */
+    T.throws(() => Subprocess.spawn(['true'], { cwd: '/tmp\0bad' }));
+    T.throws(() => Subprocess.spawn(['true'], { env: () => {} }));
+    T.throws(() => Subprocess.spawn(['true'], { env: { 'BAD\0KEY': '1' } }));
+    T.throws(() => Subprocess.spawn(['true'], { env: { OK_KEY: 'bad\0val' } }));
+
+    const p2 = Subprocess.spawn(['sleep', '10']);
+    try {
+      T.throws(() => p2.sendSignal(999999));
+      T.throws(() => p2.sendSignal(0));
+    } finally {
+      p2.forceExit();
+      await p2.wait({ timeout: 2000 });
+    }
+  });
+
   await T.run('test_subprocess');
 })();

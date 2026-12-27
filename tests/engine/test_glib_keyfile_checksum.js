@@ -315,6 +315,36 @@
 
     const h = new Checksum('sha256');
     T.throws(() => h.update());
+
+    /* Strict RFC 4648 Base64.decode & TextEncoder.encodeInto(undefined, dst) */
+    T.eq(new TextDecoder().decode(Base64.decode(' YW Jj \n')), 'abc');
+    T.throws(() => Base64.decode('!!!!'));
+    T.throws(() => Base64.decode('a'));
+    T.throws(() => Base64.decode('A=AA'));
+    T.throws(() => Base64.decode('YWJj==='));
+    const encBuf = new Uint8Array(16);
+    const encRes = new TextEncoder().encodeInto(undefined, encBuf);
+    T.eq(encRes.read, 0);
+    T.eq(encRes.written, 0);
+
+    /* KeyFile invalid group/key pre-validation, INVALID_VALUE not swallowed by default, strict int32 list */
+    const kf2 = new KeyFile().loadFromData('[g]\nbadint=not-a-number\n');
+    T.throws(() => kf2.getInteger('g', 'badint', 42));
+    T.eq(kf2.getInteger('g', 'missing', 42), 42);
+    T.throws(() => kf2.setString('', 'k', 'v'));
+    T.throws(() => kf2.setString('a]b', 'k', 'v'));
+    T.throws(() => kf2.setString('g', '', 'v'));
+    T.throws(() => kf2.setString('g', 'bad=key', 'v'));
+    T.throws(() => kf2.setIntegerList('g', 'nums', [NaN]));
+    T.throws(() => kf2.setIntegerList('g', 'nums', [1.5]));
+    T.throws(() => kf2.setIntegerList('g', 'nums', [2147483648]));
+
+    /* Strict Path / Process argument validation */
+    T.ok(T.throws(() => Path.join(null)) instanceof TypeError);
+    T.throws(() => Path.join('a\0b', 'c'));
+    T.throws(() => Process.isTty(NaN));
+    T.throws(() => Process.isTty(1.5));
+    T.throws(() => Process.setenv('K\0', 'v'));
   });
 
   await T.run('test_glib_keyfile_checksum');
