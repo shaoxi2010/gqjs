@@ -221,7 +221,7 @@
     const cyclic = { a: 1, arr: [1, 2, new Uint8Array([3, 4])] };
     cyclic.self = cyclic;
     Object.defineProperty(cyclic, 'boom', { enumerable: true, get() { throw new Error('boom'); } });
-    console.debug('obj:', cyclic, new Map([['x', 1]]), new Set([1, 2]), ptr('0x1234'), int64(42));
+    console.debug('obj:', cyclic, new Map([['x', 1]]), new Set([1, 2]), 42n);
     console.dir({ ok: true });
     console.table([{ k: 'a', v: 1 }, { k: 'b', v: 2 }]);
     console.time('bench');

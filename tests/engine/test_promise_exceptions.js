@@ -1,4 +1,4 @@
-/* Comprehensive Promise + GLib MainLoop + Exceptions + SourceMap + Console test suite */
+/* Comprehensive Promise + GLib MainLoop + Exceptions + Console test suite */
 
 (async () => {
   const testDir = Process.getenv('GQJS_TEST_DIR') || 'tests/engine';
@@ -189,26 +189,17 @@
     );
   });
 
-  T.test('Error.stack CallSite[], captureStackTrace, stackTraceLimit & end-to-end Script.registerSourceMap', () => {
-    /* Register real SourceMap for a dynamically evaluated file and verify Error.prepareStackTrace remaps it */
-    const smJson = JSON.stringify({
-      version: 3,
-      sources: ['src/hmi_controller.ts'],
-      names: [],
-      mappings: 'AAyCK' // gen line 1, col 0 -> original.ts line 42, col 5
-    });
-    Script.registerSourceMap('/gen/hmi_bundle.js', smJson);
-
-    let mappedErr = null;
+  T.test('Error.stack CallSite[], captureStackTrace & stackTraceLimit', () => {
+    let evalErr = null;
     try {
-      Script.evaluate('/gen/hmi_bundle.js', 'throw new Error("MAPPED_FAIL");');
+      Script.evaluate('/gen/hmi_bundle.js', 'throw new Error("STACK_FAIL");');
     } catch (e) {
-      mappedErr = e;
+      evalErr = e;
     }
-    T.ok(mappedErr !== null);
-    T.match(mappedErr.stack, /src\/hmi_controller\.ts:42:/);
-    T.eq(mappedErr.fileName, 'src/hmi_controller.ts');
-    T.eq(mappedErr.lineNumber, 42);
+    T.ok(evalErr !== null);
+    T.match(evalErr.stack, /\/gen\/hmi_bundle\.js:1:/);
+    T.eq(evalErr.fileName, '/gen/hmi_bundle.js');
+    T.eq(evalErr.lineNumber, 1);
 
     /* captureStackTrace hides helper frame */
     const custom = {};
@@ -247,7 +238,7 @@
     console.count('ctr');
     console.count('ctr');
     console.countReset('ctr');
-    /* ArrayBuffer argument formats via hexdump */
+    /* ArrayBuffer argument formats cleanly */
     console.debug(new Uint8Array([0xde, 0xad, 0xbe, 0xef]).buffer);
   });
 

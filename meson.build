@@ -14,7 +14,6 @@ glib_dep = dependency('glib-2.0', version: '>=2.66')
 gobject_dep = dependency('gobject-2.0', version: '>=2.66')
 gio_dep = dependency('gio-2.0', version: '>=2.66')
 gio_unix_dep = dependency('gio-unix-2.0', version: '>=2.66')
-ffi_dep = dependency('libffi')
 sqlite_dep = dependency('sqlite3', required: false)
 threads_dep = dependency('threads')
 dl_dep = cc.find_library('dl', required: false)
@@ -112,7 +111,6 @@ gumqjs_runtime_sources = files(
   'gumqjs/runtime/cli.js',
   'gumqjs/runtime/error-handler.js',
   'gumqjs/runtime/console.js',
-  'gumqjs/runtime/hexdump.js',
 )
 
 gumqjs_runtime = custom_target('gumqjs-runtime',
@@ -170,8 +168,6 @@ gumqjs_core_sources = files(
   'gumqjs/core/gumqjsvm.c',
   'gumqjs/core/gumscriptscheduler.c',
   'gumqjs/core/gumscripttask.c',
-  'gumqjs/core/gumsourcemap.c',
-  'gumqjs/core/gumffi.c',
   'gumqjs/core/gumquickvalue.c',
   'gumqjs/core/gumquickvariant.c',
   'gumqjs/core/gumquickobject.c',
@@ -205,11 +201,6 @@ bindings_dbus_sources = files(
   'bindings/dbus/gumquickdbus.c',
 )
 
-bindings_native_sources = files(
-  'bindings/native/gumquickmemory.c',
-  'bindings/native/gumquickmodule.c',
-)
-
 bindings_storage_sources = []
 if sqlite_dep.found()
   bindings_storage_sources = files(
@@ -223,7 +214,6 @@ gumqjs_sources = [
   bindings_glib_sources,
   bindings_io_sources,
   bindings_dbus_sources,
-  bindings_native_sources,
   bindings_storage_sources,
   gumqjs_runtime,
 ]
@@ -236,7 +226,6 @@ gumqjs_inc = include_directories(
   'bindings/io',
   'bindings/dbus',
   'bindings/storage',
-  'bindings/native',
 )
 
 gumqjs_deps = [
@@ -244,7 +233,6 @@ gumqjs_deps = [
   gobject_dep,
   gio_dep,
   gio_unix_dep,
-  ffi_dep,
   sqlite_dep,
   threads_dep,
   dl_dep,
@@ -281,7 +269,6 @@ gqjs_cli = executable('gqjs',
   ],
   link_args: gumqjs_link_args,
   dependencies: [gumqjs_dep, gio_unix_dep],
-  export_dynamic: true,
   install: true,
 )
 
@@ -300,7 +287,7 @@ install_headers(
 pkg = import('pkgconfig')
 pkg.generate(gumqjs_lib,
   name: 'gumqjs',
-  description: 'Lightweight QuickJS-NG + GLib/GIO scripting runtime with native FFI',
+  description: 'Lightweight QuickJS-NG + GLib/GIO embedded JavaScript runtime',
   subdirs: 'gumqjs',
   requires: ['glib-2.0', 'gobject-2.0', 'gio-2.0'],
 )
@@ -359,20 +346,14 @@ if get_option('build_tests')
   )
   test('host_lifecycle', test_host_lifecycle, suite: 'library')
 
-  test_host_ffi = executable('test_host_ffi_interop',
-    'tests/library/test_host_ffi_interop.c',
+  test_host_interop = executable('test_host_interop',
+    'tests/library/test_host_interop.c',
     c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
     dependencies: [gumqjs_dep],
-    export_dynamic: true,
   )
-  test('host_ffi_interop', test_host_ffi, suite: 'library')
+  test('host_interop', test_host_interop, suite: 'library')
 
   # ── Part 3: Runnable examples verification (examples/) ──────────────────────
-  demo_hal_lib = shared_library('demo_hal',
-    'examples/02_custom_hal.c',
-    install: false,
-  )
-
   example_embed_host_class = executable('example_embed_host_class',
     'examples/03_embed_host_class.c',
     c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
@@ -394,15 +375,6 @@ if get_option('build_tests')
     install: false,
   )
 
-  test('example_ffi_system_clib', gqjs_cli,
-    args: ['run', meson.current_source_dir() / 'examples/01_ffi_system_clib.js'],
-    suite: 'examples',
-  )
-  test('example_ffi_custom_hal', gqjs_cli,
-    args: ['run', meson.current_source_dir() / 'examples/02_ffi_custom_hal.js'],
-    env: {'GQJS_DEMO_HAL_SO': demo_hal_lib.full_path()},
-    suite: 'examples',
-  )
   test('example_embed_host_class', example_embed_host_class, suite: 'examples')
   test('example_embed_multithread', example_embed_multithread, suite: 'examples')
   test('example_linux_agent', gqjs_cli,

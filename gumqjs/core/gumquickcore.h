@@ -13,12 +13,10 @@
 #include "gumqjsbackend-priv.h"
 #include "gumqjsvm.h"
 
-#include <ffi.h>
-
 #define GUM_QUICK_CORE_ATOM(core, name) \
     core->G_PASTE (atom_for_, name)
 
-#define GUM_QUICK_SCOPE_INIT(core) { core, NULL, }
+#define GUM_QUICK_SCOPE_INIT(core) { core, }
 
 /* Per-turn microtask + nextTick cap before yielding back to GMainContext. */
 #define GUM_QUICK_MAX_JOBS_PER_TURN 10000
@@ -27,18 +25,10 @@ G_BEGIN_DECLS
 
 typedef struct _GumQuickCore GumQuickCore;
 typedef struct _GumQuickScope GumQuickScope;
-typedef struct _GumQuickWeakRef GumQuickWeakRef;
 
 typedef struct _GumQuickScheduledCallback GumQuickScheduledCallback;
 typedef struct _GumQuickExceptionSink GumQuickExceptionSink;
 
-typedef struct _GumQuickInt64 GumQuickInt64;
-typedef struct _GumQuickUInt64 GumQuickUInt64;
-typedef struct _GumQuickNativePointer GumQuickNativePointer;
-typedef struct _GumQuickNativeResource GumQuickNativeResource;
-typedef struct _GumQuickNativeCallback GumQuickNativeCallback;
-
-typedef void (* GumQuickWeakNotify) (gpointer data);
 typedef void (* GumQuickFlushNotify) (gpointer data);
 typedef void (* GumQuickLogEmitter) (GumQjsLogLevel level, const gchar * text,
     gpointer user_data);
@@ -61,23 +51,14 @@ struct _GumQuickCore
 
   GRecMutex * mutex;
   guint usage_count;
-  guint mutex_depth;
+  guint user_pin_count;
+  guint scope_depth;
   GumQuickFlushNotify flush_notify;
   gpointer flush_data;
   GDestroyNotify flush_data_destroy;
 
   GumQuickExceptionSink * unhandled_exception_sink;
   GHashTable * unhandled_rejections;
-
-  GHashTable * weak_callbacks;
-  guint next_weak_callback_id;
-  JSValue weak_objects;
-  JSValue weak_map_ctor;
-  JSValue weak_map_get_method;
-  JSValue weak_map_set_method;
-  JSValue weak_map_delete_method;
-  GQueue pending_weak_refs;
-  GSource * pending_weak_source;
 
   GHashTable * scheduled_callbacks;
   guint next_callback_id;
@@ -89,36 +70,20 @@ struct _GumQuickCore
   GHashTable * subclasses;
 
   JSClassID cancellable_class;
-  JSClassID weak_ref_class;
-  JSClassID int64_class;
-  JSClassID uint64_class;
-  JSClassID native_pointer_class;
-  JSValue native_pointer_proto;
-  JSClassID native_resource_class;
-  JSClassID native_function_class;
-  JSClassID system_function_class;
-  JSClassID native_callback_class;
-  JSClassID callback_context_class;
-  JSClassID source_map_class;
-  JSValue source_map_ctor;
+  JSClassID object_finalizer_class;
 
 #define GUM_DECLARE_ATOM(id) \
     JSAtom G_PASTE (atom_for_, id)
 
-  GUM_DECLARE_ATOM (abi);
   GUM_DECLARE_ATOM (autoClose);
   GUM_DECLARE_ATOM (cachedInput);
   GUM_DECLARE_ATOM (cachedOutput);
-  GUM_DECLARE_ATOM (handle);
   GUM_DECLARE_ATOM (ip);
   GUM_DECLARE_ATOM (length);
   GUM_DECLARE_ATOM (path);
   GUM_DECLARE_ATOM (port);
   GUM_DECLARE_ATOM (prototype);
   GUM_DECLARE_ATOM (resource);
-  GUM_DECLARE_ATOM (scheduling);
-  GUM_DECLARE_ATOM (system_error);
-  GUM_DECLARE_ATOM (value);
 
 #undef GUM_DECLARE_ATOM
 };
@@ -126,48 +91,9 @@ struct _GumQuickCore
 struct _GumQuickScope
 {
   GumQuickCore * core;
-  GumQuickScope * previous_scope;
-  guint previous_mutex_depth;
 
   GQueue tick_callbacks;
   GQueue scheduled_sources;
-};
-
-struct _GumQuickInt64
-{
-  gint64 value;
-};
-
-struct _GumQuickUInt64
-{
-  guint64 value;
-};
-
-struct _GumQuickNativePointer
-{
-  gpointer value;
-};
-
-struct _GumQuickNativeResource
-{
-  GumQuickNativePointer native_pointer;
-
-  gint ref_count;
-  GDestroyNotify notify;
-};
-
-struct _GumQuickNativeCallback
-{
-  GumQuickNativePointer native_pointer;
-
-  JSValue wrapper;
-  JSValue func;
-  ffi_closure * closure;
-  ffi_cif cif;
-  ffi_type ** atypes;
-  GSList * data;
-
-  GumQuickCore * core;
 };
 
 G_GNUC_INTERNAL void _gum_quick_core_init (GumQuickCore * self,
@@ -195,11 +121,11 @@ G_GNUC_INTERNAL gpointer _gum_quick_core_load_module_data (GumQuickCore * self,
 
 G_GNUC_INTERNAL gboolean _gum_quick_cancellable_unwrap (JSContext * ctx,
     JSValueConst val, GumQuickCore * core, GCancellable ** out_cancellable);
+G_GNUC_INTERNAL JSValue _gum_quick_object_finalizer_new (JSContext * ctx,
+    gpointer data, GDestroyNotify destroy, GumQuickCore * core);
 
 G_GNUC_INTERNAL void _gum_quick_scope_enter (GumQuickScope * self,
     GumQuickCore * core);
-G_GNUC_INTERNAL void _gum_quick_scope_suspend (GumQuickScope * self);
-G_GNUC_INTERNAL void _gum_quick_scope_resume (GumQuickScope * self);
 G_GNUC_INTERNAL JSValue _gum_quick_scope_call (GumQuickScope * self,
     JSValueConst func_obj, JSValueConst this_obj, int argc,
     JSValueConst * argv);

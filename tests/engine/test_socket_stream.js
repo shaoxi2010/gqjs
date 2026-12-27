@@ -64,11 +64,9 @@
     T.bufEq(rA, txA);
     T.bufEq(rB, txB);
 
-    /* Zero-copy writeMemoryRegion + JS Array & Uint8Array payloads */
-    const mem = Memory.alloc(16);
-    mem.writeByteArray([11, 22, 33, 44, 55, 66, 77, 88]);
+    /* JS Array & Uint8Array payloads */
     const [mw, mr] = await Promise.all([
-      server.output.writeMemoryRegion(mem, 8),
+      server.output.writeAll([11, 22, 33, 44, 55, 66, 77, 88]),
       client.input.readAll(8),
     ]);
     T.eq(mw, 8);
@@ -207,53 +205,60 @@
     await acceptRejected;
   });
 
-  T.test('Socket.type(), localAddress(), peerAddress() on real FDs & invalid FDs', () => {
+  T.test('Socket.type(), localAddress(), peerAddress() on real FDs & invalid FDs', async () => {
     /* Invalid FD returns null without throwing */
     T.eq(Socket.type(-1), null);
     T.eq(Socket.type(99999), null);
     T.eq(Socket.localAddress(-1), null);
     T.eq(Socket.peerAddress(-1), null);
 
-    /* Create real Unix socketpair + TCP/UDP sockets via libc to verify introspection */
-    const c_socket = new NativeFunction(Module.getGlobalExportByName('socket'), 'int', ['int', 'int', 'int']);
-    const c_socketpair = new NativeFunction(Module.getGlobalExportByName('socketpair'), 'int', ['int', 'int', 'int', 'pointer']);
-    const c_close = new NativeFunction(Module.getGlobalExportByName('close'), 'int', ['int']);
-
-    const AF_UNIX = 1, AF_INET = 2, SOCK_STREAM = 1, SOCK_DGRAM = 2;
-
-    const tcpFd = c_socket(AF_INET, SOCK_STREAM, 0);
-    const udpFd = c_socket(AF_INET, SOCK_DGRAM, 0);
-    const sv = Memory.alloc(8);
-    T.eq(c_socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
-    const u0 = sv.readS32();
-    const u1 = sv.add(4).readS32();
+    /* Create real TCP, UDP, and Unix sockets via Socket APIs to verify fd introspection */
+    const tcpListener = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const accP = tcpListener.accept();
+    const tcpClient = await Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: tcpListener.port });
+    const tcpServer = await accP;
+    const udpSock = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const uSockPath = `/tmp/gqjs_introspect_${Process.getPid()}.sock`;
+    if (Fs.exists(uSockPath)) Fs.remove(uSockPath);
+    const unixListener = await Socket.listen({ family: 'unix', path: uSockPath });
+    const uAccP = unixListener.accept();
+    const unixClient = await Socket.connect({ family: 'unix', path: uSockPath });
+    const unixServer = await uAccP;
 
     try {
-      T.eq(Socket.type(tcpFd), 'tcp');
-      T.eq(Socket.type(udpFd), 'udp');
-      T.eq(Socket.type(u0), 'unix:stream');
-      const uAddr = Socket.localAddress(u0);
-      T.ok(uAddr !== null && typeof uAddr.path === 'string');
+      T.eq(Socket.type(tcpClient.fd), 'tcp');
+      T.eq(Socket.type(udpSock.fd), 'udp');
+      T.eq(Socket.type(unixServer.fd), 'unix:stream');
+      const uAddr = Socket.localAddress(unixServer.fd);
+      T.ok(uAddr !== null && uAddr.path === uSockPath);
     } finally {
-      c_close(tcpFd);
-      c_close(udpFd);
-      c_close(u0);
-      c_close(u1);
+      await unixClient.close();
+      await unixServer.close();
+      await unixListener.close();
+      if (Fs.exists(uSockPath)) Fs.remove(uSockPath);
+      await udpSock.close();
+      await tcpClient.close();
+      await tcpServer.close();
+      await tcpListener.close();
     }
   });
 
-  T.test('Socket & Stream hardening regressions (empty options, unix family, port bounds)', async () => {
-    /* P1-23: UnixInputStream/UnixOutputStream accept empty options {} */
-    const c_pipe = new NativeFunction(Module.getGlobalExportByName('pipe'), 'int', ['pointer']);
-    const fds = Memory.alloc(8);
-    T.eq(c_pipe(fds), 0);
-    const inp = new UnixInputStream(fds.readS32(), {});
-    const out = new UnixOutputStream(fds.add(4).readS32(), {});
+  T.test('Socket & Stream hardening regressions (UnixStream options, unix family, port bounds)', async () => {
+    /* UnixInputStream/UnixOutputStream over connected socket fd with autoClose:false */
+    const l = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const ap = l.accept();
+    const c = await Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: l.port });
+    const s = await ap;
+    const inp = new UnixInputStream(s.fd, { autoClose: false });
+    const out = new UnixOutputStream(c.fd, { autoClose: false });
     await out.writeAll(new Uint8Array([0x2a]).buffer);
     const got = await inp.read(1);
     T.bufEq(got, [0x2a]);
     await inp.close();
     await out.close();
+    await c.close();
+    await s.close();
+    await l.close();
 
     /* P1-24: family:'unix' without path must reject (never bind IPv6 ::) */
     await T.rejects(() => Socket.listen({ family: 'unix' }));

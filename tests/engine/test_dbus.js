@@ -376,10 +376,10 @@
       T.throws(() => conn.emitSignal(null, '/com/gqjs/Reg', 'bad iface', 'Sig', null, null));
       T.throws(() => conn.emitSignal(null, '/com/gqjs/Reg', 'com.gqjs.Reg', 'bad.sig', null, null));
 
-      /* D-Bus 'v' supports BigInt, Int64/UInt64 and rejects null/undefined */
+      /* D-Bus 'v' supports BigInt and rejects null/undefined */
       const bigVar = (1n << 63n) + 5n;
       T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [bigVar]), bigVar);
-      T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [int64(99)]), 99);
+      T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [99n]), 99);
       await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [null]));
       await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [undefined]));
       await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [() => {}]));

@@ -1,5 +1,3 @@
-import { hexdump } from './hexdump.js';
-
 const MAX_FORMAT_DEPTH = 4;
 const MAX_FORMAT_ITEMS = 100;
 
@@ -123,8 +121,6 @@ function sendLogMessage(level, values) {
 function formatTopLevel(value) {
   if (typeof value === 'string')
     return value;
-  if (value instanceof ArrayBuffer)
-    return hexdump(value);
   return formatValue(value, 0, new Set(), true);
 }
 
@@ -152,8 +148,6 @@ function formatValue(value, depth, seen, isTopLevel) {
     return value.toString();
   if (value instanceof Error)
     return value.stack ? String(value.stack) : `${value.name}: ${value.message}`;
-  if (value instanceof NativePointer || value instanceof Int64 || value instanceof UInt64)
-    return value.toString();
   if (value instanceof ArrayBuffer)
     return `ArrayBuffer { byteLength: ${value.byteLength} }`;
 

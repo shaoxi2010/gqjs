@@ -260,8 +260,6 @@ js_to_variant_depth (JSContext * ctx,
                      guint depth,
                      GError ** error)
 {
-  GumQuickCore * core;
-
   if (depth > GUM_QJS_VARIANT_MAX_DEPTH)
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
@@ -317,27 +315,8 @@ js_to_variant_depth (JSContext * ctx,
     return v;
   }
 
-  core = JS_GetContextOpaque (ctx);
-
   if (JS_IsObject (value) && !JS_IsFunction (ctx, value))
   {
-    if (core != NULL)
-    {
-      GumQuickInt64 * qi64 = JS_GetOpaque (value, core->int64_class);
-      if (qi64 != NULL)
-        return g_variant_ref_sink (g_variant_new_int64 (qi64->value));
-
-      GumQuickUInt64 * qu64 = JS_GetOpaque (value, core->uint64_class);
-      if (qu64 != NULL)
-        return g_variant_ref_sink (g_variant_new_uint64 (qu64->value));
-
-      GumQuickNativePointer * qptr =
-          JS_GetOpaque (value, core->native_pointer_class);
-      if (qptr != NULL)
-        return g_variant_ref_sink (
-            g_variant_new_uint64 ((guint64) (uintptr_t) qptr->value));
-    }
-
     /* ArrayBuffer / TypedArray / DataView -> GVariant 'ay' */
     {
       GBytes * b = NULL;
@@ -714,46 +693,22 @@ js_to_variant_typed_depth (JSContext * ctx,
     else if (JS_IsObject (val) && !JS_IsFunction (ctx, val))
     {
       GBytes * b = NULL;
-      if (core != NULL)
+      if (_gum_quick_buffer_view_get (ctx, val, &b))
       {
-        GumQuickInt64 * qi64 = JS_GetOpaque (val, core->int64_class);
-        if (qi64 != NULL)
-          inner = g_variant_ref_sink (g_variant_new_int64 (qi64->value));
-        if (inner == NULL)
-        {
-          GumQuickUInt64 * qu64 = JS_GetOpaque (val, core->uint64_class);
-          if (qu64 != NULL)
-            inner = g_variant_ref_sink (g_variant_new_uint64 (qu64->value));
-        }
-        if (inner == NULL)
-        {
-          GumQuickNativePointer * qptr =
-              JS_GetOpaque (val, core->native_pointer_class);
-          if (qptr != NULL)
-            inner = g_variant_ref_sink (
-                g_variant_new_uint64 ((guint64) (uintptr_t) qptr->value));
-        }
+        inner = g_variant_ref_sink (
+            g_variant_new_from_bytes (G_VARIANT_TYPE_BYTESTRING, b, TRUE));
+        g_bytes_unref (b);
       }
-
-      if (inner == NULL)
+      else if (JS_HasException (ctx))
       {
-        if (_gum_quick_buffer_view_get (ctx, val, &b))
-        {
-          inner = g_variant_ref_sink (
-              g_variant_new_from_bytes (G_VARIANT_TYPE_BYTESTRING, b, TRUE));
-          g_bytes_unref (b);
-        }
-        else if (JS_HasException (ctx))
-        {
-          variant_set_js_exception_error (ctx, "invalid or detached buffer",
-              error);
-          return NULL;
-        }
-        else
-        {
-          inner = js_to_variant_typed_depth (ctx, val, G_VARIANT_TYPE ("a{sv}"),
-              core, depth + 1, error);
-        }
+        variant_set_js_exception_error (ctx, "invalid or detached buffer",
+            error);
+        return NULL;
+      }
+      else
+      {
+        inner = js_to_variant_typed_depth (ctx, val, G_VARIANT_TYPE ("a{sv}"),
+            core, depth + 1, error);
       }
       if (inner == NULL)
         return NULL;

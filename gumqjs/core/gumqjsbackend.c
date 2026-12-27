@@ -13,7 +13,6 @@
 #include "gumqjsbackend-priv.h"
 #include "gumqjsscript.h"
 #include "gumscripttask.h"
-#include "gumsourcemap.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -436,7 +435,6 @@ gum_qjs_backend_compile_program (GumQjsBackend * self,
 
     g_array_append_val (program->entrypoints, val);
 
-    program->global_source_map = gum_source_map_try_extract_inline (code);
     g_free (stripped);
   }
 
@@ -606,7 +604,6 @@ gum_load_module_during_runtime (JSContext * ctx,
     gsize size = 0;
     GError * err = NULL;
     GumESAsset * disk_asset;
-    gchar * sm;
 
     if (!g_file_get_contents (module_name, &contents, &size, &err))
     {
@@ -616,14 +613,6 @@ gum_load_module_during_runtime (JSContext * ctx,
       g_clear_error (&err);
       JS_Throw (ctx, js_err);
       return NULL;
-    }
-
-    sm = gum_source_map_try_extract_inline (contents);
-    if (sm != NULL && program->es_assets != NULL)
-    {
-      gchar * map_name = g_strconcat (module_name, ".map", NULL);
-      g_hash_table_replace (program->es_assets, map_name,
-          gum_es_asset_new (map_name, sm, strlen (sm), g_free));
     }
 
     disk_asset = gum_es_asset_new (module_name, contents, size, g_free);
@@ -1224,7 +1213,6 @@ gum_es_program_free (GumESProgram * program,
   if (program == NULL)
     return;
 
-  g_free (program->global_source_map);
   g_free (program->global_filename);
 
   g_clear_pointer (&program->runtime, gum_es_asset_unref);

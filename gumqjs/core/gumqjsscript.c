@@ -17,8 +17,6 @@
 #include "gumquickfilemonitor.h"
 #include "gumquickfs.h"
 #include "gumquickglib.h"
-#include "gumquickmemory.h"
-#include "gumquickmodule.h"
 #include "gumquicksocket.h"
 #include "gumquickstream.h"
 #include "gumquicksubprocess.h"
@@ -71,8 +69,6 @@ struct _GumQjsScript
   JSContext * ctx;
   GumESProgram * program;
   GumQuickCore core;
-  GumQuickMemory memory;
-  GumQuickModule module;
   GumQuickFile file;
   GumQuickFs fs;
   GumQuickFileMonitorModule file_monitor;
@@ -392,7 +388,7 @@ gum_qjs_script_create_context (GumQjsScript * self,
   JSContext * ctx;
   GumESProgram * program;
   JSValue global_obj;
-  GumQuickScope scope = { core, NULL, };
+  GumQuickScope scope = GUM_QUICK_SCOPE_INIT (core);
 
   g_assert (self->ctx == NULL);
 
@@ -428,8 +424,6 @@ gum_qjs_script_create_context (GumQjsScript * self,
 
   core->current_scope = &scope;
 
-  _gum_quick_memory_init (&self->memory, global_obj, core);
-  _gum_quick_module_init (&self->module, global_obj, core);
   _gum_quick_file_init (&self->file, global_obj, core);
   _gum_quick_checksum_init (&self->checksum, global_obj, core);
   _gum_quick_stream_init (&self->stream, global_obj, core);
@@ -589,15 +583,13 @@ gum_qjs_script_destroy_context (GumQjsScript * self)
     _gum_quick_stream_dispose (&self->stream);
     _gum_quick_checksum_dispose (&self->checksum);
     _gum_quick_file_dispose (&self->file);
-    _gum_quick_module_dispose (&self->module);
-    _gum_quick_memory_dispose (&self->memory);
     _gum_quick_core_dispose (core);
 
     _gum_quick_scope_leave (&scope);
   }
 
   {
-    GumQuickScope scope = { core, NULL, };
+    GumQuickScope scope = GUM_QUICK_SCOPE_INIT (core);
 
     core->current_scope = &scope;
 
@@ -633,8 +625,6 @@ gum_qjs_script_destroy_context (GumQjsScript * self)
   _gum_quick_stream_finalize (&self->stream);
   _gum_quick_checksum_finalize (&self->checksum);
   _gum_quick_file_finalize (&self->file);
-  _gum_quick_module_finalize (&self->module);
-  _gum_quick_memory_finalize (&self->memory);
   _gum_quick_core_finalize (core);
 }
 

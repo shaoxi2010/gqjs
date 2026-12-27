@@ -235,7 +235,7 @@ GUM_API GVariant * gum_qjs_vm_get_global (GumQjsVm * self, const gchar * path,
 /*
  * Parse JS arguments using the unified GumJS format grammar:
  *   i (gint*), u (guint*), q/q~ (gint64*), Q/Q~ (guint64*), z (gssize*),
- *   Z (gsize*), n (gdouble*), t (gboolean*), p/p~ (gpointer*), s/s? (const char**),
+ *   Z (gsize*), n (gdouble*), t (gboolean*), s/s? (const char**),
  *   B/B~/B? (GBytes**), G/G? (GVariant**), O/O? (JSValue*), A/A? (JSValue*),
  *   V/V? (JSValue*), v (JSValue*), F/F?/F{a,b?} (JSValue*), | (optional split).
  * Parsed strings, GBytes, and GVariants are auto-freed when the call returns.
@@ -254,10 +254,6 @@ GUM_API JSValue gum_qjs_call_new_promise (GumQjsCall * call,
 GUM_API JSValue gum_qjs_call_throw (GumQjsCall * call,
     const gchar * format, ...) G_GNUC_PRINTF (2, 3);
 GUM_API JSValue gum_qjs_call_throw_error (GumQjsCall * call, GError ** error);
-
-GUM_API JSValue gum_qjs_int64_to_js (GumQjsCall * call, gint64 value);
-GUM_API JSValue gum_qjs_uint64_to_js (GumQjsCall * call, guint64 value);
-GUM_API JSValue gum_qjs_pointer_to_js (GumQjsCall * call, gpointer value);
 
 /* ── Value Conversion Helpers (shared with bindings/dbus & GumQjsVm) ─────── */
 

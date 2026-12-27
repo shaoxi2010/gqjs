@@ -1,7 +1,6 @@
 import { AbortController, AbortSignal, createTimeoutError } from './abort.js';
 import { Cli } from './cli.js';
 import { Console } from './console.js';
-import { hexdump } from './hexdump.js';
 
 function normalizeCancelOptions(options) {
   if (options === undefined || options === null)
@@ -202,100 +201,16 @@ Object.defineProperties(globalThis, {
     enumerable: true,
     value: Cli,
   },
-  int64: {
-    enumerable: true,
-    value: function (value) {
-      return new Int64(value);
-    }
-  },
-  uint64: {
-    enumerable: true,
-    value: function (value) {
-      return new UInt64(value);
-    }
-  },
-  ptr: {
-    enumerable: true,
-    value: function (str) {
-      return new NativePointer(str);
-    }
-  },
-  NULL: {
-    enumerable: true,
-    value: new NativePointer('0')
-  },
   console: {
     enumerable: true,
     value: new Console()
   },
-  hexdump: {
-    enumerable: true,
-    value: hexdump
-  },
 });
-
-[
-  Int64,
-  UInt64,
-  NativePointer
-].forEach(klass => {
-  klass.prototype.equals = numberWrapperEquals;
-});
-
-function numberWrapperEquals(rhs) {
-  return this.compare(rhs) === 0;
-}
 
 const _nextTick = Script._nextTick;
 Script.nextTick = function (callback, ...args) {
   _nextTick(callback.bind(globalThis, ...args));
 };
-
-if ('Memory' in globalThis) {
-  Object.defineProperties(Memory, {
-    dup: {
-      enumerable: true,
-      value: function (mem, size) {
-        const result = Memory.alloc(size);
-        Memory.copy(result, mem, size);
-        return result;
-      }
-    },
-  });
-}
-
-if ('Module' in globalThis) {
-  Object.defineProperties(Module, {
-    getGlobalExportByName: {
-      enumerable: true,
-      value(symbolName) {
-        const address = Module.findGlobalExportByName(symbolName);
-        if (address === null)
-          throw new Error(`unable to find global export '${symbolName}'`);
-        return address;
-      }
-    },
-  });
-
-  Object.defineProperties(Module.prototype, {
-    getExportByName: {
-      enumerable: true,
-      value(symbolName) {
-        const address = this.findExportByName(symbolName);
-        if (address === null)
-          throw new Error(`${this.path}: unable to find export '${symbolName}'`);
-        return address;
-      }
-    },
-    toJSON: {
-      enumerable: true,
-      value() {
-        const { name, path } = this;
-        return { name, path };
-      }
-    },
-  });
-}
 
 if ('File' in globalThis) {
   Object.defineProperty(File, 'replaceContents', {
@@ -439,11 +354,6 @@ if ('OutputStream' in globalThis) {
   OutputStream.prototype.writeAll = function (data, options) {
     return promisifyCancelable(_writeAllOutput, this, options, 'partialSize', data);
   };
-
-  const _writeMemoryRegion = OutputStream.prototype._writeMemoryRegion;
-  OutputStream.prototype.writeMemoryRegion = function (address, length, options) {
-    return promisifyCancelable(_writeMemoryRegion, this, options, 'partialSize', address, length);
-  };
 }
 
 if ('SocketListener' in globalThis) {
@@ -557,20 +467,6 @@ if ('Socket' in globalThis) {
       },
     },
   });
-}
-
-if ('SourceMap' in globalThis) {
-  SourceMap.prototype.resolve = function (generatedPosition) {
-    const generatedColumn = generatedPosition.column;
-    const position = (generatedColumn !== undefined)
-        ? this._resolve(generatedPosition.line, generatedColumn)
-        : this._resolve(generatedPosition.line);
-    if (position === null)
-      return null;
-
-    const [source, line, column, name] = position;
-    return { source, line, column, name };
-  };
 }
 
 if ('SqliteDatabase' in globalThis) {

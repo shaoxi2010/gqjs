@@ -167,7 +167,7 @@ _gum_quick_object_manager_add (GumQuickObjectManager * self,
 
   JS_DefinePropertyValue (ctx, wrapper,
       GUM_QUICK_CORE_ATOM (core, resource),
-      _gum_quick_native_resource_new (ctx, object,
+      _gum_quick_object_finalizer_new (ctx, object,
           (GDestroyNotify) gum_quick_object_free, core),
       0);
 

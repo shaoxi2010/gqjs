@@ -294,30 +294,6 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
 
         break;
       }
-      case 'p':
-      {
-        gpointer ptr;
-        gboolean is_fuzzy;
-
-        is_fuzzy = t[1] == '~';
-        if (is_fuzzy)
-          t++;
-
-        if (is_fuzzy)
-        {
-          if (!_gum_quick_native_pointer_parse (ctx, arg, core, &ptr))
-            goto propagate_exception;
-        }
-        else
-        {
-          if (!_gum_quick_native_pointer_get (ctx, arg, core, &ptr))
-            goto propagate_exception;
-        }
-
-        *va_arg (ap, gpointer *) = ptr;
-
-        break;
-      }
       case 's':
       {
         const gchar * str;
@@ -970,40 +946,14 @@ _gum_quick_uint_get (JSContext * ctx,
   return FALSE;
 }
 
-JSValue
-_gum_quick_int64_new (JSContext * ctx,
-                      gint64 i,
-                      GumQuickCore * core)
-{
-  JSValue wrapper;
-  GumQuickInt64 * i64;
-
-  wrapper = JS_NewObjectClass (ctx, core->int64_class);
-
-  i64 = g_slice_new (GumQuickInt64);
-  i64->value = i;
-
-  JS_SetOpaque (wrapper, i64);
-
-  return wrapper;
-}
-
-gboolean
-_gum_quick_int64_unwrap (JSContext * ctx,
-                         JSValueConst val,
-                         GumQuickCore * core,
-                         GumQuickInt64 ** instance)
-{
-  return _gum_quick_unwrap (ctx, val, core->int64_class, core,
-      (gpointer *) instance);
-}
-
 gboolean
 _gum_quick_int64_get (JSContext * ctx,
                       JSValueConst val,
                       GumQuickCore * core,
                       gint64 * i)
 {
+  (void) core;
+
   if (JS_IsNumber (val))
   {
     int64_t v;
@@ -1012,41 +962,22 @@ _gum_quick_int64_get (JSContext * ctx,
       return FALSE;
 
     *i = v;
+    return TRUE;
   }
-  else if (JS_IsBigInt (ctx, val))
+
+  if (JS_IsBigInt (ctx, val))
   {
-    const gchar * str = JS_ToCString (ctx, val);
-    gchar * end = NULL;
-    gint64 parsed;
-    gboolean ok;
-
-    if (str == NULL)
-      return FALSE;
-
-    errno = 0;
-    parsed = g_ascii_strtoll (str, &end, 10);
-    ok = errno != ERANGE && end != str && *end == '\0';
-    JS_FreeCString (ctx, str);
-
-    if (!ok)
+    if (!bigint_parse_i64 (ctx, val, i))
     {
-      _gum_quick_throw_literal (ctx, "int64 BigInt out of range");
+      if (!JS_HasException (ctx))
+        _gum_quick_throw_literal (ctx, "int64 BigInt out of range");
       return FALSE;
     }
-
-    *i = parsed;
-  }
-  else
-  {
-    GumQuickInt64 * i64;
-
-    if (!_gum_quick_int64_unwrap (ctx, val, core, &i64))
-      return FALSE;
-
-    *i = i64->value;
+    return TRUE;
   }
 
-  return TRUE;
+  _gum_quick_throw_literal (ctx, "expected an integer");
+  return FALSE;
 }
 
 gboolean
@@ -1087,40 +1018,14 @@ _gum_quick_int64_parse (JSContext * ctx,
   return _gum_quick_int64_get (ctx, val, core, i);
 }
 
-JSValue
-_gum_quick_uint64_new (JSContext * ctx,
-                       guint64 u,
-                       GumQuickCore * core)
-{
-  JSValue wrapper;
-  GumQuickUInt64 * u64;
-
-  wrapper = JS_NewObjectClass (ctx, core->uint64_class);
-
-  u64 = g_slice_new (GumQuickUInt64);
-  u64->value = u;
-
-  JS_SetOpaque (wrapper, u64);
-
-  return wrapper;
-}
-
-gboolean
-_gum_quick_uint64_unwrap (JSContext * ctx,
-                          JSValueConst val,
-                          GumQuickCore * core,
-                          GumQuickUInt64 ** instance)
-{
-  return _gum_quick_unwrap (ctx, val, core->uint64_class, core,
-      (gpointer *) instance);
-}
-
 gboolean
 _gum_quick_uint64_get (JSContext * ctx,
                        JSValueConst val,
                        GumQuickCore * core,
                        guint64 * u)
 {
+  (void) core;
+
   if (JS_IsNumber (val))
   {
     double v;
@@ -1132,43 +1037,20 @@ _gum_quick_uint64_get (JSContext * ctx,
       goto expected_uint;
 
     *u = (guint64) v;
+    return TRUE;
   }
-  else if (JS_IsBigInt (ctx, val))
+
+  if (JS_IsBigInt (ctx, val))
   {
-    const gchar * str = JS_ToCString (ctx, val);
-    gchar * end = NULL;
-    gboolean ok = FALSE;
-
-    if (str == NULL)
-      return FALSE;
-
-    if (str[0] != '-')
-    {
-      errno = 0;
-      *u = g_ascii_strtoull (str, &end, 10);
-      ok = errno != ERANGE && end != str && *end == '\0';
-    }
-
-    JS_FreeCString (ctx, str);
-
-    if (!ok)
+    if (!bigint_parse_u64 (ctx, val, u))
       goto expected_uint;
+    return TRUE;
   }
-  else
-  {
-    GumQuickUInt64 * u64;
-
-    if (!_gum_quick_uint64_unwrap (ctx, val, core, &u64))
-      return FALSE;
-
-    *u = u64->value;
-  }
-
-  return TRUE;
 
 expected_uint:
   {
-    _gum_quick_throw_literal (ctx, "expected an unsigned integer");
+    if (!JS_HasException (ctx))
+      _gum_quick_throw_literal (ctx, "expected an unsigned integer");
     return FALSE;
   }
 }
@@ -1218,8 +1100,7 @@ _gum_quick_size_get (JSContext * ctx,
                      GumQuickCore * core,
                      gsize * size)
 {
-  GumQuickUInt64 * u64;
-  GumQuickInt64 * i64;
+  (void) core;
 
   if (JS_IsNumber (val))
   {
@@ -1233,8 +1114,10 @@ _gum_quick_size_get (JSContext * ctx,
       goto expected_uint;
 
     *size = (gsize) v;
+    return TRUE;
   }
-  else if (JS_IsBigInt (ctx, val))
+
+  if (JS_IsBigInt (ctx, val))
   {
     guint64 u;
 
@@ -1242,29 +1125,8 @@ _gum_quick_size_get (JSContext * ctx,
       goto expected_uint;
 
     *size = (gsize) u;
+    return TRUE;
   }
-  else if (_gum_quick_try_unwrap (val, core->uint64_class, core,
-      (gpointer *) &u64))
-  {
-    if (u64->value > G_MAXSIZE)
-      goto expected_uint;
-
-    *size = (gsize) u64->value;
-  }
-  else if (_gum_quick_try_unwrap (val, core->int64_class, core,
-      (gpointer *) &i64))
-  {
-    if (i64->value < 0 || (guint64) i64->value > G_MAXSIZE)
-      goto expected_uint;
-
-    *size = (gsize) i64->value;
-  }
-  else
-  {
-    goto expected_uint;
-  }
-
-  return TRUE;
 
 expected_uint:
   {
@@ -1280,8 +1142,7 @@ _gum_quick_ssize_get (JSContext * ctx,
                       GumQuickCore * core,
                       gssize * size)
 {
-  GumQuickInt64 * i64;
-  GumQuickUInt64 * u64;
+  (void) core;
 
   if (JS_IsNumber (val))
   {
@@ -1291,8 +1152,10 @@ _gum_quick_ssize_get (JSContext * ctx,
       goto expected_int;
 
     *size = (gssize) v;
+    return TRUE;
   }
-  else if (JS_IsBigInt (ctx, val))
+
+  if (JS_IsBigInt (ctx, val))
   {
     gint64 v;
 
@@ -1300,29 +1163,8 @@ _gum_quick_ssize_get (JSContext * ctx,
       goto expected_int;
 
     *size = (gssize) v;
+    return TRUE;
   }
-  else if (_gum_quick_try_unwrap (val, core->int64_class, core,
-      (gpointer *) &i64))
-  {
-    if (i64->value < G_MINSSIZE || i64->value > G_MAXSSIZE)
-      goto expected_int;
-
-    *size = (gssize) i64->value;
-  }
-  else if (_gum_quick_try_unwrap (val, core->uint64_class, core,
-      (gpointer *) &u64))
-  {
-    if (u64->value > (guint64) G_MAXSSIZE)
-      goto expected_int;
-
-    *size = (gssize) u64->value;
-  }
-  else
-  {
-    goto expected_int;
-  }
-
-  return TRUE;
 
 expected_int:
   {
@@ -1439,211 +1281,6 @@ _gum_quick_enum_get (JSContext * ctx,
   JS_FreeCString (ctx, str);
 
   return success;
-}
-
-JSValue
-_gum_quick_native_pointer_new (JSContext * ctx,
-                               gpointer ptr,
-                               GumQuickCore * core)
-{
-  JSValue wrapper;
-  GumQuickNativePointer * np;
-
-  wrapper = JS_NewObjectClass (ctx, core->native_pointer_class);
-
-  np = g_slice_new (GumQuickNativePointer);
-  np->value = ptr;
-
-  JS_SetOpaque (wrapper, np);
-
-  return wrapper;
-}
-
-gboolean
-_gum_quick_native_pointer_unwrap (JSContext * ctx,
-                                  JSValueConst val,
-                                  GumQuickCore * core,
-                                  GumQuickNativePointer ** instance)
-{
-  return _gum_quick_unwrap (ctx, val, core->native_pointer_class, core,
-      (gpointer *) instance);
-}
-
-gboolean
-_gum_quick_native_pointer_get (JSContext * ctx,
-                               JSValueConst val,
-                               GumQuickCore * core,
-                               gpointer * ptr)
-{
-  if (!_gum_quick_native_pointer_try_get (ctx, val, core, ptr))
-  {
-    _gum_quick_throw_literal (ctx, "expected a pointer");
-    return FALSE;
-  }
-
-  return TRUE;
-}
-
-gboolean
-_gum_quick_native_pointer_try_get (JSContext * ctx,
-                                   JSValueConst val,
-                                   GumQuickCore * core,
-                                   gpointer * ptr)
-{
-  gboolean success = FALSE;
-  GumQuickNativePointer * p;
-
-  if (_gum_quick_try_unwrap (val, core->native_pointer_class, core,
-      (gpointer *) &p))
-  {
-    *ptr = p->value;
-    success = TRUE;
-  }
-  else if (JS_IsObject (val))
-  {
-    JSValue handle;
-
-    handle = JS_GetProperty (ctx, val, GUM_QUICK_CORE_ATOM (core, handle));
-    if (!JS_IsException (handle))
-    {
-      if (_gum_quick_try_unwrap (handle, core->native_pointer_class, core,
-          (gpointer *) &p))
-      {
-        *ptr = p->value;
-        success = TRUE;
-      }
-
-      JS_FreeValue (ctx, handle);
-    }
-    else
-    {
-      JS_FreeValue (ctx, JS_GetException (ctx));
-    }
-  }
-
-  return success;
-}
-
-gboolean
-_gum_quick_native_pointer_parse (JSContext * ctx,
-                                 JSValueConst val,
-                                 GumQuickCore * core,
-                                 gpointer * ptr)
-{
-  GumQuickUInt64 * u64;
-  GumQuickInt64 * i64;
-
-  if (_gum_quick_native_pointer_try_get (ctx, val, core, ptr))
-    return TRUE;
-
-  if (JS_IsString (val))
-  {
-    const gchar * ptr_as_string, * end;
-    gboolean valid;
-
-    ptr_as_string = JS_ToCString (ctx, val);
-    if (ptr_as_string == NULL)
-      return FALSE;
-
-    if (g_str_has_prefix (ptr_as_string, "0x"))
-    {
-      *ptr = GSIZE_TO_POINTER (
-          g_ascii_strtoull (ptr_as_string + 2, (gchar **) &end, 16));
-      valid = end != ptr_as_string + 2 && *end == '\0';
-    }
-    else
-    {
-      *ptr = GSIZE_TO_POINTER (
-          g_ascii_strtoull (ptr_as_string, (gchar **) &end, 10));
-      valid = end != ptr_as_string && *end == '\0';
-    }
-
-    JS_FreeCString (ctx, ptr_as_string);
-
-    if (!valid)
-      goto expected_pointer;
-  }
-  else if (JS_IsNumber (val))
-  {
-#if G_BYTE_ORDER == G_LITTLE_ENDIAN || GLIB_SIZEOF_VOID_P == 8
-    union
-    {
-      gpointer p;
-      int64_t i;
-    } v;
-#else
-    union
-    {
-      struct
-      {
-        gpointer _pad;
-        gpointer p;
-      };
-      int64_t i;
-    } v;
-#endif
-
-    JS_ToInt64 (ctx, &v.i, val);
-
-    *ptr = v.p;
-  }
-  else if (_gum_quick_try_unwrap (val, core->uint64_class, core,
-      (gpointer *) &u64))
-  {
-    *ptr = GSIZE_TO_POINTER (u64->value);
-  }
-  else if (_gum_quick_try_unwrap (val, core->int64_class, core,
-      (gpointer *) &i64))
-  {
-    *ptr = GSIZE_TO_POINTER (i64->value);
-  }
-  else
-  {
-    goto expected_pointer;
-  }
-
-  return TRUE;
-
-expected_pointer:
-  {
-    _gum_quick_throw_literal (ctx, "expected a pointer");
-    return FALSE;
-  }
-}
-
-JSValue
-_gum_quick_native_resource_new (JSContext * ctx,
-                                gpointer data,
-                                GDestroyNotify notify,
-                                GumQuickCore * core)
-{
-  JSValue wrapper;
-  GumQuickNativeResource * res;
-  GumQuickNativePointer * ptr;
-
-  wrapper = JS_NewObjectClass (ctx, core->native_resource_class);
-
-  res = g_slice_new (GumQuickNativeResource);
-  ptr = &res->native_pointer;
-  ptr->value = data;
-  res->ref_count = 1;
-  res->notify = notify;
-
-  JS_SetOpaque (wrapper, res);
-
-  return wrapper;
-}
-
-void
-_gum_quick_native_resource_unref (GumQuickNativeResource * resource)
-{
-  if (!g_atomic_int_dec_and_test (&resource->ref_count))
-    return;
-
-  if (resource->notify != NULL)
-    resource->notify (resource->native_pointer.value);
-
-  g_slice_free (GumQuickNativeResource, resource);
 }
 
 gboolean

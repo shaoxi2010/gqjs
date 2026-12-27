@@ -42,26 +42,8 @@ typedef enum {
   GUM_ERROR_INVALID_DATA,
 } GumError;
 
-typedef guint64 GumAddress;
-#define GUM_ADDRESS(a) ((GumAddress) (guintptr) (a))
-
 typedef gsize GumThreadId;
 #define GUM_THREAD_ID_INVALID ((GumThreadId) 0)
-
-#ifdef G_OS_WIN32
-# define GUM_TARGET_ABI_IS_WINDOWS 1
-#else
-# define GUM_TARGET_ABI_IS_WINDOWS 0
-#endif
-
-#define GUM_ALIGN_POINTER(t, p, b) \
-    ((t) GSIZE_TO_POINTER (((GPOINTER_TO_SIZE (p) + ((gsize) (b - 1))) & \
-        ~((gsize) (b - 1)))))
-#define GUM_ALIGN_SIZE(s, b) \
-    ((((gsize) s) + ((gsize) (b - 1))) & ~((gsize) (b - 1)))
-
-#define GUM_FUNCPTR_TO_POINTER(f) (GSIZE_TO_POINTER (f))
-#define GUM_POINTER_TO_FUNCPTR(t, p) ((t) GPOINTER_TO_SIZE (p))
 
 GUM_API GQuark gum_error_quark (void);
 GUM_API GUM_NORETURN void gum_panic (const gchar * format, ...)

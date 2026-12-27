@@ -55,7 +55,6 @@ struct _GumQuickWriteOperation
   GumQuickObjectOperation operation;
   GumQuickWriteStrategy strategy;
   GBytes * bytes;
-  JSValue pinned_source;
 };
 
 enum _GumQuickWriteStrategy
@@ -100,7 +99,6 @@ static void gum_quick_close_output_operation_finish (GOutputStream * stream,
     GAsyncResult * result, GumQuickCloseOutputOperation * self);
 GUMJS_DECLARE_FUNCTION (gumjs_output_stream_write)
 GUMJS_DECLARE_FUNCTION (gumjs_output_stream_write_all)
-GUMJS_DECLARE_FUNCTION (gumjs_output_stream_write_memory_region)
 static JSValue gumjs_output_stream_write_with_strategy (JSContext * ctx,
     JSValueConst this_val, GumQuickArgs * args, GumQuickWriteStrategy strategy,
     GumQuickCore * core);
@@ -149,8 +147,6 @@ static const JSCFunctionListEntry gumjs_output_stream_entries[] =
   JS_CFUNC_DEF ("_close", 0, gumjs_output_stream_close),
   JS_CFUNC_DEF ("_write", 0, gumjs_output_stream_write),
   JS_CFUNC_DEF ("_writeAll", 0, gumjs_output_stream_write_all),
-  JS_CFUNC_DEF ("_writeMemoryRegion", 0,
-      gumjs_output_stream_write_memory_region),
 };
 
 static const JSClassDef gumjs_unix_input_stream_def =
@@ -747,41 +743,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_output_stream_write_all)
       GUM_QUICK_WRITE_ALL, core);
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_output_stream_write_memory_region)
-{
-  GumQuickObject * self;
-  gconstpointer address;
-  gsize length;
-  JSValue callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
-  GumQuickWriteOperation * op;
-
-  if (!gum_quick_output_stream_get (ctx, this_val, core, &self))
-    return JS_EXCEPTION;
-
-  if (!_gum_quick_args_parse (args, "pZF|V?", &address, &length, &callback,
-      &cancel_val))
-    return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
-    return JS_EXCEPTION;
-
-  if (address == NULL && length > 0)
-    return _gum_quick_throw_literal (ctx, "invalid null pointer");
-
-  op = _gum_quick_object_operation_new (GumQuickWriteOperation, self, callback,
-      gum_quick_write_operation_start, gum_quick_write_operation_dispose);
-  _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
-      user_cancellable);
-  op->strategy = GUM_QUICK_WRITE_ALL;
-  op->bytes = g_bytes_new_static (address, length);
-  /* Pin the pointer/NativeResource JS object until GIO finishes reading it. */
-  op->pinned_source = JS_DupValue (ctx, args->elements[0]);
-  _gum_quick_object_operation_schedule (op);
-
-  return JS_UNDEFINED;
-}
-
 static JSValue
 gumjs_output_stream_write_with_strategy (JSContext * ctx,
                                          JSValueConst this_val,
@@ -810,7 +771,6 @@ gumjs_output_stream_write_with_strategy (JSContext * ctx,
       user_cancellable);
   op->strategy = strategy;
   op->bytes = g_bytes_ref (bytes);
-  op->pinned_source = JS_UNDEFINED;
   _gum_quick_object_operation_schedule (op);
 
   return JS_UNDEFINED;
@@ -876,12 +836,6 @@ gum_quick_write_operation_finish (GOutputStream * stream,
   }
 
   _gum_quick_scope_enter (&scope, op->core);
-
-  if (!JS_IsUndefined (self->pinned_source))
-  {
-    JS_FreeValue (ctx, self->pinned_source);
-    self->pinned_source = JS_UNDEFINED;
-  }
 
   if (self->strategy == GUM_QUICK_WRITE_ALL &&
       bytes_written != g_bytes_get_size (self->bytes))

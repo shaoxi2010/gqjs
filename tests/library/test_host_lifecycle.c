@@ -704,9 +704,9 @@ static void test_multi_vm_class_isolation(void) {
 
     const char *src =
         "globalThis.exercise = function (tag) {\n"
-        "  const n = int64(tag).add(uint64(10).toNumber()).toNumber();\n"
-        "  const p = Memory.alloc(16); p.writeS32(n);\n"
-        "  const kf = new KeyFile().loadFromData('[g]\\nk=' + p.readS32());\n"
+        "  const n = Number(BigInt(tag) + 10n);\n"
+        "  const buf = new Int32Array(4); buf[0] = n;\n"
+        "  const kf = new KeyFile().loadFromData('[g]\\nk=' + buf[0]);\n"
         "  const h = new Checksum('sha256'); h.update(kf.getString('g', 'k'));\n"
         "  let v = n;\n"
         "  if (typeof SqliteDatabase !== 'undefined') {\n"

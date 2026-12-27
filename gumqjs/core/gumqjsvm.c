@@ -13,7 +13,6 @@
 #include "gumquickvalue.h"
 #include "gumquickvariant.h"
 #include "gumscriptscheduler.h"
-#include "gumsourcemap.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -1891,27 +1890,6 @@ typedef struct
   GError * error;
 } GumEvalOp;
 
-static void
-gum_qjs_register_inline_source_map (GumQuickCore * core,
-                                    const gchar * filename,
-                                    const gchar * source)
-{
-  gchar * sm = gum_source_map_try_extract_inline (source);
-
-  if (sm == NULL)
-    return;
-
-  if (core->program->es_assets == NULL)
-  {
-    core->program->es_assets = g_hash_table_new_full (g_str_hash, g_str_equal,
-        g_free, (GDestroyNotify) gum_es_asset_unref);
-  }
-
-  gchar * map_name = g_strconcat (filename, ".map", NULL);
-  g_hash_table_replace (core->program->es_assets, map_name,
-      gum_es_asset_new (map_name, sm, strlen (sm), g_free));
-}
-
 static gboolean
 gum_qjs_check_module_eval_result (GumQuickCore * core,
                                   JSContext * ctx,
@@ -2355,8 +2333,6 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
   stripped = _gum_qjs_strip_shebang (op->source);
   src = (stripped != NULL) ? stripped : op->source;
   len = strlen (src);
-
-  gum_qjs_register_inline_source_map (core, fname, src);
 
   if (!op->want_result && gum_qjs_source_is_module (src, op->filename))
   {
@@ -3490,30 +3466,6 @@ gum_qjs_call_throw_error (GumQjsCall * call,
 {
   g_return_val_if_fail (call != NULL && call->ctx != NULL, JS_EXCEPTION);
   return _gum_quick_throw_error (call->ctx, error);
-}
-
-JSValue
-gum_qjs_int64_to_js (GumQjsCall * call,
-                     gint64 value)
-{
-  GumQuickCore * core = _gum_qjs_script_get_core (call->vm->script);
-  return _gum_quick_int64_new (call->ctx, value, core);
-}
-
-JSValue
-gum_qjs_uint64_to_js (GumQjsCall * call,
-                      guint64 value)
-{
-  GumQuickCore * core = _gum_qjs_script_get_core (call->vm->script);
-  return _gum_quick_uint64_new (call->ctx, value, core);
-}
-
-JSValue
-gum_qjs_pointer_to_js (GumQjsCall * call,
-                       gpointer value)
-{
-  GumQuickCore * core = _gum_qjs_script_get_core (call->vm->script);
-  return _gum_quick_native_pointer_new (call->ctx, value, core);
 }
 
 JSValue

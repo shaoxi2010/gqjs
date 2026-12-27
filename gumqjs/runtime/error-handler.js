@@ -35,11 +35,11 @@ Error.prepareStackTrace = (error, stack) => {
       }
 
       if (lineNumber > 0) {
-        const position = mapSourcePosition({
+        const position = {
           source: fileName,
           line: lineNumber,
           column: columnNumber > 0 ? columnNumber - 1 : 0
-        });
+        };
 
         if (firstSourcePosition === null)
           firstSourcePosition = position;
@@ -63,27 +63,3 @@ Error.prepareStackTrace = (error, stack) => {
 
   return error.toString();
 };
-
-/*
- * Based on https://github.com/evanw/node-source-map-support
- */
-
-const sourceMapCache = Object.create(null);
-
-function mapSourcePosition(position) {
-  let item = sourceMapCache[position.source];
-  if (item === undefined) {
-    item = sourceMapCache[position.source] = {
-      map: Script._findSourceMap(position.source)
-    };
-  }
-
-  if (item.map !== null) {
-    const originalPosition = item.map.resolve(position);
-
-    if (originalPosition !== null)
-      return originalPosition;
-  }
-
-  return position;
-}
