@@ -546,7 +546,7 @@ gum_quick_exec_op_start (GumQuickExecOperation * self)
 {
   GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
   GMainContext * js_ctx =
-      gum_script_scheduler_get_js_context (op->core->scheduler);
+      op->core->js_context;
   GBytes * input = (self->stdin_bytes != NULL)
       ? g_bytes_ref (self->stdin_bytes)
       : g_bytes_new_static ("", 0);
@@ -710,7 +710,7 @@ gum_quick_wait_op_start (GumQuickWaitOperation * self)
 {
   GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
   GMainContext * js_ctx =
-      gum_script_scheduler_get_js_context (op->core->scheduler);
+      op->core->js_context;
 
   g_main_context_push_thread_default (js_ctx);
   g_subprocess_wait_async (G_SUBPROCESS (op->object->handle),

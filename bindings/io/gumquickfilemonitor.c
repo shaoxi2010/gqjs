@@ -241,7 +241,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
   if (!_gum_quick_args_parse (args, "sF", &path, &callback))
     return JS_EXCEPTION;
 
-  js_ctx = gum_script_scheduler_get_js_context (core->scheduler);
+  js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
   file = g_file_new_for_path (path);
   monitor = g_file_monitor (file, G_FILE_MONITOR_WATCH_MOVES, NULL, &error);

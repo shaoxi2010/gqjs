@@ -457,7 +457,7 @@ gum_quick_dbus_get_op_start (GumQuickDBusGetOperation * self)
 {
   GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
   GMainContext * js_ctx =
-      gum_script_scheduler_get_js_context (op->core->scheduler);
+      op->core->js_context;
 
   g_main_context_push_thread_default (js_ctx);
   g_bus_get (self->bus_type, op->cancellable,
@@ -599,7 +599,7 @@ gum_quick_dbus_call_op_start (GumQuickDBusCallOperation * self)
 {
   GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
   GMainContext * js_ctx =
-      gum_script_scheduler_get_js_context (op->core->scheduler);
+      op->core->js_context;
 
   g_main_context_push_thread_default (js_ctx);
   g_dbus_connection_call (G_DBUS_CONNECTION (op->object->handle),
@@ -718,7 +718,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_subscribe_signal)
   sub->conn = g_object_ref (G_DBUS_CONNECTION (self->handle));
   sub->callback = JS_DupValue (ctx, callback);
 
-  js_ctx = gum_script_scheduler_get_js_context (core->scheduler);
+  js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
   sub->sub_id = g_dbus_connection_signal_subscribe (sub->conn, sender, iface,
       member, path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_dbus_signal,
@@ -858,7 +858,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_own_name)
   o->module = parent;
   o->callback = JS_DupValue (ctx, callback);
 
-  js_ctx = gum_script_scheduler_get_js_context (core->scheduler);
+  js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
   o->name_id = g_bus_own_name_on_connection (G_DBUS_CONNECTION (self->handle),
       name,
@@ -1425,7 +1425,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_export_object)
   ex->reg_ids = g_array_new (FALSE, FALSE, sizeof (guint));
   ex->handlers = JS_DupValue (ctx, handlers);
 
-  js_ctx = gum_script_scheduler_get_js_context (core->scheduler);
+  js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
   for (int i = 0; node->interfaces[i] != NULL; i++)
   {

@@ -281,7 +281,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_on_signal)
   g_source_set_callback (source, on_unix_signal_dispatch, w,
       (GDestroyNotify) gum_quick_signal_watcher_unref);
   g_source_attach (source,
-      gum_script_scheduler_get_js_context (core->scheduler));
+      core->js_context);
 
   g_hash_table_add (parent->signal_sources, w);
   JS_SetOpaque (wrapper, w);

@@ -173,7 +173,7 @@ _gum_quick_core_init (GumQuickCore * self,
                       GumQuickLogEmitter log_emitter,
                       GumQuickErrorEmitter error_emitter,
                       gpointer emitter_data,
-                      GumScriptScheduler * scheduler)
+                      GMainContext * js_context)
 {
   JSRuntime * rt;
   JSValue obj, proto;
@@ -185,7 +185,7 @@ _gum_quick_core_init (GumQuickCore * self,
   self->log_emitter = log_emitter;
   self->error_emitter = error_emitter;
   self->emitter_data = emitter_data;
-  self->scheduler = scheduler;
+  self->js_context = js_context;
   self->rt = rt;
   self->ctx = ctx;
   self->module_data =
@@ -292,8 +292,7 @@ gum_quick_core_notify_flushed (GumQuickCore * self,
   source = g_idle_source_new ();
   g_source_set_callback (source, (GSourceFunc) gum_quick_flush_callback_notify,
       cb, (GDestroyNotify) gum_quick_flush_callback_free);
-  g_source_attach (source,
-      gum_script_scheduler_get_js_context (self->scheduler));
+  g_source_attach (source, self->js_context);
   g_source_unref (source);
 }
 
@@ -633,8 +632,7 @@ _gum_quick_scope_perform_pending_io (GumQuickScope * self)
     {
       if (!g_source_is_destroyed (source))
       {
-        g_source_attach (source,
-            gum_script_scheduler_get_js_context (core->scheduler));
+        g_source_attach (source, core->js_context);
       }
 
       g_source_unref (source);
@@ -659,8 +657,7 @@ _gum_quick_scope_perform_pending_io (GumQuickScope * self)
       g_source_set_priority (src, G_PRIORITY_LOW);
       g_source_set_callback (src,
           G_SOURCE_FUNC (gum_quick_core_drain_deferred_jobs), core, NULL);
-      g_source_attach (src,
-          gum_script_scheduler_get_js_context (core->scheduler));
+      g_source_attach (src, core->js_context);
       core->pending_jobs_source = src;
     }
   }
@@ -799,8 +796,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
   gsource = g_idle_source_new ();
   g_source_set_callback (gsource, (GSourceFunc) gum_quick_core_init_module,
       op, NULL);
-  g_source_attach (gsource,
-      gum_script_scheduler_get_js_context (core->scheduler));
+  g_source_attach (gsource, core->js_context);
   g_source_unref (gsource);
 
   _gum_quick_core_pin (core);

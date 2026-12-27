@@ -64,7 +64,7 @@ struct _GumQuickObjectOperation
   GumQuickCore * core;
 
   JSValue wrapper;
-  GumScriptJob * job;
+  GumQuickObjectOperationFunc perform;
   GSList * pending_dependencies;
   gsize size;
   GumQuickObjectOperationFunc dispose;
@@ -79,7 +79,7 @@ struct _GumQuickModuleOperation
 
   GumQuickCore * core;
 
-  GumScriptJob * job;
+  GumQuickModuleOperationFunc perform;
   gsize size;
   GumQuickModuleOperationFunc dispose;
   GumQuickCancelLink cancel_link;

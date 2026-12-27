@@ -543,7 +543,7 @@ gum_quick_datagram_send_operation_start (GumQuickDatagramSendOperation * self)
   {
     GResolver * resolver = g_resolver_get_default ();
     GMainContext * js_ctx =
-        gum_script_scheduler_get_js_context (op->core->scheduler);
+        op->core->js_context;
     g_main_context_push_thread_default (js_ctx);
     g_resolver_lookup_by_name_async (resolver, self->host, op->cancellable,
         (GAsyncReadyCallback) gum_quick_datagram_send_resolve_finish, self);
@@ -620,7 +620,7 @@ gum_quick_datagram_send_try_now (GumQuickDatagramSendOperation * self)
   if (sent < 0 && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
   {
     GMainContext * js_ctx =
-        gum_script_scheduler_get_js_context (op->core->scheduler);
+        op->core->js_context;
     g_clear_error (&error);
     self->source = g_socket_create_source (sock, G_IO_OUT, op->cancellable);
     g_source_set_callback (self->source,
@@ -763,7 +763,7 @@ gum_quick_datagram_receive_operation_start (
   GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
   GSocket * sock = G_SOCKET (op->object->handle);
   GMainContext * js_ctx =
-      gum_script_scheduler_get_js_context (op->core->scheduler);
+      op->core->js_context;
   GSocketAddress * from = NULL;
   GError * error = NULL;
   gssize n;

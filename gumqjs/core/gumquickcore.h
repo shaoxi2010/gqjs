@@ -11,7 +11,6 @@
 
 #include "gumquickesm.h"
 #include "gumqjsvm.h"
-#include "gumscriptscheduler.h"
 
 #define GUM_QUICK_CORE_ATOM(core, name) \
     core->G_PASTE (atom_for_, name)
@@ -42,7 +41,7 @@ struct _GumQuickCore
   GumQuickLogEmitter log_emitter;
   GumQuickErrorEmitter error_emitter;
   gpointer emitter_data;
-  GumScriptScheduler * scheduler;
+  GMainContext * js_context;
   JSRuntime * rt;
   JSContext * ctx;
   GHashTable * module_data;
@@ -99,7 +98,7 @@ G_GNUC_INTERNAL void _gum_quick_core_init (GumQuickCore * self,
     GumQjsVm * vm, JSContext * ctx, JSValue ns, GRecMutex * mutex,
     GumESProgram * program, GumQuickLogEmitter log_emitter,
     GumQuickErrorEmitter error_emitter, gpointer emitter_data,
-    GumScriptScheduler * scheduler);
+    GMainContext * js_context);
 
 G_GNUC_INTERNAL gboolean _gum_quick_core_flush (GumQuickCore * self,
     GumQuickFlushNotify flush_notify, gpointer flush_data,

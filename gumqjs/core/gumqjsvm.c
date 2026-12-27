@@ -21,7 +21,6 @@
 #include "gumquicksubprocess.h"
 #include "gumquickvalue.h"
 #include "gumquickvariant.h"
-#include "gumscriptscheduler.h"
 #ifdef HAVE_SQLITE
 # include "gumquickdatabase.h"
 #endif
@@ -93,11 +92,15 @@ struct _GumQjsVm
 {
   GObject parent;
 
-  GumScriptScheduler * scheduler;
   GMainContext * js_context;      /* reffed for VM lifetime; safe for quit() */
   GMainContext * creator_context;
   gpointer owner_thread;          /* atomic GThread* for non-threaded VMs */
   gboolean threaded;
+
+  GMutex thread_mutex;
+  GThread * js_thread;            /* atomic GThread* for threaded VMs */
+  GMainLoop * js_loop;            /* protected by thread_mutex */
+  gboolean thread_stopped;        /* protected by thread_mutex */
 
   JSRuntime * rt;
   JSContext * ctx;
@@ -289,16 +292,99 @@ typedef struct
   gboolean done;
 } GumVmSyncJob;
 
-static GumScriptScheduler *
-gum_qjs_vm_ref_scheduler (GumQjsVm * self)
+typedef struct
 {
-  GumScriptScheduler * scheduler = NULL;
+  GumQjsVm * vm;
+  GMainContext * js_context;
+  GMainLoop * js_loop;
+} GumBgLoopStartData;
 
-  g_mutex_lock (&self->state_mutex);
-  if (self->scheduler != NULL)
-    scheduler = g_object_ref (self->scheduler);
-  g_mutex_unlock (&self->state_mutex);
-  return scheduler;
+static gpointer
+gum_qjs_vm_run_bg_loop (gpointer user_data)
+{
+  GumBgLoopStartData * d = user_data;
+  GumQjsVm * self = d->vm;
+  GMainContext * ctx = d->js_context;
+  GMainLoop * loop = d->js_loop;
+
+  g_slice_free (GumBgLoopStartData, d);
+
+  /* Publication barrier: ensure start_bg_thread() published self->js_thread. */
+  g_mutex_lock (&self->thread_mutex);
+  g_mutex_unlock (&self->thread_mutex);
+
+  g_main_context_push_thread_default (ctx);
+  g_main_loop_run (loop);
+  g_main_context_pop_thread_default (ctx);
+
+  g_main_loop_unref (loop);
+  g_main_context_unref (ctx);
+  return NULL;
+}
+
+static gboolean
+gum_qjs_vm_quit_bg_loop (GMainLoop * loop)
+{
+  g_main_loop_quit (loop);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+gum_qjs_vm_start_bg_thread (GumQjsVm * self)
+{
+  if (!self->threaded || g_atomic_pointer_get (&self->js_thread) != NULL)
+    return;
+
+  g_mutex_lock (&self->thread_mutex);
+  if (!self->thread_stopped && self->js_thread == NULL)
+  {
+    GumBgLoopStartData * d = g_slice_new (GumBgLoopStartData);
+    self->js_loop = g_main_loop_new (self->js_context, TRUE);
+    d->vm = self;
+    d->js_context = g_main_context_ref (self->js_context);
+    d->js_loop = g_main_loop_ref (self->js_loop);
+    g_atomic_pointer_set (&self->js_thread,
+        g_thread_new ("gum-js-loop", gum_qjs_vm_run_bg_loop, d));
+  }
+  g_mutex_unlock (&self->thread_mutex);
+}
+
+static void
+gum_qjs_vm_stop_bg_thread (GumQjsVm * self)
+{
+  GThread * js_thread;
+  GMainLoop * loop;
+
+  g_mutex_lock (&self->thread_mutex);
+  self->thread_stopped = TRUE;
+  js_thread = g_atomic_pointer_get (&self->js_thread);
+  loop = g_steal_pointer (&self->js_loop);
+  g_atomic_pointer_set (&self->js_thread, NULL);
+  g_mutex_unlock (&self->thread_mutex);
+
+  if (js_thread == NULL)
+    return;
+
+  if (g_thread_self () == js_thread)
+  {
+    /* Avoid EDEADLK self-join when teardown runs on the background thread itself. */
+    g_main_loop_quit (loop);
+    g_main_loop_unref (loop);
+    g_thread_unref (js_thread);
+  }
+  else
+  {
+    GSource * src = g_idle_source_new ();
+    g_source_set_priority (src, G_PRIORITY_LOW);
+    g_source_set_callback (src, (GSourceFunc) gum_qjs_vm_quit_bg_loop,
+        g_main_loop_ref (loop), (GDestroyNotify) g_main_loop_unref);
+    g_source_attach (src, self->js_context);
+    g_source_unref (src);
+    g_main_context_wakeup (self->js_context);
+
+    g_thread_join (js_thread);
+    g_main_loop_unref (loop);
+  }
 }
 
 static gboolean
@@ -320,11 +406,8 @@ gum_qjs_vm_is_on_js_thread (GumQjsVm * self)
 
   if (self->threaded)
   {
-    GumScriptScheduler * sched = gum_qjs_vm_ref_scheduler (self);
-    gboolean on_js = (sched != NULL) &&
-        gum_script_scheduler_is_js_thread (sched);
-    g_clear_object (&sched);
-    return on_js;
+    GThread * js_thread = g_atomic_pointer_get (&self->js_thread);
+    return js_thread != NULL && js_thread == g_thread_self ();
   }
 
   return g_atomic_pointer_get (&self->owner_thread) == g_thread_self ();
@@ -396,14 +479,7 @@ gum_qjs_vm_post_job_ex (GumQjsVm * self,
   g_main_context_wakeup (self->js_context);
 
   if (self->threaded && (allow_during_closing || !g_atomic_int_get (&self->closing)))
-  {
-    GumScriptScheduler * sched = gum_qjs_vm_ref_scheduler (self);
-    if (sched != NULL)
-    {
-      gum_script_scheduler_start (sched);
-      g_object_unref (sched);
-    }
-  }
+    gum_qjs_vm_start_bg_thread (self);
 }
 
 static void
@@ -519,14 +595,7 @@ gum_qjs_vm_run_sync (GumQjsVm * self,
   g_main_context_wakeup (self->js_context);
 
   if (self->threaded && !g_atomic_int_get (&self->closing))
-  {
-    GumScriptScheduler * sched = gum_qjs_vm_ref_scheduler (self);
-    if (sched != NULL)
-    {
-      gum_script_scheduler_start (sched);
-      g_object_unref (sched);
-    }
-  }
+    gum_qjs_vm_start_bg_thread (self);
 
   g_mutex_lock (&job->mutex);
   while (!job->done)
@@ -718,6 +787,7 @@ gum_qjs_vm_class_init (GumQjsVmClass * klass)
 static void
 gum_qjs_vm_init (GumQjsVm * self)
 {
+  g_mutex_init (&self->thread_mutex);
   g_rec_mutex_init (&self->scope_mutex);
   g_mutex_init (&self->unload_mutex);
   g_cond_init (&self->unload_cond);
@@ -1266,7 +1336,6 @@ gum_qjs_vm_do_start_unload (GumQjsVm * self,
 static void
 gum_qjs_vm_close_internal (GumQjsVm * self)
 {
-  GumScriptScheduler * scheduler;
   GMainContext * js_ctx;
   gboolean on_js;
   GPtrArray * sync_sources_to_cancel = NULL;
@@ -1326,8 +1395,6 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
   g_atomic_int_set (&self->quit_requested, TRUE);
   self->flushed = TRUE;
 
-  scheduler = g_steal_pointer (&self->scheduler);
-
   if (self->pending_sync_sources->len > 0)
   {
     sync_sources_to_cancel = self->pending_sync_sources;
@@ -1346,11 +1413,7 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
     g_ptr_array_unref (sync_sources_to_cancel);
   }
 
-  if (scheduler != NULL)
-  {
-    gum_script_scheduler_stop (scheduler);
-    g_object_unref (scheduler);
-  }
+  gum_qjs_vm_stop_bg_thread (self);
 
   if (on_js && !self->threaded && js_ctx != NULL)
   {
@@ -1416,6 +1479,7 @@ gum_qjs_vm_finalize (GObject * object)
   g_cond_clear (&self->unload_cond);
   g_mutex_clear (&self->unload_mutex);
   g_rec_mutex_clear (&self->scope_mutex);
+  g_mutex_clear (&self->thread_mutex);
 
   G_OBJECT_CLASS (gum_qjs_vm_parent_class)->finalize (object);
 }
@@ -1455,7 +1519,7 @@ gum_qjs_vm_do_init_context (GumQjsVm * self,
 
   _gum_quick_core_init (core, self, ctx, global_obj, &self->scope_mutex,
       program, gum_qjs_vm_emit_log, gum_qjs_vm_emit_error, self,
-      self->scheduler);
+      self->js_context);
 
   core->current_scope = &init_scope;
 
@@ -1516,7 +1580,6 @@ gum_qjs_vm_new_internal (GMainContext * js_context,
                          GError ** error)
 {
   GumQjsVm * self;
-  GMainContext * js_ctx;
   GumInitContextOp init_op = { 0 };
 
   self = g_object_new (GUM_TYPE_QJS_VM, NULL);
@@ -1524,24 +1587,10 @@ gum_qjs_vm_new_internal (GMainContext * js_context,
   self->creator_context = g_main_context_ref_thread_default ();
   g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
 
-  if (threaded)
-  {
-    self->scheduler = gum_script_scheduler_new ();
-  }
-  else if (js_context != NULL)
-  {
-    self->scheduler = gum_script_scheduler_new_with_context (js_context);
-  }
+  if (threaded || js_context == NULL)
+    self->js_context = g_main_context_new ();
   else
-  {
-    /* Standalone private GMainContext: never collides with g_main_context_default(). */
-    GMainContext * private_ctx = g_main_context_new ();
-    self->scheduler = gum_script_scheduler_new_with_context (private_ctx);
-    g_main_context_unref (private_ctx);
-  }
-
-  js_ctx = gum_script_scheduler_get_js_context (self->scheduler);
-  self->js_context = g_main_context_ref (js_ctx);
+    self->js_context = g_main_context_ref (js_context);
 
   if (!gum_qjs_vm_run_sync (self, gum_qjs_vm_do_init_context, &init_op) ||
       !init_op.ok)

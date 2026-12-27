@@ -198,6 +198,59 @@ gum_quick_object_free (GumQuickObject * self)
   g_slice_free (GumQuickObject, self);
 }
 
+typedef struct _GumQuickOpDispatch GumQuickOpDispatch;
+
+struct _GumQuickOpDispatch
+{
+  GMainContext * js_context;
+  void (* perform) (gpointer op);
+  gpointer op;
+};
+
+static gboolean
+gum_quick_op_dispatch_invoke (GumQuickOpDispatch * d)
+{
+  g_main_context_push_thread_default (d->js_context);
+  d->perform (d->op);
+  g_main_context_pop_thread_default (d->js_context);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+gum_quick_op_dispatch_free (GumQuickOpDispatch * d)
+{
+  g_main_context_unref (d->js_context);
+  g_slice_free (GumQuickOpDispatch, d);
+}
+
+static void
+gum_quick_dispatch_on_js_context (GMainContext * js_context,
+                                  void (* perform) (gpointer op),
+                                  gpointer op)
+{
+  if (g_main_context_is_owner (js_context))
+  {
+    g_main_context_push_thread_default (js_context);
+    perform (op);
+    g_main_context_pop_thread_default (js_context);
+  }
+  else
+  {
+    GumQuickOpDispatch * d = g_slice_new (GumQuickOpDispatch);
+    GSource * source = g_idle_source_new ();
+
+    d->js_context = g_main_context_ref (js_context);
+    d->perform = perform;
+    d->op = op;
+
+    g_source_set_callback (source,
+        (GSourceFunc) gum_quick_op_dispatch_invoke,
+        d, (GDestroyNotify) gum_quick_op_dispatch_free);
+    g_source_attach (source, js_context);
+    g_source_unref (source);
+  }
+}
+
 gpointer
 _gum_quick_object_operation_alloc (gsize size,
                                    GumQuickObject * object,
@@ -219,8 +272,7 @@ _gum_quick_object_operation_alloc (gsize size,
   op->core = core;
 
   op->wrapper = JS_DupValue (ctx, object->wrapper);
-  op->job = gum_script_job_new (core->scheduler, (GumScriptJobFunc) perform, op,
-      (GDestroyNotify) gum_quick_object_operation_free);
+  op->perform = perform;
   op->pending_dependencies = NULL;
   op->size = size;
   op->dispose = dispose;
@@ -281,7 +333,8 @@ _gum_quick_object_operation_schedule (gpointer self)
   GumQuickObjectOperation * op = self;
 
   op->object->num_active_operations++;
-  gum_script_job_start_on_js_thread (op->job);
+  gum_quick_dispatch_on_js_context (op->core->js_context,
+      (void (*) (gpointer)) op->perform, op);
 }
 
 void
@@ -353,7 +406,7 @@ gum_quick_try_schedule_if_idle_operation_perform (
 void
 _gum_quick_object_operation_finish (GumQuickObjectOperation * self)
 {
-  gum_script_job_free (self->job);
+  gum_quick_object_operation_free (self);
 }
 
 gpointer
@@ -376,8 +429,7 @@ _gum_quick_module_operation_alloc (gsize size,
 
   op->core = core;
 
-  op->job = gum_script_job_new (core->scheduler, (GumScriptJobFunc) perform, op,
-      (GDestroyNotify) gum_quick_module_operation_free);
+  op->perform = perform;
   op->size = size;
   op->dispose = dispose;
 
@@ -421,11 +473,12 @@ _gum_quick_module_operation_schedule (gpointer self)
 {
   GumQuickModuleOperation * op = self;
 
-  gum_script_job_start_on_js_thread (op->job);
+  gum_quick_dispatch_on_js_context (op->core->js_context,
+      (void (*) (gpointer)) op->perform, op);
 }
 
 void
 _gum_quick_module_operation_finish (GumQuickModuleOperation * self)
 {
-  gum_script_job_free (self->job);
+  gum_quick_module_operation_free (self);
 }
