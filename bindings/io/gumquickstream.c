@@ -258,29 +258,39 @@ gumjs_get_parent_module (GumQuickCore * core)
   return _gum_quick_core_load_module_data (core, "stream");
 }
 
-JSValue
-_gum_quick_stream_wrap_input (GumQuickCore * core,
-                              GInputStream * stream)
+static JSValue
+gum_quick_stream_wrap_object (GumQuickCore * core,
+                              gpointer handle,
+                              JSClassID klass)
 {
   GumQuickStream * parent = gumjs_get_parent_module (core);
   JSContext * ctx = core->ctx;
   GumQuickObject * cached;
   JSValue wrapper;
 
-  if (stream == NULL)
+  if (handle == NULL)
     return JS_NULL;
 
-  cached = _gum_quick_object_manager_lookup (&parent->objects, stream);
+  cached = _gum_quick_object_manager_lookup (&parent->objects, handle);
   if (cached != NULL)
     return JS_DupValue (ctx, cached->wrapper);
 
-  wrapper = JS_NewObjectClass (ctx, parent->input_stream_class);
+  wrapper = JS_NewObjectClass (ctx, klass);
   if (JS_IsException (wrapper))
     return JS_EXCEPTION;
 
   _gum_quick_object_manager_add (&parent->objects, ctx, wrapper,
-      g_object_ref (stream));
+      g_object_ref (handle));
   return wrapper;
+}
+
+JSValue
+_gum_quick_stream_wrap_input (GumQuickCore * core,
+                              GInputStream * stream)
+{
+  GumQuickStream * parent = gumjs_get_parent_module (core);
+  return gum_quick_stream_wrap_object (core, stream,
+      parent->input_stream_class);
 }
 
 JSValue
@@ -288,24 +298,8 @@ _gum_quick_stream_wrap_output (GumQuickCore * core,
                                GOutputStream * stream)
 {
   GumQuickStream * parent = gumjs_get_parent_module (core);
-  JSContext * ctx = core->ctx;
-  GumQuickObject * cached;
-  JSValue wrapper;
-
-  if (stream == NULL)
-    return JS_NULL;
-
-  cached = _gum_quick_object_manager_lookup (&parent->objects, stream);
-  if (cached != NULL)
-    return JS_DupValue (ctx, cached->wrapper);
-
-  wrapper = JS_NewObjectClass (ctx, parent->output_stream_class);
-  if (JS_IsException (wrapper))
-    return JS_EXCEPTION;
-
-  _gum_quick_object_manager_add (&parent->objects, ctx, wrapper,
-      g_object_ref (stream));
-  return wrapper;
+  return gum_quick_stream_wrap_object (core, stream,
+      parent->output_stream_class);
 }
 
 static gboolean
@@ -345,12 +339,14 @@ gum_quick_io_stream_get_substream (JSContext * ctx,
       : GUM_QUICK_CORE_ATOM (core, cachedInput);
 
   wrapper = JS_GetProperty (ctx, this_val, cache_atom);
-  if (!JS_IsUndefined (wrapper))
+  if (JS_IsException (wrapper) || !JS_IsUndefined (wrapper))
     return wrapper;
 
   handle = is_output
       ? (gpointer) g_io_stream_get_output_stream (self->handle)
       : (gpointer) g_io_stream_get_input_stream (self->handle);
+  if (handle == NULL)
+    return JS_NULL;
 
   cached = _gum_quick_object_manager_lookup (&parent->objects, handle);
   if (cached != NULL)
@@ -567,6 +563,8 @@ gumjs_input_stream_read_with_strategy (JSContext * ctx,
     return JS_EXCEPTION;
   if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
+  if (size > (gsize) G_MAXINT32)
+    return _gum_quick_throw_literal (ctx, "read size too large");
 
   /* GLib g_malloc(0) returns NULL, which fails GIO's non-null buffer assertion */
   buffer = g_try_malloc (MAX (size, 1));
@@ -663,9 +661,31 @@ gum_quick_read_operation_finish (GInputStream * stream,
   }
 
   if (emit_data)
-    argv[1] = JS_NewArrayBufferCopy (ctx, self->buffer, bytes_read);
+  {
+    if (bytes_read > 0 && bytes_read >= self->buffer_size / 2)
+    {
+      gpointer stolen = g_steal_pointer (&self->buffer);
+      argv[1] = JS_NewArrayBuffer (ctx, stolen, bytes_read,
+          _gum_quick_array_buffer_free, stolen, FALSE);
+      if (JS_IsException (argv[1]))
+        g_free (stolen);
+    }
+    else
+    {
+      argv[1] = JS_NewArrayBufferCopy (ctx, self->buffer, bytes_read);
+    }
+
+    if (JS_IsException (argv[1]))
+    {
+      JS_FreeValue (ctx, argv[0]);
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
+  }
   else
+  {
     argv[1] = JS_NULL;
+  }
 
   _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED,
       G_N_ELEMENTS (argv), argv);
@@ -775,7 +795,7 @@ gumjs_output_stream_write_with_strategy (JSContext * ctx,
   _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
       user_cancellable);
   op->strategy = strategy;
-  op->bytes = g_bytes_ref (bytes);
+  op->bytes = _gum_quick_args_steal_bytes (args, bytes);
   _gum_quick_object_operation_schedule (op);
 
   return JS_UNDEFINED;
@@ -922,8 +942,13 @@ gum_quick_unix_stream_ctor_args_parse (GumQuickArgs * args,
 {
   JSValue options = JS_NULL;
 
-  if (!_gum_quick_args_parse (args, "i|O", fd, &options))
+  if (!_gum_quick_args_parse (args, "i|O?", fd, &options))
     return FALSE;
+  if (*fd < 0)
+  {
+    _gum_quick_throw_literal (args->ctx, "invalid file descriptor");
+    return FALSE;
+  }
 
   *auto_close = FALSE;
   if (!JS_IsNull (options))

@@ -11,6 +11,104 @@
 
 #include <string.h>
 
+/*
+ * In-memory GTlsDatabase backed strictly by caller-supplied CA certificates so
+ * inline tls.ca replaces (rather than supplements) the OS system trust store.
+ */
+#define GUM_TYPE_QUICK_MEMORY_TLS_DATABASE \
+    (gum_quick_memory_tls_database_get_type ())
+G_DECLARE_FINAL_TYPE (GumQuickMemoryTlsDatabase, gum_quick_memory_tls_database,
+    GUM, QUICK_MEMORY_TLS_DATABASE, GTlsDatabase)
+
+struct _GumQuickMemoryTlsDatabase
+{
+  GTlsDatabase parent_instance;
+  GList * ca_certs;
+};
+
+G_DEFINE_TYPE (GumQuickMemoryTlsDatabase, gum_quick_memory_tls_database,
+    G_TYPE_TLS_DATABASE)
+
+static void
+gum_quick_memory_tls_database_finalize (GObject * object)
+{
+  GumQuickMemoryTlsDatabase * self = GUM_QUICK_MEMORY_TLS_DATABASE (object);
+
+  g_list_free_full (self->ca_certs, g_object_unref);
+  self->ca_certs = NULL;
+
+  G_OBJECT_CLASS (gum_quick_memory_tls_database_parent_class)->finalize (
+      object);
+}
+
+static GTlsCertificateFlags
+gum_quick_memory_tls_database_verify_chain (GTlsDatabase * database,
+                                            GTlsCertificate * chain,
+                                            const gchar * purpose,
+                                            GSocketConnectable * identity,
+                                            GTlsInteraction * interaction,
+                                            GTlsDatabaseVerifyFlags flags,
+                                            GCancellable * cancellable,
+                                            GError ** error)
+{
+  GumQuickMemoryTlsDatabase * self = GUM_QUICK_MEMORY_TLS_DATABASE (database);
+  GTlsCertificateFlags best_errors = G_TLS_CERTIFICATE_UNKNOWN_CA;
+  gboolean matched_issuer = FALSE;
+
+  (void) purpose;
+  (void) interaction;
+  (void) flags;
+
+  if (g_cancellable_set_error_if_cancelled (cancellable, error))
+    return G_TLS_CERTIFICATE_GENERIC_ERROR;
+
+  for (GList * l = self->ca_certs; l != NULL; l = l->next)
+  {
+    GTlsCertificateFlags errs = g_tls_certificate_verify (chain, identity,
+        G_TLS_CERTIFICATE (l->data));
+    if (errs == 0)
+      return 0;
+
+    if (!matched_issuer && (errs & G_TLS_CERTIFICATE_UNKNOWN_CA) == 0)
+    {
+      best_errors = errs;
+      matched_issuer = TRUE;
+    }
+    else if (!matched_issuer)
+    {
+      best_errors = errs;
+    }
+  }
+
+  return best_errors;
+}
+
+static void
+gum_quick_memory_tls_database_class_init (
+    GumQuickMemoryTlsDatabaseClass * klass)
+{
+  GObjectClass * object_class = G_OBJECT_CLASS (klass);
+  GTlsDatabaseClass * db_class = G_TLS_DATABASE_CLASS (klass);
+
+  object_class->finalize = gum_quick_memory_tls_database_finalize;
+  db_class->verify_chain = gum_quick_memory_tls_database_verify_chain;
+}
+
+static void
+gum_quick_memory_tls_database_init (GumQuickMemoryTlsDatabase * self)
+{
+  self->ca_certs = NULL;
+}
+
+static GTlsDatabase *
+gum_quick_memory_tls_database_new (GList * ca_certs)
+{
+  GumQuickMemoryTlsDatabase * db = g_object_new (
+      GUM_TYPE_QUICK_MEMORY_TLS_DATABASE, NULL);
+  db->ca_certs = ca_certs;
+  return G_TLS_DATABASE (db);
+}
+
 GumQuickTlsConfig *
 _gum_quick_tls_config_ref (GumQuickTlsConfig * cfg)
 {
@@ -28,7 +126,6 @@ _gum_quick_tls_config_unref (GumQuickTlsConfig * cfg)
   g_free (cfg->server_name);
   g_clear_object (&cfg->certificate);
   g_clear_object (&cfg->ca_database);
-  g_list_free_full (cfg->ca_certs, g_object_unref);
   g_free (cfg);
 }
 
@@ -71,7 +168,7 @@ gum_tls_parse_ca_pem_list (const gchar * pem,
       g_list_free_full (list, g_object_unref);
       return FALSE;
     }
-    list = g_list_append (list, cert);
+    list = g_list_prepend (list, cert);
     cursor = end + strlen (end_marker);
   }
 
@@ -82,7 +179,7 @@ gum_tls_parse_ca_pem_list (const gchar * pem,
     return FALSE;
   }
 
-  *out_list = list;
+  *out_list = g_list_reverse (list);
   return TRUE;
 }
 
@@ -94,6 +191,7 @@ gum_tls_read_opt_string (JSContext * ctx,
 {
   JSValue v = JS_GetPropertyStr (ctx, obj, prop);
   const char * s;
+  size_t len = 0;
 
   *out_str = NULL;
   if (JS_IsException (v))
@@ -110,11 +208,17 @@ gum_tls_read_opt_string (JSContext * ctx,
     return FALSE;
   }
 
-  s = JS_ToCString (ctx, v);
+  s = JS_ToCStringLen (ctx, &len, v);
   JS_FreeValue (ctx, v);
   if (s == NULL)
     return FALSE;
-  *out_str = g_strdup (s);
+  if (memchr (s, '\0', len) != NULL)
+  {
+    JS_FreeCString (ctx, s);
+    JS_ThrowTypeError (ctx, "tls.%s must not contain embedded NUL bytes", prop);
+    return FALSE;
+  }
+  *out_str = g_strndup (s, len);
   JS_FreeCString (ctx, s);
   return TRUE;
 }
@@ -319,11 +423,14 @@ _gum_quick_tls_config_parse (JSContext * ctx,
   }
   else if (ca != NULL)
   {
-    if (!gum_tls_parse_ca_pem_list (ca, &cfg->ca_certs, &error))
+    GList * ca_certs = NULL;
+
+    if (!gum_tls_parse_ca_pem_list (ca, &ca_certs, &error))
     {
       _gum_quick_throw_error (ctx, &error);
       goto cleanup;
     }
+    cfg->ca_database = gum_quick_memory_tls_database_new (ca_certs);
   }
 
   *out_config = cfg;
@@ -343,36 +450,16 @@ cleanup:
 }
 
 static gboolean
-gum_quick_tls_on_accept_certificate (GTlsConnection * conn,
-                                     GTlsCertificate * peer_cert,
-                                     GTlsCertificateFlags errors,
-                                     gpointer user_data)
+gum_quick_tls_accept_all_certificates (GTlsConnection * conn,
+                                       GTlsCertificate * peer_cert,
+                                       GTlsCertificateFlags errors,
+                                       gpointer user_data)
 {
-  GumQuickTlsConfig * cfg = user_data;
-  GSocketConnectable * identity = NULL;
-
+  (void) conn;
+  (void) peer_cert;
   (void) errors;
-
-  if (!cfg->reject_unauthorized)
-    return TRUE;
-
-  if (cfg->ca_certs == NULL)
-    return FALSE;
-
-  if (G_IS_TLS_CLIENT_CONNECTION (conn))
-  {
-    identity = g_tls_client_connection_get_server_identity (
-        G_TLS_CLIENT_CONNECTION (conn));
-  }
-
-  for (GList * l = cfg->ca_certs; l != NULL; l = l->next)
-  {
-    GTlsCertificate * ca = G_TLS_CERTIFICATE (l->data);
-    if (g_tls_certificate_verify (peer_cert, identity, ca) == 0)
-      return TRUE;
-  }
-
-  return FALSE;
+  (void) user_data;
+  return TRUE;
 }
 
 static void
@@ -405,14 +492,10 @@ gum_quick_socket_client_on_event (GSocketClient * client,
   if (cfg->ca_database != NULL)
     g_tls_connection_set_database (tls_conn, cfg->ca_database);
   if (!cfg->reject_unauthorized)
-    g_tls_client_connection_set_validation_flags (tls_client, 0);
-
-  if (!cfg->reject_unauthorized || cfg->ca_certs != NULL)
   {
-    g_signal_connect_data (tls_conn, "accept-certificate",
-        G_CALLBACK (gum_quick_tls_on_accept_certificate),
-        _gum_quick_tls_config_ref (cfg),
-        _gum_quick_tls_config_closure_unref, 0);
+    g_tls_client_connection_set_validation_flags (tls_client, 0);
+    g_signal_connect (tls_conn, "accept-certificate",
+        G_CALLBACK (gum_quick_tls_accept_all_certificates), NULL);
   }
 }
 
@@ -449,12 +532,10 @@ _gum_quick_tls_wrap_server_connection (GSocketConnection * tcp_conn,
     g_tls_connection_set_database (G_TLS_CONNECTION (tls_conn),
         cfg->ca_database);
   }
-  if (!cfg->reject_unauthorized || cfg->ca_certs != NULL)
+  if (!cfg->reject_unauthorized)
   {
-    g_signal_connect_data (tls_conn, "accept-certificate",
-        G_CALLBACK (gum_quick_tls_on_accept_certificate),
-        _gum_quick_tls_config_ref (cfg),
-        _gum_quick_tls_config_closure_unref, 0);
+    g_signal_connect (tls_conn, "accept-certificate",
+        G_CALLBACK (gum_quick_tls_accept_all_certificates), NULL);
   }
 
   return tls_conn;

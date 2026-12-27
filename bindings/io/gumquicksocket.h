@@ -37,7 +37,6 @@ struct _GumQuickTlsConfig
   gchar * server_name;
   GTlsCertificate * certificate;
   GTlsDatabase * ca_database;
-  GList * ca_certs;
 };
 
 G_GNUC_INTERNAL void _gum_quick_socket_init (GumQuickSocket * self,
@@ -55,6 +54,8 @@ G_GNUC_INTERNAL gboolean _gum_quick_unix_socket_address_type_get (
     JSContext * ctx, JSValue val, GUnixSocketAddressType * type);
 G_GNUC_INTERNAL JSValue _gum_quick_gsocket_address_to_js (JSContext * ctx,
     GSocketAddress * addr, GumQuickCore * core);
+G_GNUC_INTERNAL JSValue _gum_quick_socket_wrap_object (JSContext * ctx,
+    JSClassID klass, gpointer handle, GumQuickSocket * parent);
 
 /* Pure-GIO TLS helpers (gumquicktls.c) */
 G_GNUC_INTERNAL gboolean _gum_quick_tls_config_parse (JSContext * ctx,

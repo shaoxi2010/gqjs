@@ -24,7 +24,6 @@ struct _GumQuickBindOperation
 
   GSocketFamily family;
   GSocketAddress * address;
-  gchar * path;
   gboolean reuse_address;
   gboolean broadcast;
   gboolean multicast_loopback;
@@ -60,8 +59,6 @@ GUMJS_DECLARE_FUNCTION (gumjs_socket_bind)
 static void gum_quick_bind_operation_dispose (GumQuickBindOperation * self);
 static void gum_quick_bind_operation_perform (GumQuickBindOperation * self);
 
-static JSValue gum_quick_datagram_socket_new (JSContext * ctx,
-    GSocket * socket, GumQuickSocket * parent);
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_datagram_socket_construct)
 GUMJS_DECLARE_GETTER (gumjs_datagram_socket_get_local_address)
 GUMJS_DECLARE_GETTER (gumjs_datagram_socket_get_port)
@@ -178,11 +175,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_socket_bind)
   if (multicast_ttl > 255)
     return _gum_quick_throw_literal (ctx, "multicastTtl must be in [0, 255]");
 
-  if (family == G_SOCKET_FAMILY_INVALID)
-    family = (path != NULL) ? G_SOCKET_FAMILY_UNIX : G_SOCKET_FAMILY_IPV4;
-
-  if (family == G_SOCKET_FAMILY_UNIX)
+  if (family == G_SOCKET_FAMILY_UNIX ||
+      (family == G_SOCKET_FAMILY_INVALID && path != NULL))
   {
+    family = G_SOCKET_FAMILY_UNIX;
     if (host != NULL)
       return _gum_quick_throw_literal (ctx, "unix socket cannot specify host");
     if (path != NULL)
@@ -195,14 +191,35 @@ GUMJS_DEFINE_FUNCTION (gumjs_socket_bind)
   }
   else
   {
-    const gchar * bind_host;
     if (path != NULL)
       return _gum_quick_throw_literal (ctx, "path requires unix family");
-    bind_host = (host != NULL) ? host
-        : ((family == G_SOCKET_FAMILY_IPV6) ? "::" : "0.0.0.0");
-    address = g_inet_socket_address_new_from_string (bind_host, (guint16) port);
-    if (address == NULL)
-      return _gum_quick_throw_literal (ctx, "invalid host");
+    if (host != NULL)
+    {
+      GSocketFamily addr_family;
+
+      address = g_inet_socket_address_new_from_string (host, (guint16) port);
+      if (address == NULL)
+        return _gum_quick_throw_literal (ctx, "invalid host");
+      addr_family = g_socket_address_get_family (address);
+      if (family == G_SOCKET_FAMILY_INVALID)
+      {
+        family = addr_family;
+      }
+      else if (addr_family != family)
+      {
+        g_object_unref (address);
+        return _gum_quick_throw_literal (ctx,
+            "host does not match socket family");
+      }
+    }
+    else
+    {
+      if (family == G_SOCKET_FAMILY_INVALID)
+        family = G_SOCKET_FAMILY_IPV4;
+      address = g_inet_socket_address_new_from_string (
+          (family == G_SOCKET_FAMILY_IPV6) ? "::" : "0.0.0.0", (guint16) port);
+      g_assert (address != NULL);
+    }
   }
 
   op = _gum_quick_module_operation_new (GumQuickBindOperation, parent,
@@ -212,7 +229,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_socket_bind)
       user_cancellable);
   op->family = family;
   op->address = address;
-  op->path = g_strdup (path);
   op->reuse_address = reuse_address;
   op->broadcast = broadcast;
   op->multicast_loopback = multicast_loopback;
@@ -226,7 +242,6 @@ static void
 gum_quick_bind_operation_dispose (GumQuickBindOperation * self)
 {
   g_clear_object (&self->address);
-  g_free (self->path);
 }
 
 static void
@@ -263,8 +278,19 @@ gum_quick_bind_operation_perform (GumQuickBindOperation * self)
 
   if (error == NULL)
   {
-    argv[0] = JS_NULL;
-    argv[1] = gum_quick_datagram_socket_new (ctx, sock, op->module);
+    GumQuickSocket * parent = op->module;
+    JSValue sock_obj = _gum_quick_socket_wrap_object (ctx,
+        parent->datagram_socket_class, sock, parent);
+    if (JS_IsException (sock_obj))
+    {
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
+    else
+    {
+      argv[0] = JS_NULL;
+      argv[1] = sock_obj;
+    }
   }
   else
   {
@@ -284,22 +310,6 @@ gum_quick_bind_operation_perform (GumQuickBindOperation * self)
 }
 
 /* ── DatagramSocket ──────────────────────────────────────────────────────── */
-
-static JSValue
-gum_quick_datagram_socket_new (JSContext * ctx,
-                               GSocket * socket,
-                               GumQuickSocket * parent)
-{
-  JSValue wrapper = JS_NewObjectClass (ctx, parent->datagram_socket_class);
-  if (JS_IsException (wrapper))
-  {
-    g_object_unref (socket);
-    return JS_EXCEPTION;
-  }
-
-  _gum_quick_object_manager_add (&parent->objects, ctx, wrapper, socket);
-  return wrapper;
-}
 
 static gboolean
 gum_quick_datagram_socket_get (JSContext * ctx,
@@ -543,12 +553,8 @@ gum_quick_datagram_send_operation_start (GumQuickDatagramSendOperation * self)
   if (self->target == NULL)
   {
     GResolver * resolver = g_resolver_get_default ();
-    GMainContext * js_ctx =
-        op->core->js_context;
-    g_main_context_push_thread_default (js_ctx);
     g_resolver_lookup_by_name_async (resolver, self->host, op->cancellable,
         (GAsyncReadyCallback) gum_quick_datagram_send_resolve_finish, self);
-    g_main_context_pop_thread_default (js_ctx);
     g_object_unref (resolver);
     return;
   }
@@ -582,14 +588,12 @@ gum_quick_datagram_send_resolve_finish (GResolver * resolver,
       break;
     }
   }
-  if (chosen == NULL && addrs != NULL)
-    chosen = G_INET_ADDRESS (addrs->data);
 
   if (chosen == NULL)
   {
     g_resolver_free_addresses (addrs);
     g_set_error (&error, G_IO_ERROR, G_IO_ERROR_HOST_NOT_FOUND,
-        "unable to resolve host '%s'", self->host);
+        "unable to resolve host '%s' for socket address family", self->host);
     gum_quick_datagram_send_deliver (self, -1, &error);
     return;
   }
@@ -600,11 +604,12 @@ gum_quick_datagram_send_resolve_finish (GResolver * resolver,
   gum_quick_datagram_send_try_now (self);
 }
 
-static void
-gum_quick_datagram_send_try_now (GumQuickDatagramSendOperation * self)
+static gboolean
+gum_quick_datagram_send_attempt (GumQuickDatagramSendOperation * self,
+                                 GSocket * sock,
+                                 gboolean clear_source_on_done)
 {
   GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-  GSocket * sock = G_SOCKET (op->object->handle);
   gsize size = 0;
   gconstpointer data = g_bytes_get_data (self->bytes, &size);
   GError * error = NULL;
@@ -612,25 +617,39 @@ gum_quick_datagram_send_try_now (GumQuickDatagramSendOperation * self)
 
   if (g_cancellable_set_error_if_cancelled (op->cancellable, &error))
   {
+    if (clear_source_on_done)
+      g_clear_pointer (&self->source, g_source_unref);
     gum_quick_datagram_send_deliver (self, -1, &error);
-    return;
+    return FALSE;
   }
 
   sent = g_socket_send_to (sock, self->target, data != NULL ? data : "", size,
       op->cancellable, &error);
   if (sent < 0 && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
   {
-    GMainContext * js_ctx =
-        op->core->js_context;
     g_clear_error (&error);
+    return TRUE;
+  }
+
+  if (clear_source_on_done)
+    g_clear_pointer (&self->source, g_source_unref);
+  gum_quick_datagram_send_deliver (self, sent, &error);
+  return FALSE;
+}
+
+static void
+gum_quick_datagram_send_try_now (GumQuickDatagramSendOperation * self)
+{
+  GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
+  GSocket * sock = G_SOCKET (op->object->handle);
+
+  if (gum_quick_datagram_send_attempt (self, sock, FALSE))
+  {
     self->source = g_socket_create_source (sock, G_IO_OUT, op->cancellable);
     g_source_set_callback (self->source,
         G_SOURCE_FUNC (gum_quick_datagram_send_on_ready), self, NULL);
-    g_source_attach (self->source, js_ctx);
-    return;
+    g_source_attach (self->source, op->core->js_context);
   }
-
-  gum_quick_datagram_send_deliver (self, sent, &error);
 }
 
 static gboolean
@@ -638,32 +657,10 @@ gum_quick_datagram_send_on_ready (GSocket * socket,
                                   GIOCondition condition,
                                   GumQuickDatagramSendOperation * self)
 {
-  GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-  gsize size = 0;
-  gconstpointer data = g_bytes_get_data (self->bytes, &size);
-  GError * error = NULL;
-  gssize sent;
-
   (void) condition;
-
-  if (g_cancellable_set_error_if_cancelled (op->cancellable, &error))
-  {
-    g_clear_pointer (&self->source, g_source_unref);
-    gum_quick_datagram_send_deliver (self, -1, &error);
-    return G_SOURCE_REMOVE;
-  }
-
-  sent = g_socket_send_to (socket, self->target, data != NULL ? data : "", size,
-      op->cancellable, &error);
-  if (sent < 0 && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
-  {
-    g_clear_error (&error);
-    return G_SOURCE_CONTINUE;
-  }
-
-  g_clear_pointer (&self->source, g_source_unref);
-  gum_quick_datagram_send_deliver (self, sent, &error);
-  return G_SOURCE_REMOVE;
+  return gum_quick_datagram_send_attempt (self, socket, TRUE)
+      ? G_SOURCE_CONTINUE
+      : G_SOURCE_REMOVE;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_receive)
@@ -682,6 +679,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_receive)
     return JS_EXCEPTION;
   if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
+  if (max_size > (gsize) G_MAXINT32)
+    return _gum_quick_throw_literal (ctx, "receive buffer size too large");
 
   buf = g_try_malloc (MAX (max_size, 1));
   if (buf == NULL)
@@ -729,15 +728,51 @@ gum_quick_datagram_receive_deliver (GumQuickDatagramReceiveOperation * self,
   if (*error == NULL)
   {
     JSValue res = JS_NewObject (ctx);
-    JSValue data = JS_NewArrayBufferCopy (ctx, self->buffer,
-        n > 0 ? (size_t) n : 0);
-    JSValue addr = (from != NULL)
-        ? _gum_quick_gsocket_address_to_js (ctx, from, core)
-        : JS_NULL;
-    JS_DefinePropertyValueStr (ctx, res, "data", data, JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr (ctx, res, "address", addr, JS_PROP_C_W_E);
-    argv[0] = JS_NULL;
-    argv[1] = res;
+    JSValue data = JS_UNDEFINED;
+    JSValue addr = JS_UNDEFINED;
+    gboolean ok = !JS_IsException (res);
+
+    if (ok)
+    {
+      size_t len = (n > 0) ? (size_t) n : 0;
+      if (len > 0 && len >= self->buffer_size / 2)
+      {
+        gpointer stolen = g_steal_pointer (&self->buffer);
+        data = JS_NewArrayBuffer (ctx, stolen, len,
+            _gum_quick_array_buffer_free, stolen, FALSE);
+        if (JS_IsException (data))
+          g_free (stolen);
+      }
+      else
+      {
+        data = JS_NewArrayBufferCopy (ctx, self->buffer, len);
+      }
+      ok = !JS_IsException (data) &&
+          JS_DefinePropertyValueStr (ctx, res, "data", data,
+              JS_PROP_C_W_E) >= 0;
+    }
+
+    if (ok)
+    {
+      addr = (from != NULL)
+          ? _gum_quick_gsocket_address_to_js (ctx, from, core)
+          : JS_NULL;
+      ok = !JS_IsException (addr) &&
+          JS_DefinePropertyValueStr (ctx, res, "address", addr,
+              JS_PROP_C_W_E) >= 0;
+    }
+
+    if (ok)
+    {
+      argv[0] = JS_NULL;
+      argv[1] = res;
+    }
+    else
+    {
+      JS_FreeValue (ctx, res);
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
   }
   else
   {
@@ -757,22 +792,22 @@ gum_quick_datagram_receive_deliver (GumQuickDatagramReceiveOperation * self,
   _gum_quick_object_operation_finish (op);
 }
 
-static void
-gum_quick_datagram_receive_operation_start (
-    GumQuickDatagramReceiveOperation * self)
+static gboolean
+gum_quick_datagram_receive_attempt (GumQuickDatagramReceiveOperation * self,
+                                    GSocket * sock,
+                                    gboolean clear_source_on_done)
 {
   GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-  GSocket * sock = G_SOCKET (op->object->handle);
-  GMainContext * js_ctx =
-      op->core->js_context;
   GSocketAddress * from = NULL;
   GError * error = NULL;
   gssize n;
 
   if (g_cancellable_set_error_if_cancelled (op->cancellable, &error))
   {
+    if (clear_source_on_done)
+      g_clear_pointer (&self->source, g_source_unref);
     gum_quick_datagram_receive_deliver (self, -1, NULL, &error);
-    return;
+    return FALSE;
   }
 
   n = g_socket_receive_from (sock, &from, (gchar *) self->buffer,
@@ -781,14 +816,29 @@ gum_quick_datagram_receive_operation_start (
   {
     g_clear_error (&error);
     g_clear_object (&from);
+    return TRUE;
+  }
+
+  if (clear_source_on_done)
+    g_clear_pointer (&self->source, g_source_unref);
+  gum_quick_datagram_receive_deliver (self, n, from, &error);
+  return FALSE;
+}
+
+static void
+gum_quick_datagram_receive_operation_start (
+    GumQuickDatagramReceiveOperation * self)
+{
+  GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
+  GSocket * sock = G_SOCKET (op->object->handle);
+
+  if (gum_quick_datagram_receive_attempt (self, sock, FALSE))
+  {
     self->source = g_socket_create_source (sock, G_IO_IN, op->cancellable);
     g_source_set_callback (self->source,
         G_SOURCE_FUNC (gum_quick_datagram_receive_on_ready), self, NULL);
-    g_source_attach (self->source, js_ctx);
-    return;
+    g_source_attach (self->source, op->core->js_context);
   }
-
-  gum_quick_datagram_receive_deliver (self, n, from, &error);
 }
 
 static gboolean
@@ -796,37 +846,33 @@ gum_quick_datagram_receive_on_ready (GSocket * socket,
                                      GIOCondition condition,
                                      GumQuickDatagramReceiveOperation * self)
 {
-  GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-  GSocketAddress * from = NULL;
-  GError * error = NULL;
-  gssize n;
-
   (void) condition;
+  return gum_quick_datagram_receive_attempt (self, socket, TRUE)
+      ? G_SOURCE_CONTINUE
+      : G_SOURCE_REMOVE;
+}
 
-  if (g_cancellable_set_error_if_cancelled (op->cancellable, &error))
+static gboolean
+gum_quick_datagram_require_inet_open (JSContext * ctx,
+                                      GSocket * sock)
+{
+  if (g_socket_is_closed (sock))
   {
-    g_clear_pointer (&self->source, g_source_unref);
-    gum_quick_datagram_receive_deliver (self, -1, NULL, &error);
-    return G_SOURCE_REMOVE;
+    _gum_quick_throw_literal (ctx, "socket is closed");
+    return FALSE;
   }
-
-  n = g_socket_receive_from (socket, &from, (gchar *) self->buffer,
-      self->buffer_size, op->cancellable, &error);
-  if (n < 0 && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+  if (g_socket_get_family (sock) == G_SOCKET_FAMILY_UNIX)
   {
-    g_clear_error (&error);
-    g_clear_object (&from);
-    return G_SOURCE_CONTINUE;
+    _gum_quick_throw_literal (ctx, "option is not supported on unix sockets");
+    return FALSE;
   }
-
-  g_clear_pointer (&self->source, g_source_unref);
-  gum_quick_datagram_receive_deliver (self, n, from, &error);
-  return G_SOURCE_REMOVE;
+  return TRUE;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_set_broadcast)
 {
   GumQuickObject * self;
+  GSocket * sock;
   gboolean enabled;
 
   if (!gum_quick_datagram_socket_get (ctx, this_val, core, &self))
@@ -834,13 +880,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_set_broadcast)
   if (!_gum_quick_args_parse (args, "t", &enabled))
     return JS_EXCEPTION;
 
-  g_socket_set_broadcast (G_SOCKET (self->handle), enabled);
+  sock = G_SOCKET (self->handle);
+  if (!gum_quick_datagram_require_inet_open (ctx, sock))
+    return JS_EXCEPTION;
+
+  g_socket_set_broadcast (sock, enabled);
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_set_multicast_ttl)
 {
   GumQuickObject * self;
+  GSocket * sock;
   guint ttl;
 
   if (!gum_quick_datagram_socket_get (ctx, this_val, core, &self))
@@ -850,13 +901,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_set_multicast_ttl)
   if (ttl > 255)
     return _gum_quick_throw_literal (ctx, "multicastTtl must be in [0, 255]");
 
-  g_socket_set_multicast_ttl (G_SOCKET (self->handle), ttl);
+  sock = G_SOCKET (self->handle);
+  if (!gum_quick_datagram_require_inet_open (ctx, sock))
+    return JS_EXCEPTION;
+
+  g_socket_set_multicast_ttl (sock, ttl);
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_set_multicast_loopback)
 {
   GumQuickObject * self;
+  GSocket * sock;
   gboolean enabled;
 
   if (!gum_quick_datagram_socket_get (ctx, this_val, core, &self))
@@ -864,7 +920,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_set_multicast_loopback)
   if (!_gum_quick_args_parse (args, "t", &enabled))
     return JS_EXCEPTION;
 
-  g_socket_set_multicast_loopback (G_SOCKET (self->handle), enabled);
+  sock = G_SOCKET (self->handle);
+  if (!gum_quick_datagram_require_inet_open (ctx, sock))
+    return JS_EXCEPTION;
+
+  g_socket_set_multicast_loopback (sock, enabled);
   return JS_UNDEFINED;
 }
 

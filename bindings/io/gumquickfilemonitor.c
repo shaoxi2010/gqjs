@@ -154,11 +154,19 @@ gum_quick_file_monitor_unref_closure (gpointer data,
 static void
 gum_quick_file_monitor_cancel_internal (GumQuickFileMonitor * mon)
 {
-  GumQuickFileMonitorModule * parent = mon->parent;
-  JSContext * ctx = parent->core->ctx;
+  GumQuickFileMonitorModule * parent;
+  JSContext * ctx;
+
+  gum_quick_file_monitor_ref (mon);
 
   if (!g_atomic_int_compare_and_exchange (&mon->cancelled, FALSE, TRUE))
+  {
+    gum_quick_file_monitor_unref (mon);
     return;
+  }
+
+  parent = mon->parent;
+  ctx = parent->core->ctx;
 
   if (mon->handler_id != 0 && mon->monitor != NULL)
   {
@@ -179,6 +187,8 @@ gum_quick_file_monitor_cancel_internal (GumQuickFileMonitor * mon)
 
   if (parent->monitors != NULL && g_hash_table_remove (parent->monitors, mon))
     gum_quick_file_monitor_unref (mon);
+
+  gum_quick_file_monitor_unref (mon);
 }
 
 static void

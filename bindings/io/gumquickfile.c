@@ -10,7 +10,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct _GumFile GumFile;
@@ -42,8 +45,7 @@ static void gum_quick_replace_contents_op_finish (GObject * source,
     GAsyncResult * result, GumQuickReplaceContentsOperation * self);
 GUMJS_DECLARE_FUNCTION (gumjs_file_write_sysfs)
 GUMJS_DECLARE_FUNCTION (gumjs_file_mmap)
-static void gum_quick_mapped_file_ab_free (JSRuntime * rt, void * opaque,
-    void * ptr);
+static void gum_quick_mmap_ab_free (JSRuntime * rt, void * opaque, void * ptr);
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_file_construct)
 GUMJS_DECLARE_FINALIZER (gumjs_file_finalize)
@@ -129,13 +131,13 @@ _gum_quick_file_flush (GumQuickFile * self)
 void
 _gum_quick_file_dispose (GumQuickFile * self)
 {
-  (void) self;
+  _gum_quick_object_manager_free (&self->objects);
 }
 
 void
 _gum_quick_file_finalize (GumQuickFile * self)
 {
-  _gum_quick_object_manager_free (&self->objects);
+  (void) self;
 }
 
 static GumQuickFile *
@@ -303,6 +305,16 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_file_construct)
   if (handle == NULL)
     goto fopen_failed;
 
+  {
+    int fd = fileno (handle);
+    if (fd >= 0)
+    {
+      int flags = fcntl (fd, F_GETFD);
+      if (flags >= 0)
+        fcntl (fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+  }
+
   file = gum_file_new (handle);
 
   JS_SetOpaque (wrapper, file);
@@ -367,49 +379,140 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_seek)
   return JS_NewInt64 (ctx, 0);
 }
 
+#define GUM_FILE_READ_CHUNK_INIT 65536
+#define GUM_FILE_PIPE_CHUNK_INIT 4096
+
+static gboolean
+gum_file_read_data (GumFile * self,
+                    gboolean read_all,
+                    gsize max_bytes,
+                    guint8 ** out_data,
+                    gsize * out_len,
+                    gsize * out_cap,
+                    int * out_errno)
+{
+  FILE * handle = self->handle;
+  gsize cap, len = 0;
+  gsize limit;
+  guint8 * buf;
+
+  *out_data = NULL;
+  *out_len = 0;
+  *out_cap = 0;
+  *out_errno = 0;
+
+  if (!read_all && max_bytes == 0)
+    return TRUE;
+
+  if (read_all)
+  {
+    gsize avail = gum_file_query_num_bytes_available (self);
+    limit = (gsize) G_MAXINT32;
+    if (avail > limit)
+    {
+      *out_errno = ENOMEM;
+      return FALSE;
+    }
+    cap = (avail > 0) ? avail : GUM_FILE_PIPE_CHUNK_INIT;
+  }
+  else
+  {
+    if (max_bytes > (gsize) G_MAXINT32)
+    {
+      *out_errno = ENOMEM;
+      return FALSE;
+    }
+    limit = max_bytes;
+    cap = MIN (max_bytes, (gsize) GUM_FILE_READ_CHUNK_INIT);
+  }
+
+  buf = g_try_malloc (cap);
+  if (buf == NULL)
+  {
+    *out_errno = ENOMEM;
+    return FALSE;
+  }
+
+  clearerr (handle);
+  while (len < limit)
+  {
+    gsize want, n;
+
+    if (len == cap)
+    {
+      gsize next_cap = (cap <= limit / 2) ? cap * 2 : limit;
+      guint8 * grown = g_try_realloc (buf, next_cap);
+      if (grown == NULL)
+      {
+        g_free (buf);
+        *out_errno = ENOMEM;
+        return FALSE;
+      }
+      buf = grown;
+      cap = next_cap;
+    }
+
+    want = MIN (cap - len, limit - len);
+    n = fread (buf + len, 1, want, handle);
+    len += n;
+
+    if (ferror (handle))
+    {
+      *out_errno = errno;
+      g_free (buf);
+      return FALSE;
+    }
+    if (n < want)
+      break;
+  }
+
+  *out_data = buf;
+  *out_len = len;
+  *out_cap = cap;
+  return TRUE;
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_file_read_bytes)
 {
   JSValue result;
   GumFile * self;
-  gsize n;
-  gpointer data;
-  size_t num_bytes_read;
+  gboolean read_all;
+  gsize n = 0;
+  guint8 * data = NULL;
+  gsize len = 0, cap = 0;
+  int err = 0;
 
   if (!gum_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  n = G_MAXSIZE;
-  if (!_gum_quick_args_parse (args, "|Z", &n))
-    return JS_EXCEPTION;
-
-  if (n == G_MAXSIZE)
-    n = gum_file_query_num_bytes_available (self);
-
-  if (n == 0)
-    return JS_NewArrayBufferCopy (ctx, NULL, 0);
-
-  data = g_try_malloc (n);
-  if (data == NULL)
-    return _gum_quick_throw_literal (ctx, "out of memory");
-
-  clearerr (self->handle);
-  num_bytes_read = fread (data, 1, n, self->handle);
-  if (ferror (self->handle))
+  read_all = (args->count == 0 || JS_IsUndefined (args->elements[0]));
+  if (!read_all)
   {
-    int saved = errno;
-    g_free (data);
-    return _gum_quick_throw_literal (ctx, g_strerror (saved));
+    if (!_gum_quick_args_parse (args, "Z", &n))
+      return JS_EXCEPTION;
+    if (n > (gsize) G_MAXINT32)
+      return _gum_quick_throw_literal (ctx, "read size too large");
   }
 
-  if (num_bytes_read < n)
+  if (!gum_file_read_data (self, read_all, n, &data, &len, &cap, &err))
+    return _gum_quick_throw_literal (ctx,
+        err == ENOMEM ? "out of memory" : g_strerror (err));
+
+  if (len == 0)
   {
-    result = JS_NewArrayBufferCopy (ctx, data, num_bytes_read);
+    g_free (data);
+    return JS_NewArrayBufferCopy (ctx, NULL, 0);
+  }
+
+  if (len < cap / 2)
+  {
+    result = JS_NewArrayBufferCopy (ctx, data, len);
     g_free (data);
     return result;
   }
 
-  result = JS_NewArrayBuffer (ctx, data, n, _gum_quick_array_buffer_free, data,
-      FALSE);
+  result = JS_NewArrayBuffer (ctx, data, len, _gum_quick_array_buffer_free,
+      data, FALSE);
   if (JS_IsException (result))
     g_free (data);
 
@@ -420,42 +523,41 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_text)
 {
   JSValue result;
   GumFile * self;
-  gsize n;
-  gchar * data;
-  size_t num_bytes_read;
+  gboolean read_all;
+  gsize n = 0;
+  off_t start_pos;
+  guint8 * data = NULL;
+  gsize len = 0, cap = 0;
+  int err = 0;
 
   if (!gum_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  n = G_MAXSIZE;
-  if (!_gum_quick_args_parse (args, "|Z", &n))
-    return JS_EXCEPTION;
-
-  if (n == G_MAXSIZE)
-    n = gum_file_query_num_bytes_available (self);
-
-  if (n == 0)
-    return JS_NewString (ctx, "");
-
-  data = g_try_malloc (n);
-  if (data == NULL)
-    return _gum_quick_throw_literal (ctx, "out of memory");
-
-  clearerr (self->handle);
-  num_bytes_read = fread (data, 1, n, self->handle);
-  if (ferror (self->handle))
+  read_all = (args->count == 0 || JS_IsUndefined (args->elements[0]));
+  if (!read_all)
   {
-    int saved = errno;
-    g_free (data);
-    return _gum_quick_throw_literal (ctx, g_strerror (saved));
+    if (!_gum_quick_args_parse (args, "Z", &n))
+      return JS_EXCEPTION;
+    if (n > (gsize) G_MAXINT32)
+      return _gum_quick_throw_literal (ctx, "read size too large");
   }
 
-  result = gum_file_bytes_to_utf8_string (ctx, data, num_bytes_read);
-  if (JS_IsException (result))
-    fseeko (self->handle, -((off_t) num_bytes_read), SEEK_CUR);
+  start_pos = ftello (self->handle);
+  if (!gum_file_read_data (self, read_all, n, &data, &len, &cap, &err))
+    return _gum_quick_throw_literal (ctx,
+        err == ENOMEM ? "out of memory" : g_strerror (err));
+
+  if (len == 0)
+  {
+    g_free (data);
+    return JS_NewString (ctx, "");
+  }
+
+  result = gum_file_bytes_to_utf8_string (ctx, (const gchar *) data, len);
+  if (JS_IsException (result) && start_pos >= 0)
+    fseeko (self->handle, start_pos, SEEK_SET);
 
   g_free (data);
-
   return result;
 }
 
@@ -463,54 +565,75 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_line)
 {
   JSValue result;
   GumFile * self;
-  gsize offset, capacity;
-  GString * buffer;
+  off_t start_pos;
+  gsize offset = 0, capacity = 256;
+  gchar * buffer;
 
   if (!gum_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  offset = 0;
-  capacity = 256;
-  buffer = g_string_sized_new (capacity);
+  buffer = g_try_malloc (capacity);
+  if (buffer == NULL)
+    return _gum_quick_throw_literal (ctx, "out of memory");
+
+  start_pos = ftello (self->handle);
   clearerr (self->handle);
 
   while (TRUE)
   {
+    gsize avail = capacity - offset;
+    int chunk = (avail > (gsize) INT_MAX) ? INT_MAX : (int) avail;
     gsize num_bytes_read;
 
-    g_string_set_size (buffer, capacity);
-
-    if (fgets (buffer->str + offset, (int) (capacity - offset),
-        self->handle) == NULL)
+    if (fgets (buffer + offset, chunk, self->handle) == NULL)
       break;
 
-    num_bytes_read = strlen (buffer->str + offset);
+    num_bytes_read = strlen (buffer + offset);
     offset += num_bytes_read;
 
-    if (offset > 0 && buffer->str[offset - 1] == '\n')
+    if (offset > 0 && buffer[offset - 1] == '\n')
       break;
 
     if (offset == capacity - 1)
-      capacity *= 2;
+    {
+      gsize next_cap;
+      gchar * grown;
+
+      if (capacity >= (gsize) G_MAXINT32)
+      {
+        g_free (buffer);
+        return _gum_quick_throw_literal (ctx, "line exceeds maximum length");
+      }
+      next_cap = (capacity <= (gsize) G_MAXINT32 / 2)
+          ? capacity * 2
+          : (gsize) G_MAXINT32;
+      grown = g_try_realloc (buffer, next_cap);
+      if (grown == NULL)
+      {
+        g_free (buffer);
+        return _gum_quick_throw_literal (ctx, "out of memory");
+      }
+      buffer = grown;
+      capacity = next_cap;
+    }
     else
+    {
       break;
+    }
   }
 
   if (ferror (self->handle))
   {
     int saved = errno;
-    g_string_free (buffer, TRUE);
+    g_free (buffer);
     return _gum_quick_throw_literal (ctx, g_strerror (saved));
   }
 
-  g_string_set_size (buffer, offset);
+  result = gum_file_bytes_to_utf8_string (ctx, buffer, offset);
+  if (JS_IsException (result) && start_pos >= 0)
+    fseeko (self->handle, start_pos, SEEK_SET);
 
-  result = gum_file_bytes_to_utf8_string (ctx, buffer->str, buffer->len);
-  if (JS_IsException (result))
-    fseeko (self->handle, -((off_t) buffer->len), SEEK_CUR);
-
-  g_string_free (buffer, TRUE);
-
+  g_free (buffer);
   return result;
 }
 
@@ -640,17 +763,13 @@ static void
 gum_quick_replace_contents_op_start (GumQuickReplaceContentsOperation * self)
 {
   GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
-  GMainContext * js_ctx =
-      op->core->js_context;
   GFile * file;
 
-  g_main_context_push_thread_default (js_ctx);
   file = g_file_new_for_path (self->path);
   g_file_replace_contents_bytes_async (file, self->bytes, NULL, FALSE,
       G_FILE_CREATE_REPLACE_DESTINATION, op->cancellable,
       (GAsyncReadyCallback) gum_quick_replace_contents_op_finish, self);
   g_object_unref (file);
-  g_main_context_pop_thread_default (js_ctx);
 }
 
 static void
@@ -728,61 +847,72 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_write_sysfs)
 }
 
 static void
-gum_quick_mapped_file_ab_free (JSRuntime * rt,
-                               void * opaque,
-                               void * ptr)
+gum_quick_mmap_ab_free (JSRuntime * rt,
+                        void * opaque,
+                        void * ptr)
 {
   (void) rt;
-  if (ptr == NULL)
-    return;
-  g_mapped_file_unref ((GMappedFile *) opaque);
+  if (ptr != NULL)
+    munmap (ptr, GPOINTER_TO_SIZE (opaque));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_file_mmap)
 {
   const gchar * path;
-  GError * error = NULL;
-  GMappedFile * mf;
-  gboolean writable = TRUE;
-  uint8_t * data;
+  int fd;
+  struct stat st;
   size_t len;
+  void * mapped;
   JSValue ab;
 
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
 
-  mf = g_mapped_file_new (path, TRUE, &error);
-  if (mf == NULL)
+  fd = open (path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return _gum_quick_throw (ctx, "mmap '%s' failed: %s", path,
+        g_strerror (errno));
+
+  if (fstat (fd, &st) != 0)
   {
-    g_clear_error (&error);
-    writable = FALSE;
-    mf = g_mapped_file_new (path, FALSE, &error);
+    int saved = errno;
+    close (fd);
+    return _gum_quick_throw (ctx, "mmap '%s' failed: %s", path,
+        g_strerror (saved));
   }
-  if (mf == NULL)
-    return _gum_quick_throw_error (ctx, &error);
 
-  data = (uint8_t *) g_mapped_file_get_contents (mf);
-  len = (size_t) g_mapped_file_get_length (mf);
-
-  if (len == 0 || data == NULL)
+  if (S_ISDIR (st.st_mode))
   {
-    g_mapped_file_unref (mf);
+    close (fd);
+    return _gum_quick_throw (ctx, "mmap '%s' failed: %s", path,
+        g_strerror (EISDIR));
+  }
+
+  if (st.st_size <= 0)
+  {
+    close (fd);
     return JS_NewArrayBufferCopy (ctx, NULL, 0);
   }
 
-  /* Copy read-only mappings so JS writes cannot SIGSEGV on PROT_READ pages. */
-  if (!writable)
+  if ((uint64_t) st.st_size > (uint64_t) G_MAXINT32)
   {
-    ab = JS_NewArrayBufferCopy (ctx, data, len);
-    g_mapped_file_unref (mf);
-    return ab;
+    close (fd);
+    return _gum_quick_throw_literal (ctx, "file too large to mmap");
   }
 
-  ab = JS_NewArrayBuffer (ctx, data, len, gum_quick_mapped_file_ab_free, mf,
-      FALSE);
+  len = (size_t) st.st_size;
+  /* MAP_PRIVATE COW avoids IN_CLOSE_WRITE/ETXTBSY and safely isolates writes. */
+  mapped = mmap (NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  close (fd);
+  if (mapped == MAP_FAILED)
+    return _gum_quick_throw (ctx, "mmap '%s' failed: %s", path,
+        g_strerror (errno));
+
+  ab = JS_NewArrayBuffer (ctx, (uint8_t *) mapped, len,
+      gum_quick_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE);
   if (JS_IsException (ab))
   {
-    g_mapped_file_unref (mf);
+    munmap (mapped, len);
     return JS_EXCEPTION;
   }
   return ab;

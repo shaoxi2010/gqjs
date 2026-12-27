@@ -152,10 +152,22 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_list_dir)
     return _gum_quick_throw_error (ctx, &error);
 
   arr = JS_NewArray (ctx);
+  if (JS_IsException (arr))
+  {
+    g_dir_close (dir);
+    return JS_EXCEPTION;
+  }
   while ((name = g_dir_read_name (dir)) != NULL)
   {
-    JS_DefinePropertyValueUint32 (ctx, arr, idx++, JS_NewString (ctx, name),
-        JS_PROP_C_W_E);
+    JSValue entry = JS_NewString (ctx, name);
+    if (JS_IsException (entry) ||
+        JS_DefinePropertyValueUint32 (ctx, arr, idx++, entry,
+            JS_PROP_C_W_E) < 0)
+    {
+      g_dir_close (dir);
+      JS_FreeValue (ctx, arr);
+      return JS_EXCEPTION;
+    }
   }
   g_dir_close (dir);
   return arr;
@@ -167,6 +179,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_mkdir)
   gint mode = 0755;
   if (!_gum_quick_args_parse (args, "s|i", &path, &mode))
     return JS_EXCEPTION;
+  if (mode < 0 || mode > 07777)
+    return _gum_quick_throw_literal (ctx, "mode must be in [0, 0o7777]");
   if (g_mkdir_with_parents (path, mode) != 0)
     return _gum_quick_throw (ctx, "mkdir '%s' failed: %s", path,
         g_strerror (errno));
@@ -260,36 +274,42 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_stat)
         g_strerror (errno));
 
   obj = JS_NewObject (ctx);
-  JS_DefinePropertyValueStr (ctx, obj, "size",
-      JS_NewInt64 (ctx, (int64_t) st.st_size), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "mode",
-      JS_NewUint32 (ctx, (uint32_t) st.st_mode), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "uid",
-      JS_NewUint32 (ctx, (uint32_t) st.st_uid), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "gid",
-      JS_NewUint32 (ctx, (uint32_t) st.st_gid), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "nlink",
-      JS_NewUint32 (ctx, (uint32_t) st.st_nlink), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "isFile",
-      JS_NewBool (ctx, S_ISREG (st.st_mode)), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "isDir",
-      JS_NewBool (ctx, S_ISDIR (st.st_mode)), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "isSymlink",
-      JS_NewBool (ctx, S_ISLNK (st.st_mode)), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "isChar",
-      JS_NewBool (ctx, S_ISCHR (st.st_mode)), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "isBlock",
-      JS_NewBool (ctx, S_ISBLK (st.st_mode)), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "isFifo",
-      JS_NewBool (ctx, S_ISFIFO (st.st_mode)), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "isSocket",
-      JS_NewBool (ctx, S_ISSOCK (st.st_mode)), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "atime",
-      JS_NewInt64 (ctx, (int64_t) st.st_atime), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "mtime",
-      JS_NewInt64 (ctx, (int64_t) st.st_mtime), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, obj, "ctime",
-      JS_NewInt64 (ctx, (int64_t) st.st_ctime), JS_PROP_C_W_E);
+  if (JS_IsException (obj))
+    return JS_EXCEPTION;
+  if (JS_DefinePropertyValueStr (ctx, obj, "size",
+          JS_NewInt64 (ctx, (int64_t) st.st_size), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "mode",
+          JS_NewUint32 (ctx, (uint32_t) st.st_mode), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "uid",
+          JS_NewUint32 (ctx, (uint32_t) st.st_uid), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "gid",
+          JS_NewUint32 (ctx, (uint32_t) st.st_gid), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "nlink",
+          JS_NewInt64 (ctx, (int64_t) st.st_nlink), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "isFile",
+          JS_NewBool (ctx, S_ISREG (st.st_mode)), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "isDir",
+          JS_NewBool (ctx, S_ISDIR (st.st_mode)), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "isSymlink",
+          JS_NewBool (ctx, S_ISLNK (st.st_mode)), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "isChar",
+          JS_NewBool (ctx, S_ISCHR (st.st_mode)), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "isBlock",
+          JS_NewBool (ctx, S_ISBLK (st.st_mode)), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "isFifo",
+          JS_NewBool (ctx, S_ISFIFO (st.st_mode)), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "isSocket",
+          JS_NewBool (ctx, S_ISSOCK (st.st_mode)), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "atime",
+          JS_NewInt64 (ctx, (int64_t) st.st_atime), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "mtime",
+          JS_NewInt64 (ctx, (int64_t) st.st_mtime), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "ctime",
+          JS_NewInt64 (ctx, (int64_t) st.st_ctime), JS_PROP_C_W_E) < 0)
+  {
+    JS_FreeValue (ctx, obj);
+    return JS_EXCEPTION;
+  }
   return obj;
 }
 
@@ -356,6 +376,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_chmod)
   gint mode;
   if (!_gum_quick_args_parse (args, "si", &path, &mode))
     return JS_EXCEPTION;
+  if (mode < 0 || mode > 07777)
+    return _gum_quick_throw_literal (ctx, "mode must be in [0, 0o7777]");
   if (g_chmod (path, mode) != 0)
     return _gum_quick_throw (ctx, "chmod '%s' failed: %s", path,
         g_strerror (errno));
