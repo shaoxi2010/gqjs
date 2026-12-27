@@ -108,7 +108,6 @@ gumqjs_runtime_sources = files(
   'gumqjs/runtime/entrypoint.js',
   'gumqjs/runtime/core.js',
   'gumqjs/runtime/abort.js',
-  'gumqjs/runtime/cli.js',
   'gumqjs/runtime/error-handler.js',
   'gumqjs/runtime/console.js',
 )
@@ -299,6 +298,11 @@ install_headers(
   'gumqjs/core/gumquickvm.h',
   'gumqjs/quickjs/quickjs.h',
   subdir: 'gumqjs',
+)
+
+install_data(
+  'js/cli.js',
+  install_dir: get_option('datadir') / 'gumqjs/js',
 )
 
 pkg = import('pkgconfig')

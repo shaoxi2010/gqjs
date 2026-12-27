@@ -9,7 +9,7 @@
 ## 目录
 
 0. [执行模型总览：`[async]` / `[sync]` / `[callback]` 速查表](#0-执行模型总览async--sync--callback-速查表)
-1. [全局基础：日志、定时器、`sleep`、`TextEncoder`/`TextDecoder` 与 `Cli`](#1-全局基础日志定时器sleeptextencodertextdecoder-与-cli)
+1. [全局基础：日志、定时器、`sleep`、`TextEncoder`/`TextDecoder` 与独立 `js/cli.js` 模块](#1-全局基础日志定时器sleeptextencodertextdecoder-与独立-jsclijs-模块)
 2. [脚本与磁盘 ES Module (`Script` / `import.meta`)](#2-脚本与磁盘-es-module-script--importmeta)
 3. [进程、系统、路径、Base64 与 Crypto (`Process` / `System` / `Path` / `Base64` / `Crypto`)](#3-进程系统路径base64-与-crypto)
 4. [INI 配置文件与轻量 XML (`KeyFile` / `Xml`)](#4-ini-配置文件与轻量-xml-keyfile--xml)
@@ -38,7 +38,7 @@
 
 | 模块 | `[async]`（返回 `Promise`，需 `await`） | `[callback]`（事件/定时回调） | `[sync]`（同步直接返回） |
 | :--- | :--- | :--- | :--- |
-| **全局基础 / 取消与计时 / CLI** | **`sleep(ms, opts?)`** | `setTimeout`、`setInterval`、`setImmediate`、`queueMicrotask`、`Script.nextTick` | `clearTimeout`、`clearInterval`、`clearImmediate`、`console.*`、`performance.now/timeOrigin`、`AbortController`/`AbortSignal`、`gc`、`TextEncoder`/`TextDecoder`、`Cli.parse`/`formatHelp` |
+| **全局基础 / 取消与计时** | **`sleep(ms, opts?)`** | `setTimeout`、`setInterval`、`setImmediate`、`queueMicrotask`、`Script.nextTick` | `clearTimeout`、`clearInterval`、`clearImmediate`、`console.*`、`performance.now/timeOrigin`、`AbortController`/`AbortSignal`、`gc`、`TextEncoder`/`TextDecoder`（可选独立模块：`js/cli.js`） |
 | **`Script` / ESM** | **`Script.load(name, src)`**、**动态 `import()`** | `Script.nextTick` | `Script.evaluate`、`pin`/`unpin`、静态磁盘 `import`、`import.meta.{url,dirname}` |
 | **`File`** | **`File.replaceContents(path, data, opts?)`** | — | `File.readAllBytes`/`readAllText`/`writeAllBytes`/`writeAllText`/`writeSysfs`/`mmap`、`new File()` 全部流方法 |
 | **`Fs`** | — | **`Fs.watch(path, cb)`**（返回 `FileMonitor`，调 `.cancel()` 停止） | `Fs.exists`/`stat`/`listDir`/`openDir`/`Fs.Dir`/`mkdir`/`mkdtemp`/`rmdir`/`unlink`/`remove`/`rename`/`copyFile`/`chmod`/`symlink`/`readLink` |
@@ -55,7 +55,7 @@
 
 ---
 
-## 1. 全局基础：日志、定时器、`sleep`、`TextEncoder`/`TextDecoder` 与 `Cli`
+## 1. 全局基础：日志、定时器、`sleep`、`TextEncoder`/`TextDecoder` 与独立 `js/cli.js` 模块
 
 ### 1.1 `console` `[sync]`
 
@@ -127,10 +127,11 @@ const bytes = enc.encode('你好 gqjs 🚀');
 console.log(dec.decode(bytes)); // '你好 gqjs 🚀'
 ```
 
-### 1.5 内置命令行参数解析 (`Cli`) `[sync]`
+### 1.5 独立命令行参数解析模块 (`js/cli.js`) `[sync]`
 
-零依赖声明式命令行解析器，专为 `#!/usr/bin/env gqjs` 独立 Linux 脚本设计（默认读取 `Process.getArgs()`）：
+零依赖声明式命令行解析 ES 模块（已移出核心运行时，不注入 `globalThis`，由脚本按需 `import`，安装路径为 `<prefix>/share/gumqjs/js/cli.js`；默认读取 `Process.getArgs()`）：
 
+- `import { Cli } from '.../js/cli.js'`（亦支持默认导入 `import Cli from '.../js/cli.js'`）
 - `Cli.parse(spec, argv?): { command, values, positionals, namedPositionals, rest, helpText }`
 - `Cli.formatHelp(spec, commandName?): string` — 生成格式化帮助文本
 - **`spec` 配置项**：
@@ -145,6 +146,8 @@ console.log(dec.decode(bytes)); // '你好 gqjs 🚀'
 
 ```js
 #!/usr/bin/env gqjs
+import { Cli } from '../js/cli.js';
+
 const cli = Cli.parse({
   name: 'mytool',
   version: '1.0.0',
@@ -784,5 +787,5 @@ db.close();
 | 类别 | 现状说明 |
 | :--- | :--- |
 | **保留并精炼的核心绑定** | `Script.{evaluate,load,nextTick,pin,unpin}`、`File`、`IOStream`/`InputStream`/`OutputStream`/`UnixInputStream`/`UnixOutputStream`、`Socket`/`SocketListener`/`SocketConnection`、`Checksum`、`SqliteDatabase`、`console`、`gc`、`setTimeout`/`setInterval`/`setImmediate` |
-| **GumQJS 新增（面向 Linux 系统脚本与嵌入式宿主）** | `AbortController`/`AbortSignal`（全异步单次 `{ signal, timeout }`）、`Cli`（零依赖命令行解析）、`TextEncoder`/`TextDecoder`、`sleep(ms, opts?)`、本地磁盘相对 ES Module `import` + `import.meta.{url,dirname}`、`#!/usr/bin/env gqjs` Shebang 直跑、`Fs`（18 项文件系统 API + `Fs.Dir` + `Fs.openDir` + `Fs.watch`）、`Path`（路径拼接规范化 + XDG 目录）、`Process`（`getPid`/`getTid`/`getCwd`/`chdir`/环境变量/`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`/`isTty`/`onSignal`/`sdNotify`）、`System`（宿主机信息/时钟/`which`/`formatSize`）、`Base64`、`Crypto`（`randomUUID`/`randomBytes`/`getRandomValues`/`hash`）、`KeyFile`、`Xml`（基于 `GMarkup` 的解析/流式/序列化）、`Subprocess.{exec,spawn,shellQuote,parseArgv}`（含 `{cwd,env,clearEnv,stdin,stdout,stderr}` 管道流）、`Socket.bind` (`DatagramSocket`) 与 GIO TLS、`DBus`/`DBusConnection`、`File.{replaceContents,writeSysfs,mmap}`、以及面向 C 宿主的显式循环/多线程 `GumQuickVm` + `GumQuickFuncDef` + 四阶段 `GumQuickBindingDef` |
+| **GumQJS 新增（面向 Linux 系统脚本与嵌入式宿主）** | `AbortController`/`AbortSignal`（全异步单次 `{ signal, timeout }`）、独立 ES 模块 `js/cli.js`（零依赖命令行解析）、`TextEncoder`/`TextDecoder`、`sleep(ms, opts?)`、本地磁盘相对 ES Module `import` + `import.meta.{url,dirname}`、`#!/usr/bin/env gqjs` Shebang 直跑、`Fs`（18 项文件系统 API + `Fs.Dir` + `Fs.openDir` + `Fs.watch`）、`Path`（路径拼接规范化 + XDG 目录）、`Process`（`getPid`/`getTid`/`getCwd`/`chdir`/环境变量/`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`/`isTty`/`onSignal`/`sdNotify`）、`System`（宿主机信息/时钟/`which`/`formatSize`）、`Base64`、`Crypto`（`randomUUID`/`randomBytes`/`getRandomValues`/`hash`）、`KeyFile`、`Xml`（基于 `GMarkup` 的解析/流式/序列化）、`Subprocess.{exec,spawn,shellQuote,parseArgv}`（含 `{cwd,env,clearEnv,stdin,stdout,stderr}` 管道流）、`Socket.bind` (`DatagramSocket`) 与 GIO TLS、`DBus`/`DBusConnection`、`File.{replaceContents,writeSysfs,mmap}`、以及面向 C 宿主的显式循环/多线程 `GumQuickVm` + `GumQuickFuncDef` + 四阶段 `GumQuickBindingDef` |
 | **刻意移除（不再属于本项目范围）** | 旧杂烩 `GLib` 全局对象、全部动态插桩与裸内存/FFI 对象（`Frida`、`rpc`、`send`、`recv`、`Thread`、`Interceptor`、`Stalker`、`CModule`、`Kernel`、`ObjC`、`Java`、`Swift`、`Worker`、`DebugSymbol`、`ApiResolver`、`Instruction`、`Memory`、`Module`、`NativePointer`/`ptr`/`NULL`、`NativeFunction`、`SystemFunction`、`NativeCallback`、`ArrayBuffer.{wrap,unwrap}`、`OutputStream.writeMemoryRegion`），以及可由现代 ES 标准替代的历史包装（`Int64`/`UInt64` -> `BigInt`、`Script.{bindWeak,unbindWeak}` -> `WeakRef`/`FinalizationRegistry`、`SourceMap`/`hexdump`）；原生 C 能力统一由宿主经 `GumQuickVm` 安全授予 |

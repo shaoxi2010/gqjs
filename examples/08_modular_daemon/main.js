@@ -22,6 +22,8 @@
  *   dbus-run-session -- ./examples/08_modular_daemon/main.js --serve
  */
 
+import { Cli } from '../../js/cli.js';
+
 const BASE_PATH = '/org/gumqjs/Daemon';
 const DAEMON_IFACE = 'org.gumqjs.Daemon1';
 const DEFAULT_MAX_FAULTS = 3;

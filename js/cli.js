@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
  *
- * Built-in zero-dependency CLI argument parser (Cli.parse / Cli.formatHelp).
+ * Standalone zero-dependency CLI argument parser ES module (Cli.parse / Cli.formatHelp).
  */
 
 class CliError extends Error {
@@ -521,3 +521,5 @@ export const Cli = Object.freeze({
   formatHelp,
   CliError,
 });
+
+export default Cli;

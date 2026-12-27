@@ -21,7 +21,7 @@
 | Linux 原生能力（D-Bus / inotify / systemd / 管道） | 依赖第三方包 / C++ addon | 强（强绑桌面 GIR） | 几乎为零，需手写 C | **开箱即用，零第三方包** |
 | 嵌入 C/C++ 宿主 & 复用主循环 | 极难（独立 V8 + libuv） | 较重 | 易（缺现代异步栈） | **原生共享 `GMainLoop` / 多线程私有上下文** |
 | C/C++ 宿主扩展与类型安全 | 需编译原生 addon | 仅限带 `.gir` 的库 | C Stack API 手动管理 | **统一 `GumQuickFuncDef` + `GVariant` 编组 + 四阶段原生 C 类** |
-| 现代脚本工程体验 | 强（JS/TS） | 强（JS） | 弱（缺 Promise/ESM/JSON） | **ES2023+ / `async`/`await` / ESM / `#!` / `Cli.parse`** |
+| 现代脚本工程体验 | 强（JS/TS） | 强（JS） | 弱（缺 Promise/ESM/JSON） | **ES2023+ / `async`/`await` / ESM / `#!` / 独立 `js/cli.js`** |
 
 ---
 
@@ -31,7 +31,7 @@
 - **纯净安全的运行时边界与原生 `.so` 插件拓展**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写；支持 Node N-API 风格的 **4 阶段 Context-Aware 原生 `.so` 模块（`GumQuickModuleDef`）**，可直接 `import mod, { fn, Cls } from './mod.so'` 或由 C 宿主显式装配（`gum_quick_vm_load_native_module`），嵌入式 VM 默认关闭 JS 侧 `.so` 导入并支持目录白名单策略，多 VM 隔离且自动走四阶段卸载。
 - **完整的 Linux 脚本化体验（零第三方依赖）**：
   - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，内置 `#!` 剥离并完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
-  - **内置命令行解析器 `Cli.parse(spec)`**：短/长选项、`-vp` 组合、`-p8080`/`--k=v`、`--no-flag` 取反、`--` 透传、类型校验（`boolean`/`count`/`string`/`integer`/`number`）、`default`/`required`/`multiple`/`choices`、命名位置参数、子命令 + 别名、自动 `-h`/`--help` 与 `-V`/`--version`
+  - **独立零依赖命令行解析模块 `js/cli.js`（按需 `import { Cli } from '.../js/cli.js'`）**：不占用嵌入式核心运行时与 `globalThis`，提供短/长选项、`-vp` 组合、`-p8080`/`--k=v`、`--no-flag` 取反、`--` 透传、类型校验（`boolean`/`count`/`string`/`integer`/`number`）、`default`/`required`/`multiple`/`choices`、命名位置参数、子命令 + 别名、自动 `-h`/`--help` 与 `-V`/`--version`
   - **本地磁盘相对 ES Module + `import.meta`**：直接 `import './helper.js'`（支持省略 `.js`/`.mjs` 及目录 `index.js`、与 `Script.load` 虚拟模块共存），提供 `import.meta.url` 与 `import.meta.dirname`
   - **全异步单次取消/超时与本地运行时体验**：内置零 DOM 依赖的 `AbortController`/`AbortSignal`（含 `AbortSignal.timeout`/`any`）、`Crypto.randomBytes()`/`getRandomValues()`、对象结构化 `console`（含 `time`/`assert`/`table`），全量 GIO 异步 API（`Socket`/`Stream`/`Subprocess`/`DBus`/`File`/`KeyFile`/`sleep`）均支持单次操作级 `{ signal, timeout }`
   - **Web 标准 `TextEncoder` / `TextDecoder`（UTF-8）**（支持 `encodeInto`、`fatal`、`ignoreBOM` 与 `{ stream: true }` 分片解码）与内置异步 **`sleep(ms, opts?)`**
@@ -169,7 +169,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 | [`examples/04_embed_multithread.c`](examples/04_embed_multithread.c) | **多线程并发独立 VM**：每工作线程私有 VM、`bind_current_thread` 线程移交、主线程跨线程 `call` / `call_async` / `promise_resolve` / `quit` |
 | [`examples/05_linux_agent.js`](examples/05_linux_agent.js) | 一站式 Linux 边缘代理：串联 `KeyFile`、`Fs.watch` 热重载、`File.replaceContents` 原子快照、`SqliteDatabase`、`Socket` Unix 域异步 RPC、`Subprocess.exec`、`Process.onSignal`、`Crypto`/`Base64`/`Fs.Dir` |
 | [`examples/06_dbus_service.js`](examples/06_dbus_service.js) | 纯 JS 原生 Linux D-Bus 服务导出（同步/异步方法、读写属性、信号广播）与客户端调用 |
-| [`examples/07_cli_tool.js`](examples/07_cli_tool.js) | `#!/usr/bin/env gqjs` 直跑 CLI 工具：`Cli.parse` 子命令与选项校验、`TextEncoder`/`TextDecoder`、`Process.getStdin`/`getStdout`/`isTty`/`exit`、`Subprocess.exec` 管道输入与 `sleep` |
+| [`examples/07_cli_tool.js`](examples/07_cli_tool.js) | `#!/usr/bin/env gqjs` 直跑 CLI 工具：按需 `import { Cli } from '../js/cli.js'` 子命令与选项校验、`TextEncoder`/`TextDecoder`、`Process.getStdin`/`getStdout`/`isTty`/`exit`、`Subprocess.exec` 管道输入与 `sleep` |
 | [`examples/08_modular_daemon/`](examples/08_modular_daemon/README.md) ([`main.js`](examples/08_modular_daemon/main.js) + [`main.c`](examples/08_modular_daemon/main.c) + 共用 `services/`) | **单进程多服务融合守护进程（JS / C 双宿主，100% 共享同一套 `services/*.js` `init(ctx)` / `exit(ctx)` 插件）**：1 线程 + 1 D-Bus 总线名 + 实时热插拔（加文件自动上线、改文件热重载、删文件自动下线）+ 单服务故障隔离/自动熔断 + `Daemon1` 启停控制面；`main.js` 为纯 JS 单 VM 监督，`main.c` 为 C 宿主每服务独立 `GumQuickVm` 零锁原生扩展（`HostCtl` 异步 `Promise`） |
 
 ---
@@ -181,7 +181,8 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 ├── gumqjs/
 │   ├── quickjs/          # 引擎底座：未修改上游 quickjs-ng v0.9.0（MIT，严禁打补丁）
 │   ├── core/             # 核心运行时：GumQuickVm 生命周期与跨线程路由、求值/调用、宿主扩展桥与原生 .so 模块加载、ESM/Shebang/字节码、共享 Core/Value/Variant/Object
-│   └── runtime/          # 预编译内建 JS：Promise 薄包装、AbortController/AbortSignal、Cli.parse、sleep、console、error-handler
+│   └── runtime/          # 内建 JS 运行时胶水：Promise 薄包装、AbortController/AbortSignal、sleep、console、error-handler
+├── js/                   # 独立可选纯 JS ES 模块（如 js/cli.js，不注入 globalThis，由脚本按需 import）
 ├── bindings/
 │   ├── glib/             # 系统/进程/编解码/配置/子进程：gumquickglib(协调层) + process / signal / system / path / encoding(+Base64) / keyfile / xml / subprocess / checksum(+Crypto)
 │   ├── io/               # I/O 与网络（零依赖 bindings/glib/）：File, Fs (+ Fs.Dir & Fs.watch), Stream, Socket (+ TLS & DatagramSocket)
@@ -201,7 +202,8 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 | :--- | :--- | :--- |
 | **`gumqjs/quickjs/`** | 提供纯标准 ES2023+ / ESM / Bytecode 执行引擎 | **100% 零补丁上游快照**（见 `UPSTREAM.md` 校验和），确保后续升级零冲突 |
 | **`gumqjs/core/`** | 1) `gumquickvm.{h,c}` / `gumquickeval.c` / `gumquickhost.c` 暴露外部 C 宿主唯一公开 API，分别负责 VM 生命周期与线程路由、脚本求值与 C→JS 调用、以及宿主扩展桥<br>2) `gumquickesm.{h,c}` 负责磁盘 ESM/`#!`/字节码加载<br>3) `gumquickcore`/`value`/`variant`/`object` 提供 Scope、定时器、共享参数解析、GVariant 编组与 GIO 异步对象托管 | 所有内部 Binding 与外部宿主**复用同一套原语**；对外仅暴露 `gumquick.h` 及其声明符号 |
-| **`gumqjs/runtime/`** | 编译期经 `quickcompile` 编为字节码嵌入 `gumquick-runtime.h` | **只放高层薄封装与纯 JS 工具**（`Promise` 包装、`AbortController`/`AbortSignal`、`Cli.parse`、`sleep`、`console`、堆栈美化），**不放热路径编解码或底层 I/O** |
+| **`gumqjs/runtime/`** | 编译期经 `quickcompile` 编为字节码嵌入 `gumquick-runtime.h` | **只放核心运行时必需的薄封装**（`Promise` 包装、`AbortController`/`AbortSignal`、`sleep`、`console`、堆栈美化），**不放热路径编解码、底层 I/O 或可选应用工具** |
+| **`js/`** | 独立可选纯 JS ES 模块（安装至 `<datadir>/gumqjs/js/`） | 不耦合核心运行时与 `globalThis`（如 `js/cli.js`），由脚本按需 `import` |
 | **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`signal`/`system`/`path`/`encoding`/`keyfile`/`xml`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`、`GMarkup` XML 解析/序列化）全纯 C 实现 |
 | **`bindings/io/`** | 参照 Rust `std::fs::File` / `std::fs` 分离文件句柄（`File`）与文件系统（`Fs` / `Fs.Dir` / `Fs.watch`），并提供 `Stream` 与 `Socket`（含 TLS 与 `DatagramSocket`） | **严禁反向依赖 `bindings/glib/`**，保持 I/O 层独立内聚 |
 | **`bindings/dbus/`** | 基于 `GDBusConnection` 的客户端调用、异步服务端对象导出与信号订阅 | 复用 `gumquickvariant` 编组引擎，不维护第二套 `GVariant` 转换逻辑 |
@@ -216,11 +218,11 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 
 1. **C 热路径 + JS 薄包装，职责不越界**：
    - 凡涉及字节流热路径、系统调用、硬件/内核原语或 C 对象托管的功能（如 `TextEncoder`/`TextDecoder`、`File`/`Fs`/`Socket`/`Subprocess`/`DBus`），一律在 `bindings/` 用纯 C 实现；
-   - 异步操作采用**“C 层下划线回调原语（如 `Subprocess._exec`）+ `runtime/core.js` 统一 `promisify` 包装”**两层解耦；纯 JS 业务工具（如 `AbortController`、`Cli.parse`、`console`）才放在 `gumqjs/runtime/`。
+   - 异步操作采用**“C 层下划线回调原语（如 `Subprocess._exec`）+ `runtime/core.js` 统一 `promisify` 包装”**两层解耦；仅核心必需的纯 JS 运行时组件（如 `AbortController`、`console`）放在 `gumqjs/runtime/`，应用层纯 JS 工具（如 `js/cli.js`）以独立 ES 模块按需导入。
 2. **内外共享一套 GumJS 原语，避免抽象割裂**：
    - 外部 C 宿主（`GumQuickFuncDef` / `GumQuickCall` / `GumQuickBindingDef`）与内置 `bindings/` 共享完全相同的参数解析语法（`gumquickvalue.c`）、`GVariant <-> JS` 编组引擎（`gumquickvariant.c`）与四阶段生命周期（`init` -> `flush` -> `dispose` -> `finalize`）。
 3. **JS 表面按功能域命名，绝不泄漏底层 C 库名**：
-   - 顶层暴露 `Process`、`System`、`Path`、`Fs`、`File`、`Subprocess`、`DBus`、`Cli` 等语义化命名空间（彻底移除旧杂烩 `GLib`）；
+   - 顶层暴露 `Process`、`System`、`Path`、`Fs`、`File`、`Subprocess`、`DBus` 等语义化命名空间（彻底移除旧杂烩 `GLib`）；
    - 查询接口统一方法风格（`Process.getPid()`、`System.getHostName()`、`Path.getTmpDir()`）；文件句柄（`File`）与文件系统操作（`Fs`）明确分离；所有 API 在文档中标注 `[async]` / `[sync]` / `[callback]` 执行模型。
 4. **显式所有权与宿主安全红线**：
    - **零隐藏线程的事件循环归属**：单一 `gum_quick_vm_new(GMainContext *ctx, &err)` 构造器（`NULL` 走 `g_main_context_ref_thread_default()`，非 `NULL` 绑定调用方传入上下文），线程模型完全由宿主掌控；

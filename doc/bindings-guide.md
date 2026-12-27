@@ -138,7 +138,7 @@ _gum_quick_module_operation_schedule (op);
   - **类型化日志/错误通道**：`console.*` 与 `error-handler.js` 直调 `_emitLog` / `_emitError`，零 JSON 序列化；`error-handler.js` 定制 V8 兼容的 `Error.prepareStackTrace`（格式化 quickjs-ng `CallSite[]` 堆栈与行列号）。
   - **共享 `GVariant <-> JS` 引擎（`gumquickvariant.{h,c}`）**：公开 `gum_quick_variant[_take]_to_js`（64 位超安全整数自动保真为 `BigInt`）与动态 `gum_quick_js_to_variant`（64 层循环引用保护、严格 `BigInt` 十进制范围校验、`maybe` 保真容器内 `null`、`ArrayBuffer`/`TypedArray`/`DataView`、拒绝已分离缓冲区与含 `\0` 字典键），同时提供内部类型化 `_gum_quick_js_to_variant_typed` 专供 D-Bus（严格校验 `o`/`g`/`s`、拒绝嵌入式 `\0`、支持 `a{is}`/`a{xs}`/`a{ts}` 等非字符串键字典与对齐动态规则的嵌套 `v`）。
   - **独立 ESM / Shebang / 字节码加载器（`gumquickesm.{h,c}`）**：`_gum_quick_strip_shebang()` 将首行 `#!` 等长替换为 `//` 保持行号；模块规范化器优先查虚拟 `es_assets`，未命中时按相对/绝对路径在磁盘查找（自动补全 `.js`/`.mjs` 与目录 `index.js`/`index.mjs` 并经 `realpath` 去重确保 ESM 单例），同时注入 `import.meta.url` 与 `import.meta.dirname`；内置运行时经 `gum_es_program_load_runtime()` 同步加载。
-  - **预编译运行时扩展（`gumqjs/runtime/`）**：包含 `core.js`（异步 `promisify` 包装、`sleep(ms, opts?)` 与延迟缓存的 `Process.getStdin`/`getStdout`/`getStderr`）、`abort.js`（零 DOM 依赖 `AbortController`/`AbortSignal`）、`cli.js`（`Cli.parse`/`Cli.formatHelp`）、`console.js` 与 `error-handler.js`。
+  - **内建运行时扩展（`gumqjs/runtime/`）**：包含 `core.js`（异步 `promisify` 包装、`sleep(ms, opts?)` 与延迟缓存的 `Process.getStdin`/`getStdout`/`getStderr`）、`abort.js`（零 DOM 依赖 `AbortController`/`AbortSignal`）、`console.js` 与 `error-handler.js`；应用层命令行解析器 `js/cli.js` 已拆分为独立 ES 模块，不耦合核心运行时。
 
 ### 2.2 `Process` / `System` / `Path` / 编解码（`bindings/glib/` 按功能域分文件）
 

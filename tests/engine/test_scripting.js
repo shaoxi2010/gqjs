@@ -1,5 +1,7 @@
 /* Comprehensive Linux scripting ergonomics & P1/P2 regression test suite */
 
+import { Cli } from '../../js/cli.js';
+
 (async () => {
   const testDir = Process.getenv('GQJS_TEST_DIR') || 'tests/engine';
   const T = await Script.load('/assert.js', File.readAllText(testDir + '/assert.js'));
@@ -120,7 +122,9 @@
     T.ok(elapsedMs >= 10, `expected >= 10ms, got ${elapsedMs}ms`);
   });
 
-  T.test('Cli.parse: flags, bundling, negation, types, choices, positionals & subcommands', () => {
+  T.test('Cli.parse (standalone js/cli.js): flags, bundling, negation, types, choices, positionals & subcommands', () => {
+    T.eq('Cli' in globalThis, false);
+
     const spec = {
       name: 'demo',
       version: '1.2.3',

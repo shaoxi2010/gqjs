@@ -1,5 +1,4 @@
 import { AbortController, AbortSignal, createTimeoutError } from './abort.js';
-import { Cli } from './cli.js';
 import { Console } from './console.js';
 
 function normalizeCancelOptions(options) {
@@ -196,10 +195,6 @@ Object.defineProperties(globalThis, {
         }
       });
     }
-  },
-  Cli: {
-    enumerable: true,
-    value: Cli,
   },
   console: {
     enumerable: true,

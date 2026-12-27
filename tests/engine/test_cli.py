@@ -206,7 +206,8 @@ def main():
     assert r.returncode == 9, f"expected rc=9, got {r.returncode}, stderr={r.stderr}"
     assert r.stdout.strip() == "SET_CODE_OK"
 
-    # 17. Direct Linux shebang execution (`#!/usr/bin/env gqjs`), Cli.parse, line numbers & compile
+    # 17. Direct Linux shebang execution (`#!/usr/bin/env gqjs`), standalone js/cli.js, line numbers & compile
+    cli_mod = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "js", "cli.js"))
     with tempfile.TemporaryDirectory(prefix="gqjs_shebang_") as td:
         tool = os.path.join(td, "mytool.js")
         helper = os.path.join(td, "helper.js")
@@ -217,6 +218,7 @@ def main():
             f.write(
                 "#!/usr/bin/env gqjs\n"
                 'import { greet } from "./helper.js";\n'
+                f'import {{ Cli }} from "{cli_mod}";\n'
                 "const parsed = Cli.parse({\n"
                 '  name: "mytool",\n'
                 '  version: "0.9.0",\n'
@@ -250,9 +252,9 @@ def main():
         r = subprocess.run([tool, "--no-such-opt", "x"], capture_output=True, text=True, env=env, timeout=10)
         assert r.returncode == 2 and "unknown option" in r.stderr, r.stderr
 
-        # Shebang line-number preservation (throw is on line 12)
+        # Shebang line-number preservation (throw is on line 13)
         r = subprocess.run([tool, "--boom", "x"], capture_output=True, text=True, env=env, timeout=10)
-        assert r.returncode == 1 and "LINE_CHECK" in r.stderr and ":12" in r.stderr, r.stderr
+        assert r.returncode == 1 and "LINE_CHECK" in r.stderr and ":13" in r.stderr, r.stderr
 
         # Shebang script with gqjs compile
         shebang_plain = os.path.join(td, "plain.js")

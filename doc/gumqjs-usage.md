@@ -40,6 +40,7 @@ meson install -C build --destdir=/path/to/staging
 - 公开头文件：`<prefix>/include/gumqjs/{gumquick.h,gumquickvm.h,gumdefs.h,quickjs.h}`
 - `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`）
 - 命令行工具：`<prefix>/bin/gqjs`
+- 独立可选纯 JS 模块：`<prefix>/share/gumqjs/js/cli.js`
 
 ---
 
@@ -83,7 +84,7 @@ gqjs --help
   - 若脚本调用了 `Process.setExitCode(code)` 且正常结束：返回 `code`
   - `0`：正常结束且无未捕获错误，`-h`/`--help` 或 `-V`/`--version`，或收到 `SIGINT`/`SIGTERM` 干净退出
   - `1`：文件读取失败、编译/语法错误，或运行期至少发生 1 次未捕获 JS 异常
-  - `2`：`gqjs` CLI 参数缺失/未知选项/`compile` 缺少 `-o`，或脚本内 `Cli.parse()` 遇到非法参数
+  - `2`：`gqjs` CLI 参数缺失/未知选项/`compile` 缺少 `-o`，或使用独立 `js/cli.js` 模块时 `Cli.parse()` 遇到非法参数
 - **原生 `.so` 模块（CLI 默认开启）**：支持在脚本中直接 `import mod, { fn } from './addon.so'` 或配置 `GQJS_MODULE_PATH=/dir1:/dir2` 后按模块名导入（如 `import addon from 'native_addon'`）。
 - **事件循环自动保活条件**（`gum_quick_vm_has_pending_activity`）：
   以下任意一项活跃时，事件循环会保持运行直到全部结束或收到 `SIGINT`/`SIGTERM`：
