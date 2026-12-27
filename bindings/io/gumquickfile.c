@@ -607,14 +607,21 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_replace_contents)
   const gchar * path;
   GBytes * bytes;
   JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   GumQuickReplaceContentsOperation * op;
 
-  if (!_gum_quick_args_parse (args, "sB~F", &path, &bytes, &callback))
+  if (!_gum_quick_args_parse (args, "sB~F|V?", &path, &bytes, &callback,
+      &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   op = _gum_quick_module_operation_new (GumQuickReplaceContentsOperation, self,
       callback, gum_quick_replace_contents_op_start,
       gum_quick_replace_contents_op_dispose);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
   op->path = g_strdup (path);
   op->bytes = _gum_quick_args_steal_bytes (args, bytes);
   _gum_quick_module_operation_schedule (op);

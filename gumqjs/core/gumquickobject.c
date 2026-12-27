@@ -27,6 +27,69 @@ static void gum_quick_try_schedule_if_idle_operation_perform (
 
 static void gum_quick_module_operation_free (GumQuickModuleOperation * self);
 
+static void
+gum_quick_cancel_propagate (GCancellable * source,
+                            gpointer user_data)
+{
+  (void) source;
+  g_cancellable_cancel (G_CANCELLABLE (user_data));
+}
+
+static void
+gum_quick_cancel_link_init (GumQuickCancelLink * link,
+                            GCancellable * parent)
+{
+  link->op_cancellable = g_object_ref (parent);
+  link->parent_cancellable = NULL;
+  link->user_cancellable = NULL;
+  link->parent_handler_id = 0;
+  link->user_handler_id = 0;
+}
+
+static void
+gum_quick_cancel_link_attach (GumQuickCancelLink * link,
+                              GCancellable * user)
+{
+  GCancellable * parent;
+  GCancellable * child;
+
+  if (user == NULL)
+    return;
+
+  parent = link->op_cancellable;
+  child = g_cancellable_new ();
+
+  link->parent_cancellable = parent;
+  link->user_cancellable = g_object_ref (user);
+  link->op_cancellable = child;
+
+  link->parent_handler_id = g_cancellable_connect (parent,
+      G_CALLBACK (gum_quick_cancel_propagate), g_object_ref (child),
+      g_object_unref);
+  link->user_handler_id = g_cancellable_connect (user,
+      G_CALLBACK (gum_quick_cancel_propagate), g_object_ref (child),
+      g_object_unref);
+}
+
+static void
+gum_quick_cancel_link_clear (GumQuickCancelLink * link)
+{
+  if (link->parent_handler_id != 0)
+  {
+    g_cancellable_disconnect (link->parent_cancellable,
+        link->parent_handler_id);
+    link->parent_handler_id = 0;
+  }
+  if (link->user_handler_id != 0)
+  {
+    g_cancellable_disconnect (link->user_cancellable, link->user_handler_id);
+    link->user_handler_id = 0;
+  }
+  g_clear_object (&link->parent_cancellable);
+  g_clear_object (&link->user_cancellable);
+  g_clear_object (&link->op_cancellable);
+}
+
 void
 _gum_quick_object_manager_init (GumQuickObjectManager * self,
                                 gpointer module,
@@ -149,6 +212,8 @@ _gum_quick_object_operation_alloc (gsize size,
   op = g_slice_alloc (size);
 
   op->object = object;
+  gum_quick_cancel_link_init (&op->cancel_link, object->cancellable);
+  op->cancellable = op->cancel_link.op_cancellable;
   op->callback = JS_DupValue (ctx, callback);
 
   op->core = core;
@@ -178,6 +243,9 @@ gum_quick_object_operation_free (GumQuickObjectOperation * self)
   if (self->dispose != NULL)
     self->dispose (self);
 
+  gum_quick_cancel_link_clear (&self->cancel_link);
+  self->cancellable = NULL;
+
   _gum_quick_scope_enter (&scope, core);
 
   if (--object->num_active_operations == 0)
@@ -197,6 +265,14 @@ gum_quick_object_operation_free (GumQuickObjectOperation * self)
   _gum_quick_scope_leave (&scope);
 
   g_slice_free1 (self->size, self);
+}
+
+void
+_gum_quick_object_operation_set_cancellable (GumQuickObjectOperation * self,
+                                             GCancellable * user_cancellable)
+{
+  gum_quick_cancel_link_attach (&self->cancel_link, user_cancellable);
+  self->cancellable = self->cancel_link.op_cancellable;
 }
 
 void
@@ -294,7 +370,8 @@ _gum_quick_module_operation_alloc (gsize size,
   op = g_slice_alloc (size);
 
   op->module = module;
-  op->cancellable = manager->cancellable;
+  gum_quick_cancel_link_init (&op->cancel_link, manager->cancellable);
+  op->cancellable = op->cancel_link.op_cancellable;
   op->callback = JS_DupValue (core->ctx, callback);
 
   op->core = core;
@@ -318,6 +395,9 @@ gum_quick_module_operation_free (GumQuickModuleOperation * self)
   if (self->dispose != NULL)
     self->dispose (self);
 
+  gum_quick_cancel_link_clear (&self->cancel_link);
+  self->cancellable = NULL;
+
   _gum_quick_scope_enter (&scope, core);
 
   JS_FreeValue (core->ctx, self->callback);
@@ -326,6 +406,14 @@ gum_quick_module_operation_free (GumQuickModuleOperation * self)
   _gum_quick_scope_leave (&scope);
 
   g_slice_free1 (self->size, self);
+}
+
+void
+_gum_quick_module_operation_set_cancellable (GumQuickModuleOperation * self,
+                                             GCancellable * user_cancellable)
+{
+  gum_quick_cancel_link_attach (&self->cancel_link, user_cancellable);
+  self->cancellable = self->cancel_link.op_cancellable;
 }
 
 void

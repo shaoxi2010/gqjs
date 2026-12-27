@@ -483,6 +483,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
 {
   GumQuickSubprocess * parent = gumjs_get_parent_module (core);
   JSValue argv_val, opts_val, callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   gchar ** strv = NULL;
   GSubprocessLauncher * launcher = NULL;
   GBytes * stdin_bytes = NULL;
@@ -490,7 +492,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
   GSubprocess * proc;
   GumQuickExecOperation * op;
 
-  if (!_gum_quick_args_parse (args, "AO?F", &argv_val, &opts_val, &callback))
+  if (!_gum_quick_args_parse (args, "AO?F|V?", &argv_val, &opts_val, &callback,
+      &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   if (!_gum_quick_js_array_to_strv (ctx, argv_val, core, FALSE,
@@ -518,6 +523,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
 
   op = _gum_quick_module_operation_new (GumQuickExecOperation, parent, callback,
       gum_quick_exec_op_start, gum_quick_exec_op_dispose);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
   op->proc = proc;
   op->stdin_bytes = stdin_bytes;
   _gum_quick_module_operation_schedule (op);
@@ -678,15 +685,21 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_wait)
 {
   GumQuickObject * self;
   JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   GumQuickWaitOperation * op;
 
   if (!gum_subprocess_object_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "F", &callback))
+  if (!_gum_quick_args_parse (args, "F|V?", &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   op = _gum_quick_object_operation_new (GumQuickWaitOperation, self, callback,
       gum_quick_wait_op_start, NULL);
+  _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
+      user_cancellable);
   _gum_quick_object_operation_schedule (op);
 
   return JS_UNDEFINED;
@@ -701,7 +714,7 @@ gum_quick_wait_op_start (GumQuickWaitOperation * self)
 
   g_main_context_push_thread_default (js_ctx);
   g_subprocess_wait_async (G_SUBPROCESS (op->object->handle),
-      op->object->cancellable,
+      op->cancellable,
       (GAsyncReadyCallback) gum_quick_wait_op_finish, self);
   g_main_context_pop_thread_default (js_ctx);
 }

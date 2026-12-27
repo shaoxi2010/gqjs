@@ -426,10 +426,14 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_get)
   GumQuickDBus * parent = gumjs_get_parent_module (core);
   const gchar * bus_name;
   JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   GBusType bus_type;
   GumQuickDBusGetOperation * op;
 
-  if (!_gum_quick_args_parse (args, "sF", &bus_name, &callback))
+  if (!_gum_quick_args_parse (args, "sF|V?", &bus_name, &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   if (strcmp (bus_name, "session") == 0)
@@ -441,6 +445,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_get)
 
   op = _gum_quick_module_operation_new (GumQuickDBusGetOperation, parent,
       callback, gum_quick_dbus_get_op_start, NULL);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
   op->bus_type = bus_type;
   _gum_quick_module_operation_schedule (op);
   return JS_UNDEFINED;
@@ -536,14 +542,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
   const gchar * bus_name, * object_path, * interface_name, * method_name;
   const gchar * sig;
   JSValue args_val, callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   GError * error = NULL;
   GVariant * params;
   GumQuickDBusCallOperation * op;
 
   if (!gum_dbus_connection_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "s?ssss?vF", &bus_name, &object_path,
-      &interface_name, &method_name, &sig, &args_val, &callback))
+  if (!_gum_quick_args_parse (args, "s?ssss?vF|V?", &bus_name, &object_path,
+      &interface_name, &method_name, &sig, &args_val, &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   /* Validate D-Bus identifiers before GDBus calls to prevent g_return_if_fail hangs. */
@@ -562,6 +572,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
 
   op = _gum_quick_object_operation_new (GumQuickDBusCallOperation, self,
       callback, gum_quick_dbus_call_op_start, gum_quick_dbus_call_op_dispose);
+  _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
+      user_cancellable);
   op->bus_name = g_strdup (bus_name);
   op->object_path = g_strdup (object_path);
   op->interface_name = g_strdup (interface_name);
@@ -593,7 +605,7 @@ gum_quick_dbus_call_op_start (GumQuickDBusCallOperation * self)
   g_dbus_connection_call (G_DBUS_CONNECTION (op->object->handle),
       self->bus_name, self->object_path, self->interface_name,
       self->method_name, self->parameters, NULL, G_DBUS_CALL_FLAGS_NONE, -1,
-      op->object->cancellable,
+      op->cancellable,
       (GAsyncReadyCallback) gum_quick_dbus_call_op_finish, self);
   g_main_context_pop_thread_default (js_ctx);
 }

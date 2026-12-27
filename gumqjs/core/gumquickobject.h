@@ -16,11 +16,21 @@ G_BEGIN_DECLS
 
 typedef struct _GumQuickObjectManager GumQuickObjectManager;
 typedef struct _GumQuickObject GumQuickObject;
+typedef struct _GumQuickCancelLink GumQuickCancelLink;
 typedef struct _GumQuickObjectOperation GumQuickObjectOperation;
 typedef struct _GumQuickModuleOperation GumQuickModuleOperation;
 
 typedef void (* GumQuickObjectOperationFunc) (GumQuickObjectOperation * op);
 typedef void (* GumQuickModuleOperationFunc) (GumQuickModuleOperation * op);
+
+struct _GumQuickCancelLink
+{
+  GCancellable * op_cancellable;
+  GCancellable * parent_cancellable;
+  GCancellable * user_cancellable;
+  gulong parent_handler_id;
+  gulong user_handler_id;
+};
 
 struct _GumQuickObjectManager
 {
@@ -48,6 +58,7 @@ struct _GumQuickObject
 struct _GumQuickObjectOperation
 {
   GumQuickObject * object;
+  GCancellable * cancellable;
   JSValue callback;
 
   GumQuickCore * core;
@@ -57,6 +68,7 @@ struct _GumQuickObjectOperation
   GSList * pending_dependencies;
   gsize size;
   GumQuickObjectOperationFunc dispose;
+  GumQuickCancelLink cancel_link;
 };
 
 struct _GumQuickModuleOperation
@@ -70,6 +82,7 @@ struct _GumQuickModuleOperation
   GumScriptJob * job;
   gsize size;
   GumQuickModuleOperationFunc dispose;
+  GumQuickCancelLink cancel_link;
 };
 
 G_GNUC_INTERNAL void _gum_quick_object_manager_init (
@@ -91,6 +104,8 @@ G_GNUC_INTERNAL gpointer _gum_quick_object_manager_lookup (
 G_GNUC_INTERNAL gpointer _gum_quick_object_operation_alloc (gsize size,
     GumQuickObject * object, JSValue callback,
     GumQuickObjectOperationFunc perform, GumQuickObjectOperationFunc dispose);
+G_GNUC_INTERNAL void _gum_quick_object_operation_set_cancellable (
+    GumQuickObjectOperation * self, GCancellable * user_cancellable);
 G_GNUC_INTERNAL void _gum_quick_object_operation_schedule (gpointer self);
 G_GNUC_INTERNAL void _gum_quick_object_operation_schedule_when_idle (
     gpointer self, GPtrArray * dependencies);
@@ -104,6 +119,8 @@ G_GNUC_INTERNAL void _gum_quick_object_operation_finish (
 G_GNUC_INTERNAL gpointer _gum_quick_module_operation_alloc (gsize size,
     gpointer module, GumQuickObjectManager * manager, JSValue callback,
     GumQuickModuleOperationFunc perform, GumQuickModuleOperationFunc dispose);
+G_GNUC_INTERNAL void _gum_quick_module_operation_set_cancellable (
+    GumQuickModuleOperation * self, GCancellable * user_cancellable);
 G_GNUC_INTERNAL void _gum_quick_module_operation_schedule (gpointer self);
 G_GNUC_INTERNAL void _gum_quick_module_operation_finish (
     GumQuickModuleOperation * self);

@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 GQJS = sys.argv[1]
 
@@ -297,7 +298,25 @@ def main():
     assert "{ a: 1, b: [ 2, 'x' ] }" in r.stdout, repr(r.stdout)
     assert "Assertion failed: BAD_STATE" in r.stderr, repr(r.stderr)
 
-    print("PASS [test_cli] 19/19 CLI end-to-end tests")
+    # 20. AbortSignal.timeout(60000) must NOT stall process exit once unused or op completes
+    t0 = time.monotonic()
+    r = run_gqjs(
+        "eval",
+        "(async () => {"
+        "  const unused = AbortSignal.timeout(60000);"
+        "  const used = AbortSignal.timeout(60000);"
+        "  const anySig = AbortSignal.any([new AbortController().signal, AbortSignal.timeout(60000)]);"
+        "  await sleep(5, { signal: used });"
+        "  await sleep(5, { signal: anySig });"
+        "  console.log('FAST_EXIT_OK', unused.aborted);"
+        "})();",
+        timeout=5,
+    )
+    elapsed = time.monotonic() - t0
+    assert r.returncode == 0 and "FAST_EXIT_OK false" in r.stdout, (r.stdout, r.stderr)
+    assert elapsed < 2.0, f"AbortSignal.timeout kept event loop alive ({elapsed:.2f}s)"
+
+    print("PASS [test_cli] 20/20 CLI end-to-end tests")
 
 
 if __name__ == "__main__":

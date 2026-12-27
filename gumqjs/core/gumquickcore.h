@@ -78,9 +78,11 @@ struct _GumQuickCore
 
   GHashTable * scheduled_callbacks;
   guint next_callback_id;
+  guint active_keepalive_timers;
 
   GHashTable * subclasses;
 
+  JSClassID cancellable_class;
   JSClassID weak_ref_class;
   JSClassID int64_class;
   JSClassID uint64_class;
@@ -184,6 +186,9 @@ G_GNUC_INTERNAL void _gum_quick_core_store_module_data (GumQuickCore * self,
     const gchar * key, gpointer value);
 G_GNUC_INTERNAL gpointer _gum_quick_core_load_module_data (GumQuickCore * self,
     const gchar * key);
+
+G_GNUC_INTERNAL gboolean _gum_quick_cancellable_unwrap (JSContext * ctx,
+    JSValueConst val, GumQuickCore * core, GCancellable ** out_cancellable);
 
 G_GNUC_INTERNAL void _gum_quick_scope_enter (GumQuickScope * self,
     GumQuickCore * core);

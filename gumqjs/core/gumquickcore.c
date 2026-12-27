@@ -67,6 +67,7 @@ struct _GumQuickScheduledCallback
 {
   gint id;
   gboolean repeat;
+  gboolean keep_alive;
   JSValue func;
   GSource * source;
 
@@ -159,6 +160,11 @@ static gboolean gum_quick_flush_callback_notify (GumQuickFlushCallback * self);
 GUMJS_DECLARE_FUNCTION (gumjs_set_timeout)
 GUMJS_DECLARE_FUNCTION (gumjs_set_interval)
 GUMJS_DECLARE_FUNCTION (gumjs_clear_timer)
+GUMJS_DECLARE_FUNCTION (gumjs_set_timer_keep_alive)
+GUMJS_DECLARE_FUNCTION (gumjs_create_cancellable)
+GUMJS_DECLARE_FINALIZER (gumjs_cancellable_finalize)
+GUMJS_DECLARE_FUNCTION (gumjs_cancellable_cancel)
+GUMJS_DECLARE_GETTER (gumjs_cancellable_get_is_cancelled)
 GUMJS_DECLARE_FUNCTION (gumjs_gc)
 GUMJS_DECLARE_FUNCTION (gumjs_emit_log)
 GUMJS_DECLARE_FUNCTION (gumjs_emit_error)
@@ -345,7 +351,8 @@ static GumQuickScheduledCallback * gum_quick_core_try_steal_scheduled_callback (
     GumQuickCore * self, gint id);
 
 static GumQuickScheduledCallback * gum_scheduled_callback_new (guint id,
-    JSValueConst func, gboolean repeat, GSource * source, GumQuickCore * core);
+    JSValueConst func, gboolean repeat, gboolean keep_alive, GSource * source,
+    GumQuickCore * core);
 static void gum_scheduled_callback_free (GumQuickScheduledCallback * callback);
 static gboolean gum_scheduled_callback_invoke (
     GumQuickScheduledCallback * self);
@@ -375,11 +382,25 @@ static const JSCFunctionListEntry gumjs_root_entries[] =
   JS_CFUNC_DEF ("_setInterval", 0, gumjs_set_interval),
   JS_CFUNC_DEF ("clearTimeout", 1, gumjs_clear_timer),
   JS_CFUNC_DEF ("clearInterval", 1, gumjs_clear_timer),
+  JS_CFUNC_DEF ("_setTimerKeepAlive", 2, gumjs_set_timer_keep_alive),
+  JS_CFUNC_DEF ("_createCancellable", 0, gumjs_create_cancellable),
   JS_CFUNC_DEF ("gc", 0, gumjs_gc),
   JS_CFUNC_DEF ("_emitLog", 2, gumjs_emit_log),
   JS_CFUNC_DEF ("_emitError", 5, gumjs_emit_error),
   JS_CFUNC_DEF ("_setUnhandledExceptionCallback", 0,
       gumjs_set_unhandled_exception_callback),
+};
+
+static const JSClassDef gumjs_cancellable_def =
+{
+  .class_name = "_Cancellable",
+  .finalizer = gumjs_cancellable_finalize,
+};
+
+static const JSCFunctionListEntry gumjs_cancellable_entries[] =
+{
+  JS_CFUNC_DEF ("cancel", 0, gumjs_cancellable_cancel),
+  JS_CGETSET_DEF ("isCancelled", gumjs_cancellable_get_is_cancelled, NULL),
 };
 
 static const JSCFunctionListEntry gumjs_script_entries[] =
@@ -630,11 +651,17 @@ _gum_quick_core_init (GumQuickCore * self,
 
   self->scheduled_callbacks = g_hash_table_new (NULL, NULL);
   self->next_callback_id = 1;
+  self->active_keepalive_timers = 0;
 
   self->subclasses = g_hash_table_new (NULL, NULL);
 
   JS_SetPropertyFunctionList (ctx, ns, gumjs_root_entries,
       G_N_ELEMENTS (gumjs_root_entries));
+
+  _gum_quick_create_class (ctx, &gumjs_cancellable_def, self,
+      &self->cancellable_class, &proto);
+  JS_SetPropertyFunctionList (ctx, proto, gumjs_cancellable_entries,
+      G_N_ELEMENTS (gumjs_cancellable_entries));
 
   obj = JS_NewObject (ctx);
   JS_SetPropertyFunctionList (ctx, obj, gumjs_script_entries,
@@ -760,10 +787,12 @@ _gum_quick_core_flush (GumQuickCore * self,
   g_hash_table_iter_init (&iter, self->scheduled_callbacks);
   while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &callback))
   {
+    callback->keep_alive = FALSE;
     _gum_quick_core_pin (self);
     g_source_destroy (callback->source);
   }
   g_hash_table_remove_all (self->scheduled_callbacks);
+  self->active_keepalive_timers = 0;
 
   if (self->usage_count > 1)
     return FALSE;
@@ -1682,6 +1711,94 @@ invalid_handle:
   {
     return JS_NewBool (ctx, FALSE);
   }
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_set_timer_keep_alive)
+{
+  gint id;
+  gboolean keep_alive;
+  GumQuickScheduledCallback * callback;
+
+  if (args->count < 2 || !JS_IsNumber (args->elements[0]))
+    return JS_NewBool (ctx, FALSE);
+  if (!_gum_quick_args_parse (args, "it", &id, &keep_alive))
+    return JS_EXCEPTION;
+
+  callback = g_hash_table_lookup (core->scheduled_callbacks,
+      GINT_TO_POINTER (id));
+  if (callback == NULL)
+    return JS_NewBool (ctx, FALSE);
+
+  if (callback->keep_alive != keep_alive)
+  {
+    callback->keep_alive = keep_alive;
+    if (keep_alive)
+      core->active_keepalive_timers++;
+    else if (core->active_keepalive_timers > 0)
+      core->active_keepalive_timers--;
+  }
+
+  return JS_NewBool (ctx, TRUE);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_create_cancellable)
+{
+  GCancellable * cancellable;
+  JSValue wrapper;
+
+  wrapper = JS_NewObjectClass (ctx, core->cancellable_class);
+  if (JS_IsException (wrapper))
+    return JS_EXCEPTION;
+
+  cancellable = g_cancellable_new ();
+  JS_SetOpaque (wrapper, cancellable);
+  return wrapper;
+}
+
+GUMJS_DEFINE_FINALIZER (gumjs_cancellable_finalize)
+{
+  GCancellable * c = JS_GetOpaque (val, core->cancellable_class);
+  if (c != NULL)
+    g_object_unref (c);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_cancellable_cancel)
+{
+  GCancellable * c = NULL;
+
+  if (!_gum_quick_unwrap (ctx, this_val, core->cancellable_class, core,
+      (gpointer *) &c))
+    return JS_EXCEPTION;
+
+  g_cancellable_cancel (c);
+  return JS_UNDEFINED;
+}
+
+GUMJS_DEFINE_GETTER (gumjs_cancellable_get_is_cancelled)
+{
+  GCancellable * c = NULL;
+
+  if (!_gum_quick_unwrap (ctx, this_val, core->cancellable_class, core,
+      (gpointer *) &c))
+    return JS_EXCEPTION;
+
+  return JS_NewBool (ctx, g_cancellable_is_cancelled (c));
+}
+
+gboolean
+_gum_quick_cancellable_unwrap (JSContext * ctx,
+                               JSValueConst val,
+                               GumQuickCore * core,
+                               GCancellable ** out_cancellable)
+{
+  if (JS_IsNull (val) || JS_IsUndefined (val))
+  {
+    *out_cancellable = NULL;
+    return TRUE;
+  }
+
+  return _gum_quick_unwrap (ctx, val, core->cancellable_class, core,
+      (gpointer *) out_cancellable);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_gc)
@@ -3864,6 +3981,7 @@ gum_quick_core_schedule_callback (GumQuickCore * self,
 {
   JSValue func;
   gsize delay;
+  gboolean keep_alive = TRUE;
   guint id;
   GSource * source;
   GumQuickScheduledCallback * callback;
@@ -3876,7 +3994,7 @@ gum_quick_core_schedule_callback (GumQuickCore * self,
   else
   {
     delay = 0;
-    if (!_gum_quick_args_parse (args, "F|Z", &func, &delay))
+    if (!_gum_quick_args_parse (args, "F|Zt", &func, &delay, &keep_alive))
       return JS_EXCEPTION;
   }
 
@@ -3886,12 +4004,15 @@ gum_quick_core_schedule_callback (GumQuickCore * self,
   else
     source = g_timeout_source_new (delay > G_MAXUINT ? G_MAXUINT : (guint) delay);
 
-  callback = gum_scheduled_callback_new (id, func, repeat, source, self);
+  callback = gum_scheduled_callback_new (id, func, repeat, keep_alive, source,
+      self);
   g_source_set_callback (source, (GSourceFunc) gum_scheduled_callback_invoke,
       callback, (GDestroyNotify) gum_scheduled_callback_free);
 
   g_hash_table_insert (self->scheduled_callbacks, GINT_TO_POINTER (id),
       callback);
+  if (keep_alive)
+    self->active_keepalive_timers++;
   g_queue_push_tail (&self->current_scope->scheduled_sources, source);
 
   return JS_NewUint32 (self->ctx, id);
@@ -3911,6 +4032,12 @@ gum_quick_core_try_steal_scheduled_callback (GumQuickCore * self,
     return NULL;
 
   g_hash_table_remove (self->scheduled_callbacks, raw_id);
+  if (callback->keep_alive)
+  {
+    callback->keep_alive = FALSE;
+    if (self->active_keepalive_timers > 0)
+      self->active_keepalive_timers--;
+  }
 
   return callback;
 }
@@ -3919,6 +4046,7 @@ static GumQuickScheduledCallback *
 gum_scheduled_callback_new (guint id,
                             JSValueConst func,
                             gboolean repeat,
+                            gboolean keep_alive,
                             GSource * source,
                             GumQuickCore * core)
 {
@@ -3928,6 +4056,7 @@ gum_scheduled_callback_new (guint id,
   cb->id = id;
   cb->func = JS_DupValue (core->ctx, func);
   cb->repeat = repeat;
+  cb->keep_alive = keep_alive;
   cb->source = source;
   cb->core = core;
 

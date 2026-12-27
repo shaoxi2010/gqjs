@@ -291,6 +291,10 @@
           <method name="ThenableResolveThenThrow">
             <arg name="out" type="i" direction="out"/>
           </method>
+          <method name="SlowEcho">
+            <arg name="ms" type="i" direction="in"/>
+            <arg name="out" type="i" direction="out"/>
+          </method>
         </interface>
       </node>
     `;
@@ -306,6 +310,10 @@
           throw new Error('POST_RESOLVE_THROW');
         },
       }),
+      SlowEcho: async ms => {
+        await sleep(ms);
+        return ms;
+      },
     });
     try {
       const arrOut = await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg',
@@ -374,6 +382,15 @@
       T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [int64(99)]), 99);
       await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [null]));
       await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'EchoVar', 'v', [undefined]));
+
+      /* Per-call AbortSignal & timeout on DBusConnection.call and DBus.session */
+      const preDbus = await T.rejects(() => DBus.session({ signal: AbortSignal.abort('no-dbus') }));
+      T.eq(preDbus, 'no-dbus');
+      const callTimeout = await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg',
+        'com.gqjs.Reg', 'SlowEcho', 'i', [300], { timeout: 25 }));
+      T.ok(callTimeout instanceof Error && callTimeout.name === 'TimeoutError');
+      /* Connection remains usable after single-call timeout */
+      T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'SlowEcho', 'i', [5], { timeout: 2000 }), 5);
     } finally {
       conn.unexportObject(regId);
       conn.unownName(regNameId);

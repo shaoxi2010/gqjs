@@ -554,13 +554,17 @@ gumjs_input_stream_read_with_strategy (JSContext * ctx,
   GumQuickObject * self;
   gsize size;
   JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   gpointer buffer;
   GumQuickReadOperation * op;
 
   if (!gum_quick_input_stream_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  if (!_gum_quick_args_parse (args, "ZF", &size, &callback))
+  if (!_gum_quick_args_parse (args, "ZF|V?", &size, &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   /* GLib g_malloc(0) returns NULL, which fails GIO's non-null buffer assertion */
@@ -570,6 +574,8 @@ gumjs_input_stream_read_with_strategy (JSContext * ctx,
 
   op = _gum_quick_object_operation_new (GumQuickReadOperation, self, callback,
       gum_quick_read_operation_start, gum_quick_read_operation_dispose);
+  _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
+      user_cancellable);
   op->strategy = strategy;
   op->buffer = buffer;
   op->buffer_size = size;
@@ -593,7 +599,7 @@ gum_quick_read_operation_start (GumQuickReadOperation * self)
   if (self->strategy == GUM_QUICK_READ_SOME)
   {
     g_input_stream_read_async (stream->handle, self->buffer, self->buffer_size,
-        G_PRIORITY_DEFAULT, stream->cancellable,
+        G_PRIORITY_DEFAULT, op->cancellable,
         (GAsyncReadyCallback) gum_quick_read_operation_finish, self);
   }
   else
@@ -601,7 +607,7 @@ gum_quick_read_operation_start (GumQuickReadOperation * self)
     g_assert (self->strategy == GUM_QUICK_READ_ALL);
 
     g_input_stream_read_all_async (stream->handle, self->buffer,
-        self->buffer_size, G_PRIORITY_DEFAULT, stream->cancellable,
+        self->buffer_size, G_PRIORITY_DEFAULT, op->cancellable,
         (GAsyncReadyCallback) gum_quick_read_operation_finish, self);
   }
 }
@@ -747,12 +753,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_output_stream_write_memory_region)
   gconstpointer address;
   gsize length;
   JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   GumQuickWriteOperation * op;
 
   if (!gum_quick_output_stream_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  if (!_gum_quick_args_parse (args, "pZF", &address, &length, &callback))
+  if (!_gum_quick_args_parse (args, "pZF|V?", &address, &length, &callback,
+      &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   if (address == NULL && length > 0)
@@ -760,6 +771,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_output_stream_write_memory_region)
 
   op = _gum_quick_object_operation_new (GumQuickWriteOperation, self, callback,
       gum_quick_write_operation_start, gum_quick_write_operation_dispose);
+  _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
+      user_cancellable);
   op->strategy = GUM_QUICK_WRITE_ALL;
   op->bytes = g_bytes_new_static (address, length);
   /* Pin the pointer/NativeResource JS object until GIO finishes reading it. */
@@ -779,16 +792,22 @@ gumjs_output_stream_write_with_strategy (JSContext * ctx,
   GumQuickObject * self;
   GBytes * bytes;
   JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   GumQuickWriteOperation * op;
 
   if (!gum_quick_output_stream_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  if (!_gum_quick_args_parse (args, "BF", &bytes, &callback))
+  if (!_gum_quick_args_parse (args, "BF|V?", &bytes, &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   op = _gum_quick_object_operation_new (GumQuickWriteOperation, self, callback,
       gum_quick_write_operation_start, gum_quick_write_operation_dispose);
+  _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
+      user_cancellable);
   op->strategy = strategy;
   op->bytes = g_bytes_ref (bytes);
   op->pinned_source = JS_UNDEFINED;
@@ -815,7 +834,7 @@ gum_quick_write_operation_start (GumQuickWriteOperation * self)
   if (self->strategy == GUM_QUICK_WRITE_SOME)
   {
     g_output_stream_write_async (stream->handle, buf, size,
-        G_PRIORITY_DEFAULT, stream->cancellable,
+        G_PRIORITY_DEFAULT, op->cancellable,
         (GAsyncReadyCallback) gum_quick_write_operation_finish, self);
   }
   else
@@ -823,7 +842,7 @@ gum_quick_write_operation_start (GumQuickWriteOperation * self)
     g_assert (self->strategy == GUM_QUICK_WRITE_ALL);
 
     g_output_stream_write_all_async (stream->handle, buf, size,
-        G_PRIORITY_DEFAULT, stream->cancellable,
+        G_PRIORITY_DEFAULT, op->cancellable,
         (GAsyncReadyCallback) gum_quick_write_operation_finish, self);
   }
 }

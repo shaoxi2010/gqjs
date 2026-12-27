@@ -1,0 +1,178 @@
+/* AbortController/AbortSignal, timeout, performance/queueMicrotask, Crypto CSPRNG & Console tests */
+
+(async () => {
+  const testDir = Process.getenv('GQJS_TEST_DIR') || 'tests/engine';
+  const T = await Script.load('/assert.js', File.readAllText(testDir + '/assert.js'));
+
+  const workDir = Fs.mkdtemp('gqjs-abort-XXXXXX');
+
+  T.test('No browser DOM globals leaked into globalThis', () => {
+    T.eq('DOMException' in globalThis, false);
+    T.eq('Event' in globalThis, false);
+    T.eq('CustomEvent' in globalThis, false);
+    T.eq('EventTarget' in globalThis, false);
+    T.eq('URL' in globalThis, false);
+    T.eq('URLSearchParams' in globalThis, false);
+    T.eq('structuredClone' in globalThis, false);
+    T.eq('atob' in globalThis, false);
+    T.eq('btoa' in globalThis, false);
+    T.eq('crypto' in globalThis, false);
+  });
+
+  T.test('AbortController, AbortSignal.abort/timeout/any & sleep cancellation', async () => {
+    T.ok(T.throws(() => new AbortSignal()) instanceof TypeError);
+
+    const ac = new AbortController();
+    const { signal } = ac;
+    T.ok(signal instanceof AbortSignal);
+    T.eq(signal.aborted, false);
+    T.eq(signal.reason, undefined);
+    signal.throwIfAborted();
+
+    let onabortFired = 0;
+    let listenerFired = 0;
+    let removedFired = 0;
+    const removedCb = () => { removedFired++; };
+    signal.onabort = ev => {
+      T.eq(ev.type, 'abort');
+      T.eq(ev.target, signal);
+      onabortFired++;
+    };
+    signal.addEventListener('abort', () => { listenerFired++; });
+    signal.addEventListener('abort', removedCb);
+    signal.removeEventListener('abort', removedCb);
+
+    ac.abort();
+    ac.abort('ignored-second-reason');
+    T.eq(signal.aborted, true);
+    T.ok(signal.reason instanceof Error);
+    T.eq(signal.reason.name, 'AbortError');
+    T.eq(signal.reason.code, 'ABORT_ERR');
+    T.eq(onabortFired, 1);
+    T.eq(listenerFired, 1);
+    T.eq(removedFired, 0);
+    const thrown = T.throws(() => signal.throwIfAborted());
+    T.eq(thrown, signal.reason);
+
+    /* Custom abort reason */
+    const customSig = AbortSignal.abort('user-cancelled');
+    T.eq(customSig.aborted, true);
+    T.eq(customSig.reason, 'user-cancelled');
+
+    /* AbortSignal.timeout fires TimeoutError */
+    const t0 = performance.now();
+    const tSig = AbortSignal.timeout(25);
+    T.eq(tSig.aborted, false);
+    await new Promise(resolve => tSig.addEventListener('abort', resolve, { once: true }));
+    T.eq(tSig.aborted, true);
+    T.ok(tSig.reason instanceof Error);
+    T.eq(tSig.reason.name, 'TimeoutError');
+    T.eq(tSig.reason.code, 'TIMEOUT_ERR');
+    T.ok(performance.now() - t0 >= 15);
+
+    T.ok(T.throws(() => AbortSignal.timeout(-1)) instanceof TypeError);
+    T.ok(T.throws(() => AbortSignal.timeout(NaN)) instanceof TypeError);
+
+    /* AbortSignal.any: pre-aborted & dynamic propagation */
+    const preAny = AbortSignal.any([new AbortController().signal, AbortSignal.abort('first'), AbortSignal.abort('second')]);
+    T.eq(preAny.aborted, true);
+    T.eq(preAny.reason, 'first');
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const dynAny = AbortSignal.any([c1.signal, c2.signal]);
+    T.eq(dynAny.aborted, false);
+    let anyFired = false;
+    dynAny.addEventListener('abort', () => { anyFired = true; });
+    c2.abort('from-c2');
+    T.eq(dynAny.aborted, true);
+    T.eq(dynAny.reason, 'from-c2');
+    T.eq(anyFired, true);
+
+    /* Repeated AbortSignal.any on long-lived AbortController prunes dead/aborted dependents */
+    const longLived = new AbortController();
+    for (let i = 0; i < 64; i++) {
+      const sub = new AbortController();
+      const merged = AbortSignal.any([longLived.signal, sub.signal]);
+      if (i % 2 === 0)
+        sub.abort('done');
+      else
+        T.eq(merged.aborted, false);
+    }
+    gc();
+    const finalMerged = AbortSignal.any([longLived.signal]);
+    longLived.abort('final-stop');
+    T.eq(finalMerged.aborted, true);
+    T.eq(finalMerged.reason, 'final-stop');
+
+    /* sleep(ms, signal) / { signal } / { timeout } cancellation */
+    const sAc = new AbortController();
+    setTimeout(() => sAc.abort('wake-up'), 20);
+    const sleepStart = performance.now();
+    const sErr = await T.rejects(() => sleep(5000, { signal: sAc.signal }));
+    T.eq(sErr, 'wake-up');
+    T.ok(performance.now() - sleepStart < 500);
+
+    const preSleepErr = await T.rejects(() => sleep(5000, AbortSignal.abort('already')));
+    T.eq(preSleepErr, 'already');
+
+    const sleepTimeoutErr = await T.rejects(() => sleep(5000, { timeout: 20 }));
+    T.ok(sleepTimeoutErr instanceof Error && sleepTimeoutErr.name === 'TimeoutError' && sleepTimeoutErr.code === 'TIMEOUT_ERR');
+  });
+
+  T.test('performance.now/timeOrigin & queueMicrotask ordering', async () => {
+    T.ok(typeof performance.timeOrigin === 'number' && Number.isFinite(performance.timeOrigin) && performance.timeOrigin >= 0);
+    const a = performance.now();
+    await sleep(10);
+    const b = performance.now();
+    T.ok(b > a);
+
+    const order = [];
+    await new Promise(resolve => {
+      queueMicrotask(() => order.push('q1'));
+      Promise.resolve().then(() => order.push('p1'));
+      queueMicrotask(() => {
+        order.push('q2');
+        resolve();
+      });
+      order.push('sync');
+    });
+    T.deepEq(order, ['sync', 'q1', 'p1', 'q2']);
+    T.ok(T.throws(() => queueMicrotask('not-a-fn')) instanceof TypeError);
+  });
+
+  T.test('File.replaceContents & KeyFile.save AbortSignal cancellation', async () => {
+    const filePath = Path.join(workDir, 'cancel_file.txt');
+    const err1 = await T.rejects(() => File.replaceContents(filePath, 'never', { signal: AbortSignal.abort('stop-file') }));
+    T.eq(err1, 'stop-file');
+    T.eq(Fs.exists(filePath), false);
+
+    const kf = new KeyFile();
+    kf.setString('app', 'k', 'v');
+    const kfPath = Path.join(workDir, 'cancel.ini');
+    const err2 = await T.rejects(() => kf.save(kfPath, { signal: AbortSignal.abort('stop-ini') }));
+    T.eq(err2, 'stop-ini');
+    T.eq(Fs.exists(kfPath), false);
+  });
+
+  T.test('Console enhanced formatting & timer/assert/table APIs', () => {
+    const cyclic = { a: 1, arr: [1, 2, new Uint8Array([3, 4])] };
+    cyclic.self = cyclic;
+    Object.defineProperty(cyclic, 'boom', { enumerable: true, get() { throw new Error('boom'); } });
+    console.debug('obj:', cyclic, new Map([['x', 1]]), new Set([1, 2]), ptr('0x1234'), int64(42));
+    console.dir({ ok: true });
+    console.table([{ k: 'a', v: 1 }, { k: 'b', v: 2 }]);
+    console.time('bench');
+    console.timeLog('bench', 'mid');
+    console.timeEnd('bench');
+    console.assert(true, 'should not log');
+  });
+
+  try {
+    await T.run('test_abort_runtime');
+  } finally {
+    for (const name of Fs.listDir(workDir))
+      Fs.remove(Path.join(workDir, name));
+    Fs.rmdir(workDir);
+  }
+})();

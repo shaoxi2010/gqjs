@@ -1,32 +1,126 @@
+import { AbortController, AbortSignal, createTimeoutError } from './abort.js';
 import { Cli } from './cli.js';
 import { Console } from './console.js';
 import { hexdump } from './hexdump.js';
 
-function promisify(fn, target, ...args) {
+function normalizeCancelOptions(options) {
+  if (options === undefined || options === null)
+    return { signal: undefined, timeout: undefined };
+  if (options instanceof AbortSignal)
+    return { signal: options, timeout: undefined };
+  if (typeof options !== 'object')
+    throw new TypeError('options must be an object or AbortSignal');
+
+  const { signal, timeout } = options;
+  if (signal !== undefined && signal !== null && !(signal instanceof AbortSignal))
+    throw new TypeError('options.signal must be an AbortSignal');
+
+  let normalizedTimeout;
+  if (timeout !== undefined && timeout !== null) {
+    const ms = Number(timeout);
+    if (!Number.isFinite(ms) || ms < 0)
+      throw new RangeError('options.timeout must be a non-negative finite number');
+    normalizedTimeout = Math.trunc(ms);
+  }
+
+  return {
+    signal: signal ?? undefined,
+    timeout: normalizedTimeout,
+  };
+}
+
+function promisifyCancelable(fn, target, options, propName, ...args) {
+  let parsed;
+  try {
+    parsed = normalizeCancelOptions(options);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+
+  const { signal, timeout } = parsed;
+  if (signal !== undefined && signal.aborted)
+    return Promise.reject(signal.reason);
+
   return new Promise((resolve, reject) => {
-    fn.call(target, ...args, (error, value) => {
-      if (error === null)
+    let cancelHandle = null;
+    let aborted = false;
+    let abortReason;
+    let timerId = 0;
+    let onAbort = null;
+
+    const cleanup = () => {
+      if (timerId !== 0) {
+        clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (signal !== undefined && onAbort !== null) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+    };
+
+    if (signal !== undefined || timeout !== undefined) {
+      cancelHandle = _createCancellable();
+      const triggerCancel = reason => {
+        if (aborted)
+          return;
+        aborted = true;
+        abortReason = reason;
+        cancelHandle.cancel();
+      };
+
+      if (signal !== undefined) {
+        onAbort = () => triggerCancel(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (timeout !== undefined) {
+        timerId = _setTimeout(() => {
+          timerId = 0;
+          triggerCancel(createTimeoutError());
+        }, timeout, true);
+      }
+    }
+
+    const done = (error, value) => {
+      cleanup();
+      if (error === null) {
         resolve(value);
-      else
+      } else if (aborted) {
+        if (propName !== null && abortReason !== null && typeof abortReason === 'object')
+          abortReason[propName] = value;
+        reject(abortReason);
+      } else {
+        if (propName !== null)
+          error[propName] = value;
         reject(error);
-    });
+      }
+    };
+
+    try {
+      if (cancelHandle !== null)
+        fn.call(target, ...args, done, cancelHandle);
+      else
+        fn.call(target, ...args, done);
+    } catch (err) {
+      cleanup();
+      reject(err);
+    }
   });
 }
 
-function promisifyPartial(fn, target, propName, ...args) {
-  return new Promise((resolve, reject) => {
-    fn.call(target, ...args, (error, value) => {
-      if (error === null) {
-        resolve(value);
-      } else {
-        error[propName] = value;
-        reject(error);
-      }
-    });
-  });
+function promisify(fn, target, ...args) {
+  return promisifyCancelable(fn, target, null, null, ...args);
 }
 
 Object.defineProperties(globalThis, {
+  AbortController: {
+    enumerable: true,
+    value: AbortController,
+  },
+  AbortSignal: {
+    enumerable: true,
+    value: AbortSignal,
+  },
   setTimeout: {
     enumerable: true,
     value: function (func, delay = 0, ...args) {
@@ -57,12 +151,50 @@ Object.defineProperties(globalThis, {
   },
   sleep: {
     enumerable: true,
-    value: function (ms) {
+    value: function (ms, options) {
       const delay = Number(ms);
       if (!Number.isFinite(delay) || delay < 0)
         throw new RangeError('sleep duration must be a non-negative finite number');
-      return new Promise(resolve => {
-        setTimeout(resolve, delay);
+
+      const { signal, timeout } = normalizeCancelOptions(options);
+      if (signal !== undefined && signal.aborted)
+        return Promise.reject(signal.reason);
+
+      return new Promise((resolve, reject) => {
+        let onAbort = null;
+        let timeoutId = 0;
+        const cleanup = () => {
+          if (timeoutId !== 0) {
+            clearTimeout(timeoutId);
+            timeoutId = 0;
+          }
+          if (signal !== undefined && onAbort !== null) {
+            signal.removeEventListener('abort', onAbort);
+            onAbort = null;
+          }
+        };
+
+        const timerId = setTimeout(() => {
+          cleanup();
+          resolve();
+        }, delay);
+
+        const fail = reason => {
+          clearTimeout(timerId);
+          cleanup();
+          reject(reason);
+        };
+
+        if (signal !== undefined) {
+          onAbort = () => fail(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (timeout !== undefined) {
+          timeoutId = _setTimeout(() => {
+            timeoutId = 0;
+            fail(createTimeoutError());
+          }, timeout, true);
+        }
       });
     }
   },
@@ -119,54 +251,60 @@ Script.nextTick = function (callback, ...args) {
   _nextTick(callback.bind(globalThis, ...args));
 };
 
-Object.defineProperties(Memory, {
-  dup: {
-    enumerable: true,
-    value: function (mem, size) {
-      const result = Memory.alloc(size);
-      Memory.copy(result, mem, size);
-      return result;
-    }
-  },
-});
+if ('Memory' in globalThis) {
+  Object.defineProperties(Memory, {
+    dup: {
+      enumerable: true,
+      value: function (mem, size) {
+        const result = Memory.alloc(size);
+        Memory.copy(result, mem, size);
+        return result;
+      }
+    },
+  });
+}
 
-Object.defineProperties(Module, {
-  getGlobalExportByName: {
-    enumerable: true,
-    value(symbolName) {
-      const address = Module.findGlobalExportByName(symbolName);
-      if (address === null)
-        throw new Error(`unable to find global export '${symbolName}'`);
-      return address;
-    }
-  },
-});
+if ('Module' in globalThis) {
+  Object.defineProperties(Module, {
+    getGlobalExportByName: {
+      enumerable: true,
+      value(symbolName) {
+        const address = Module.findGlobalExportByName(symbolName);
+        if (address === null)
+          throw new Error(`unable to find global export '${symbolName}'`);
+        return address;
+      }
+    },
+  });
 
-Object.defineProperties(Module.prototype, {
-  getExportByName: {
-    enumerable: true,
-    value(symbolName) {
-      const address = this.findExportByName(symbolName);
-      if (address === null)
-        throw new Error(`${this.path}: unable to find export '${symbolName}'`);
-      return address;
-    }
-  },
-  toJSON: {
-    enumerable: true,
-    value() {
-      const { name, path } = this;
-      return { name, path };
-    }
-  },
-});
+  Object.defineProperties(Module.prototype, {
+    getExportByName: {
+      enumerable: true,
+      value(symbolName) {
+        const address = this.findExportByName(symbolName);
+        if (address === null)
+          throw new Error(`${this.path}: unable to find export '${symbolName}'`);
+        return address;
+      }
+    },
+    toJSON: {
+      enumerable: true,
+      value() {
+        const { name, path } = this;
+        return { name, path };
+      }
+    },
+  });
+}
 
-Object.defineProperty(File, 'replaceContents', {
-  enumerable: true,
-  value: function (path, data) {
-    return promisify(File._replaceContents, File, path, data);
-  },
-});
+if ('File' in globalThis) {
+  Object.defineProperty(File, 'replaceContents', {
+    enumerable: true,
+    value: function (path, data, options) {
+      return promisifyCancelable(File._replaceContents, File, options, null, path, data);
+    },
+  });
+}
 
 if ('Fs' in globalThis && 'Dir' in Fs) {
   Fs.Dir.prototype[Symbol.iterator] = function* () {
@@ -212,148 +350,170 @@ if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStr
   });
 }
 
-const _keyFileSave = KeyFile.prototype._save;
-KeyFile.prototype.save = function (path) {
-  return promisify(_keyFileSave, this, path);
-};
+if ('KeyFile' in globalThis) {
+  const _keyFileSave = KeyFile.prototype._save;
+  KeyFile.prototype.save = function (path, options) {
+    return promisifyCancelable(_keyFileSave, this, options, null, path);
+  };
+}
 
-Object.defineProperty(Subprocess, 'exec', {
-  enumerable: true,
-  value: function (argv, options = null) {
-    return promisify(Subprocess._exec, Subprocess, argv, options);
-  },
-});
-
-const _subprocessWait = Subprocess.prototype._wait;
-Subprocess.prototype.wait = function () {
-  return promisify(_subprocessWait, this);
-};
-
-Object.defineProperties(DBus, {
-  session: {
+if ('Subprocess' in globalThis) {
+  Object.defineProperty(Subprocess, 'exec', {
     enumerable: true,
-    value: function () {
-      return promisify(DBus._get, DBus, 'session');
+    value: function (argv, options = null) {
+      return promisifyCancelable(Subprocess._exec, Subprocess, options, null, argv, options);
     },
-  },
-  system: {
-    enumerable: true,
-    value: function () {
-      return promisify(DBus._get, DBus, 'system');
-    },
-  },
-});
-
-const _dbusCall = DBusConnection.prototype._call;
-DBusConnection.prototype.call = function (busName, path, iface, method, sig = null, args = null) {
-  return promisify(_dbusCall, this, busName, path, iface, method, sig, args);
-};
-
-const _dbusOwnName = DBusConnection.prototype._ownName;
-DBusConnection.prototype.ownName = function (name) {
-  return promisify(_dbusOwnName, this, name);
-};
-
-const _closeIOStream = IOStream.prototype._close;
-IOStream.prototype.close = function () {
-  return promisify(_closeIOStream, this);
-};
-
-const _closeInput = InputStream.prototype._close;
-InputStream.prototype.close = function () {
-  return promisify(_closeInput, this);
-};
-
-const _readInput = InputStream.prototype._read;
-InputStream.prototype.read = function (size) {
-  return promisify(_readInput, this, size);
-};
-
-const _readAllInput = InputStream.prototype._readAll;
-InputStream.prototype.readAll = function (size) {
-  return promisifyPartial(_readAllInput, this, 'partialData', size);
-};
-
-const _closeOutput = OutputStream.prototype._close;
-OutputStream.prototype.close = function () {
-  return promisify(_closeOutput, this);
-};
-
-const _writeOutput = OutputStream.prototype._write;
-OutputStream.prototype.write = function (data) {
-  return promisify(_writeOutput, this, data);
-};
-
-const _writeAllOutput = OutputStream.prototype._writeAll;
-OutputStream.prototype.writeAll = function (data) {
-  return promisifyPartial(_writeAllOutput, this, 'partialSize', data);
-};
-
-const _writeMemoryRegion = OutputStream.prototype._writeMemoryRegion;
-OutputStream.prototype.writeMemoryRegion = function (address, length) {
-  return promisifyPartial(_writeMemoryRegion, this, 'partialSize', address, length);
-};
-
-const _closeListener = SocketListener.prototype._close;
-SocketListener.prototype.close = function () {
-  const listener = this;
-  return new Promise(resolve => {
-    _closeListener.call(listener, resolve);
   });
-};
 
-const _acceptListener = SocketListener.prototype._accept;
-SocketListener.prototype.accept = function () {
-  return promisify(_acceptListener, this);
-};
+  const _subprocessWait = Subprocess.prototype._wait;
+  Subprocess.prototype.wait = function (options) {
+    return promisifyCancelable(_subprocessWait, this, options, null);
+  };
+}
 
-const _setNoDelay = SocketConnection.prototype._setNoDelay;
-SocketConnection.prototype.setNoDelay = function (noDelay = true) {
-  return promisify(_setNoDelay, this, noDelay);
-};
-
-Object.defineProperties(Socket, {
-  listen: {
-    enumerable: true,
-    value: function (options = {}) {
-      const {
-        family = null,
-        host = null,
-        port = 0,
-        type = null,
-        path = null,
-        backlog = 10,
-      } = options;
-      return promisify(Socket._listen, Socket, family, host, port, type, path, backlog);
+if ('DBus' in globalThis) {
+  Object.defineProperties(DBus, {
+    session: {
+      enumerable: true,
+      value: function (options) {
+        return promisifyCancelable(DBus._get, DBus, options, null, 'session');
+      },
     },
-  },
-  connect: {
-    enumerable: true,
-    value: function (options = {}) {
-      const {
-        family = null,
-        host = 'localhost',
-        port = 0,
-        type = null,
-        path = null,
-        tls = false,
-      } = options;
-      return promisify(Socket._connect, Socket, family, host, port, type, path, tls);
+    system: {
+      enumerable: true,
+      value: function (options) {
+        return promisifyCancelable(DBus._get, DBus, options, null, 'system');
+      },
     },
-  },
-});
+  });
+}
 
-SourceMap.prototype.resolve = function (generatedPosition) {
-  const generatedColumn = generatedPosition.column;
-  const position = (generatedColumn !== undefined)
-      ? this._resolve(generatedPosition.line, generatedColumn)
-      : this._resolve(generatedPosition.line);
-  if (position === null)
-    return null;
+if ('DBusConnection' in globalThis) {
+  const _dbusCall = DBusConnection.prototype._call;
+  DBusConnection.prototype.call = function (busName, path, iface, method, sig = null, args = null, options = null) {
+    return promisifyCancelable(_dbusCall, this, options, null, busName, path, iface, method, sig, args);
+  };
 
-  const [source, line, column, name] = position;
-  return { source, line, column, name };
-};
+  const _dbusOwnName = DBusConnection.prototype._ownName;
+  DBusConnection.prototype.ownName = function (name) {
+    return promisify(_dbusOwnName, this, name);
+  };
+}
+
+if ('IOStream' in globalThis) {
+  const _closeIOStream = IOStream.prototype._close;
+  IOStream.prototype.close = function () {
+    return promisify(_closeIOStream, this);
+  };
+}
+
+if ('InputStream' in globalThis) {
+  const _closeInput = InputStream.prototype._close;
+  InputStream.prototype.close = function () {
+    return promisify(_closeInput, this);
+  };
+
+  const _readInput = InputStream.prototype._read;
+  InputStream.prototype.read = function (size, options) {
+    return promisifyCancelable(_readInput, this, options, null, size);
+  };
+
+  const _readAllInput = InputStream.prototype._readAll;
+  InputStream.prototype.readAll = function (size, options) {
+    return promisifyCancelable(_readAllInput, this, options, 'partialData', size);
+  };
+}
+
+if ('OutputStream' in globalThis) {
+  const _closeOutput = OutputStream.prototype._close;
+  OutputStream.prototype.close = function () {
+    return promisify(_closeOutput, this);
+  };
+
+  const _writeOutput = OutputStream.prototype._write;
+  OutputStream.prototype.write = function (data, options) {
+    return promisifyCancelable(_writeOutput, this, options, null, data);
+  };
+
+  const _writeAllOutput = OutputStream.prototype._writeAll;
+  OutputStream.prototype.writeAll = function (data, options) {
+    return promisifyCancelable(_writeAllOutput, this, options, 'partialSize', data);
+  };
+
+  const _writeMemoryRegion = OutputStream.prototype._writeMemoryRegion;
+  OutputStream.prototype.writeMemoryRegion = function (address, length, options) {
+    return promisifyCancelable(_writeMemoryRegion, this, options, 'partialSize', address, length);
+  };
+}
+
+if ('SocketListener' in globalThis) {
+  const _closeListener = SocketListener.prototype._close;
+  SocketListener.prototype.close = function () {
+    const listener = this;
+    return new Promise(resolve => {
+      _closeListener.call(listener, resolve);
+    });
+  };
+
+  const _acceptListener = SocketListener.prototype._accept;
+  SocketListener.prototype.accept = function () {
+    return promisify(_acceptListener, this);
+  };
+}
+
+if ('SocketConnection' in globalThis) {
+  const _setNoDelay = SocketConnection.prototype._setNoDelay;
+  SocketConnection.prototype.setNoDelay = function (noDelay = true) {
+    return promisify(_setNoDelay, this, noDelay);
+  };
+}
+
+if ('Socket' in globalThis) {
+  Object.defineProperties(Socket, {
+    listen: {
+      enumerable: true,
+      value: function (options = {}) {
+        const {
+          family = null,
+          host = null,
+          port = 0,
+          type = null,
+          path = null,
+          backlog = 10,
+        } = options;
+        return promisify(Socket._listen, Socket, family, host, port, type, path, backlog);
+      },
+    },
+    connect: {
+      enumerable: true,
+      value: function (options = {}) {
+        const {
+          family = null,
+          host = 'localhost',
+          port = 0,
+          type = null,
+          path = null,
+          tls = false,
+        } = options;
+        return promisify(Socket._connect, Socket, family, host, port, type, path, tls);
+      },
+    },
+  });
+}
+
+if ('SourceMap' in globalThis) {
+  SourceMap.prototype.resolve = function (generatedPosition) {
+    const generatedColumn = generatedPosition.column;
+    const position = (generatedColumn !== undefined)
+        ? this._resolve(generatedPosition.line, generatedColumn)
+        : this._resolve(generatedPosition.line);
+    if (position === null)
+      return null;
+
+    const [source, line, column, name] = position;
+    return { source, line, column, name };
+  };
+}
 
 if ('SqliteDatabase' in globalThis) {
   const sqliteOpenFlags = {

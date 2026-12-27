@@ -171,5 +171,25 @@
     T.throws(() => Subprocess.spawn(['true'], { stdout: 'invalid_mode' }));
   });
 
+  T.test('Subprocess.exec & proc.wait AbortSignal and timeout cancellation', async () => {
+    const t0 = performance.now();
+    const execTimeout = await T.rejects(() => Subprocess.exec(['sleep', '10'], { timeout: 60 }));
+    T.ok(execTimeout instanceof Error && execTimeout.name === 'TimeoutError');
+    T.ok(performance.now() - t0 < 1000);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort('kill-child'), 30);
+    const execAbort = await T.rejects(() => Subprocess.exec(['sleep', '10'], { signal: ac.signal }));
+    T.eq(execAbort, 'kill-child');
+
+    /* proc.wait({ timeout }) rejects without hanging; process can still be killed and waited */
+    const p = Subprocess.spawn(['sleep', '10']);
+    const waitErr = await T.rejects(() => p.wait({ timeout: 40 }));
+    T.ok(waitErr instanceof Error && waitErr.name === 'TimeoutError');
+    p.forceExit();
+    const code = await p.wait({ timeout: 2000 });
+    T.ok(code !== 0);
+  });
+
   await T.run('test_subprocess');
 })();

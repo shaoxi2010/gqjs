@@ -544,8 +544,7 @@ gum_qjs_script_has_pending_activity (GumQjsScript * self)
   core = &self->core;
 
   if (core->usage_count > 0 ||
-      (core->scheduled_callbacks != NULL &&
-          g_hash_table_size (core->scheduled_callbacks) > 0) ||
+      core->active_keepalive_timers > 0 ||
       (self->dbus.exports != NULL && self->dbus.exports->len > 0) ||
       (self->dbus.subscriptions != NULL && self->dbus.subscriptions->len > 0) ||
       (self->dbus.owned_names != NULL && self->dbus.owned_names->len > 0) ||

@@ -108,6 +108,7 @@ quickcompile = executable('quickcompile',
 gumqjs_runtime_sources = files(
   'gumqjs/runtime/entrypoint.js',
   'gumqjs/runtime/core.js',
+  'gumqjs/runtime/abort.js',
   'gumqjs/runtime/cli.js',
   'gumqjs/runtime/error-handler.js',
   'gumqjs/runtime/console.js',
@@ -313,6 +314,7 @@ if get_option('build_tests')
   engine_test_env = {'GQJS_TEST_DIR': meson.current_source_dir() / 'tests/engine'}
   engine_suites = [
     ['es_runtime',           'tests/engine/test_es_runtime.js'],
+    ['abort_runtime',        'tests/engine/test_abort_runtime.js'],
     ['promise_exceptions',   'tests/engine/test_promise_exceptions.js'],
     ['glib_keyfile_checksum','tests/engine/test_glib_keyfile_checksum.js'],
     ['xml',                  'tests/engine/test_xml.js'],

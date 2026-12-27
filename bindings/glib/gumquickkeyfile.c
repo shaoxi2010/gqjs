@@ -607,6 +607,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_save)
   GKeyFile * self;
   const gchar * path;
   JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
   gsize len = 0;
   GError * error = NULL;
   gchar * raw;
@@ -614,7 +616,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_save)
 
   if (!gum_key_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "sF", &path, &callback))
+  if (!_gum_quick_args_parse (args, "sF|V?", &path, &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
   raw = g_key_file_to_data (self, &len, &error);
@@ -624,6 +628,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_save)
   op = _gum_quick_module_operation_new (GumQuickKeyFileSaveOperation, parent,
       callback, gum_quick_key_file_save_op_start,
       gum_quick_key_file_save_op_dispose);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
   op->path = g_strdup (path);
   op->bytes = g_bytes_new_take (raw, len);
   _gum_quick_module_operation_schedule (op);
