@@ -166,9 +166,10 @@ console.log(cli.values, cli.namedPositionals);
 ### 2.0 磁盘相对 ES Module、Shebang 与 `import.meta`
 
 - **Shebang (`#!/usr/bin/env gqjs`)**：脚本首行 `#!...` 会自动等长替换为 `//...`，完整保留 1-based 行号与堆栈列偏移（同时支持 `gqjs run`、内核直跑 `./script.js` 与 `gqjs compile`）。
-- **磁盘相对 / 绝对 `import`**：在磁盘脚本中可直接使用静态 `import { foo } from './helper.js'` 或动态 `await import('./helper')`：
-  - 优先查找已通过 `Script.load()` 注册的虚拟模块；
-  - 未命中时自动在磁盘按相对/绝对路径解析，依次尝试精确路径、`.js`、`.mjs` 与目录 `/index.js`、`/index.mjs`，并经 `realpath` 规范化确保 ESM 单例语义。
+- **磁盘相对 / 绝对 `import` 与原生 `.so` 模块**：在磁盘脚本中可直接使用静态 `import { foo } from './helper.js'`、动态 `await import('./helper')`，或导入原生 `.so` 扩展（`import addon, { fn } from './addon.so'` / 配置 `GQJS_MODULE_PATH` 后 `import addon from 'addon'`）：
+  - 优先查找已通过 `Script.load()` 注册的虚拟模块与 C 宿主预加载的原生模块；
+  - 磁盘 JS 模块依次尝试精确路径、`.js`、`.mjs` 与目录 `/index.js`、`/index.mjs`，并经 `realpath` 规范化确保 ESM 单例语义；
+  - 原生 `.so` 模块在 `gqjs` CLI 中默认开启，在嵌入式 `GumQuickVm` 中默认关闭（可按需由宿主开启白名单或显式预加载）。
 - **`import.meta`**：所有 ES Module 均自动注入：
   - `import.meta.url: string`（如 `'file:///path/to/app.js'`）
   - `import.meta.dirname: string`（如 `'/path/to'`）

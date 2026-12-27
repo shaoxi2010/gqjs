@@ -343,6 +343,14 @@ gum_quick_vm_init (GumQuickVm * self)
       g_array_new (FALSE, FALSE, sizeof (GumAbandonedPromiseEntry));
   self->pending_sync_sources = g_ptr_array_new_with_free_func (
       (GDestroyNotify) g_source_unref);
+  self->native_module_policy = GUM_QUICK_NATIVE_MODULES_DISABLED;
+  self->native_module_dirs = g_ptr_array_new_with_free_func (g_free);
+  self->native_module_defs = g_hash_table_new_full (NULL, NULL, NULL,
+      _gum_quick_native_reg_free);
+  self->native_module_exports = g_hash_table_new_full (g_str_hash, g_str_equal,
+      g_free, NULL);
+  self->native_module_aliases = g_hash_table_new_full (g_str_hash, g_str_equal,
+      g_free, g_free);
 }
 
 static GumLogHandlerBox *
@@ -741,6 +749,10 @@ gum_quick_vm_finalize (GObject * object)
   g_clear_pointer (&self->deferred_free_vals, g_array_unref);
   g_clear_pointer (&self->deferred_abandoned_promises, g_array_unref);
   g_clear_pointer (&self->pending_sync_sources, g_ptr_array_unref);
+  g_clear_pointer (&self->native_module_dirs, g_ptr_array_unref);
+  g_clear_pointer (&self->native_module_defs, g_hash_table_unref);
+  g_clear_pointer (&self->native_module_exports, g_hash_table_unref);
+  g_clear_pointer (&self->native_module_aliases, g_hash_table_unref);
   g_clear_pointer (&self->callbacks, g_hash_table_unref);
   g_clear_pointer (&self->promises, g_hash_table_unref);
   g_clear_pointer (&self->bindings, g_ptr_array_unref);

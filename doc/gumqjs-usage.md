@@ -24,7 +24,7 @@
 meson setup build -Dbuild_tests=true
 meson compile -C build
 
-# 运行全部测试套件（engine:12 + library:2 + examples:7，共 21 项）
+# 运行全部测试套件（engine:12 + library:3 + examples:8，共 23 项）
 meson test -C build --print-errorlogs
 
 # 如需静态库构建（libgumqjs.a 已完整内嵌 quickjs-ng，无未解析符号）
@@ -84,6 +84,7 @@ gqjs --help
   - `0`：正常结束且无未捕获错误，`-h`/`--help` 或 `-V`/`--version`，或收到 `SIGINT`/`SIGTERM` 干净退出
   - `1`：文件读取失败、编译/语法错误，或运行期至少发生 1 次未捕获 JS 异常
   - `2`：`gqjs` CLI 参数缺失/未知选项/`compile` 缺少 `-o`，或脚本内 `Cli.parse()` 遇到非法参数
+- **原生 `.so` 模块（CLI 默认开启）**：支持在脚本中直接 `import mod, { fn } from './addon.so'` 或配置 `GQJS_MODULE_PATH=/dir1:/dir2` 后按模块名导入（如 `import addon from 'native_addon'`）。
 - **事件循环自动保活条件**（`gum_quick_vm_has_pending_activity`）：
   以下任意一项活跃时，事件循环会保持运行直到全部结束或收到 `SIGINT`/`SIGTERM`：
   - 未触发的 `setTimeout` / `setInterval` / `setImmediate`
@@ -246,7 +247,40 @@ gum_quick_vm_register_binding (vm, &k_channel_binding, &binding, &err);
 
 ---
 
-### 3.5 脚本执行、字节码与 C -> JS 调用
+### 3.5 原生可加载 `.so` 模块（`GumQuickModuleDef`）
+
+对标 Node.js N-API 的 Context-Aware Addon 模型，支持将驱动/外设/业务 C 扩展分散编译为独立 `.so` 并按需加载；模块与 `GumQuickBindingDef` 共享完全对称的四阶段生命周期（`init` -> `flush` -> `dispose` -> `finalize` + `has_pending_activity`），每 VM 独立持有 `user_data`，支持多 VM 隔离与自动卸载排空：
+
+```c
+#include <gumquick.h>
+
+static gboolean my_init (GumQuickVm * vm, JSContext * ctx, JSValue exports,
+                         gpointer * out_user_data, GError ** error) {
+  gum_quick_vm_define_funcs (vm, exports, k_funcs, NULL, NULL);
+  *out_user_data = NULL;
+  return TRUE;
+}
+
+/* 简写宏（仅需 init）；完整四阶段与具名导出请用 GUM_QUICK_MODULE_DEFINE(k_def) */
+GUM_QUICK_MODULE (my_addon, my_init)
+```
+
+独立编译（零 `node-gyp`）：
+```bash
+gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) -o my_addon.so
+```
+
+**安全策略与加载接口**：
+- **嵌入式 VM 默认关闭 JS 侧 `.so` 导入**（`GUM_QUICK_NATIVE_MODULES_DISABLED`），保护沙箱宿主不被半可信脚本任意 `dlopen`；
+- `gum_quick_vm_add_native_module_dir(vm, dir)` + `gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOWLIST)`：仅允许加载规范化 `realpath` 严格位于白名单目录内的 `.so`（防符号链接与 `..` 逃逸）；
+- `gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOW_ALL)`：允许任意 `.so` 路径（`gqjs` CLI 默认模式）；
+- `gum_quick_vm_load_native_module(vm, path, global_name, &err)`：由 C 宿主显式加载（不受 JS 策略限制），加载后在当前 VM 内成为单例（若 `global_name != NULL` 挂至 `globalThis[global_name]`，且 JS 可直接按模块名 `import` 复用同一导出对象）。
+
+完整示例见 [`examples/01_native_addon.c`](../examples/01_native_addon.c) 与 [`examples/01_native_addon.js`](../examples/01_native_addon.js)。
+
+---
+
+### 3.6 脚本执行、字节码与 C -> JS 调用
 
 - **执行与字节码**：
   - `gum_quick_vm_exec(vm, src, filename, &err)` / `gum_quick_vm_eval(vm, src, filename, &err)` / `gum_quick_vm_dofile(vm, path, &err)`
@@ -262,7 +296,7 @@ gum_quick_vm_register_binding (vm, &k_channel_binding, &binding, &err);
 
 ---
 
-### 3.6 `GVariant <-> JS` 类型映射规则（共享 `gumquickvariant` 引擎）
+### 3.7 `GVariant <-> JS` 类型映射规则（共享 `gumquickvariant` 引擎）
 
 | JS 类型 | `GVariant` 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -282,4 +316,4 @@ gum_quick_vm_register_binding (vm, &k_channel_binding, &binding, &err);
 1. **严格单线程亲和 + 自动跨线程路由**：所有 JS 执行都严格发生在 VM 绑定的 `owner_thread` 上（零引擎内部隐藏线程）。当其他线程调用 `exec`/`eval`/`compile`/`call`/`call_async`/`register_*`/`promise_resolve`/`callback_unref`/`quit`/`close` 时，`GumQuickVm` 会自动安全路由或两阶段唤醒（即使在宿主线程正运行 `gum_quick_vm_run()` 时从另一线程调用 `gum_quick_vm_close()` 也能安全卸载退出，不产生死锁）；详见 [`examples/04_embed_multithread.c`](../examples/04_embed_multithread.c)。
 2. **`call_async` 回调投递线程**：跨线程发起 `gum_quick_vm_call_async` 时，结果回调会派发回**发起调用时的线程默认 `GMainContext`**，调用线程需运行或迭代该上下文以接收结果。
 3. **进程级全局状态**：`Process.setenv` / `Process.chdir` 会修改整个进程状态，多线程多 VM 宿主应避免在脚本中随意修改。
-4. **类型安全的原生能力扩展**：所有面向硬件、驱动或业务 C 接口的扩展均通过 `GumQuickFuncDef`（模块函数表）或 `GumQuickBindingDef`（四阶段原生类）显式注册给目标 VM，避免向脚本暴露裸内存读写与任意符号调用（见 [`examples/03_embed_host_class.c`](../examples/03_embed_host_class.c) 与 [`examples/08_modular_daemon/main.c`](../examples/08_modular_daemon/main.c)）。
+4. **类型安全的原生能力扩展**：所有面向硬件、驱动或业务 C 接口的扩展均可通过 `GumQuickFuncDef`、`GumQuickBindingDef` 或独立原生 `.so` 模块（`GumQuickModuleDef`）接入，避免向脚本暴露裸内存读写与任意符号调用（见 [`examples/01_native_addon.c`](../examples/01_native_addon.c)、[`examples/03_embed_host_class.c`](../examples/03_embed_host_class.c) 与 [`examples/08_modular_daemon/main.c`](../examples/08_modular_daemon/main.c)）。

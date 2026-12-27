@@ -182,6 +182,78 @@ GUM_API JSValue gum_quick_call_new_instance (GumQuickCall * call,
 GUM_API gboolean gum_quick_vm_unwrap (GumQuickVm * self, JSValueConst val,
     JSClassID class_id, gpointer * out_instance);
 
+/* ── Native Loadable .so Modules (4-phase Context-Aware) ─────────────────── */
+
+#define GUM_QUICK_MODULE_ABI_VERSION 1u
+#define GUM_QUICK_MODULE_SYMBOL      "gum_quick_module_descriptor"
+
+typedef struct _GumQuickModuleDef GumQuickModuleDef;
+
+/*
+ * Descriptor exported by a native .so addon via GUM_QUICK_MODULE_DEFINE() or
+ * GUM_QUICK_MODULE(). Shares the exact 4-phase lifecycle of GumQuickBindingDef
+ * and runs per-VM so the same .so is safe across multiple isolated VMs.
+ */
+struct _GumQuickModuleDef
+{
+  guint32 abi_version;
+  const gchar * name;
+
+  /* Required: populates @exports and optionally yields per-VM @out_user_data. */
+  gboolean (* init) (GumQuickVm * vm, JSContext * ctx, JSValue exports,
+      gpointer * out_user_data, GError ** error);
+
+  /* Optional 4-phase teardown & keepalive hooks (mirror GumQuickBindingDef). */
+  void (* flush) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
+  void (* dispose) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
+  void (* finalize) (gpointer user_data);
+  gboolean (* has_pending_activity) (gpointer user_data);
+
+  /* Optional NULL-terminated named export list mirrored from @exports
+   * alongside the default export (`import mod, { a, b } from './mod.so'`). */
+  const gchar * const * export_names;
+};
+
+typedef const GumQuickModuleDef * (* GumQuickModuleDescriptorFunc) (void);
+
+#define GUM_QUICK_MODULE_DEFINE(def_symbol)                                    \
+  GUM_API const GumQuickModuleDef *                                            \
+  gum_quick_module_descriptor (void)                                           \
+  {                                                                            \
+    return &(def_symbol);                                                      \
+  }
+
+#define GUM_QUICK_MODULE(mod_name, init_fn)                                    \
+  static const GumQuickModuleDef _gum_quick_module_def_##mod_name = {          \
+    .abi_version = GUM_QUICK_MODULE_ABI_VERSION,                               \
+    .name = #mod_name,                                                         \
+    .init = (init_fn),                                                         \
+  };                                                                           \
+  GUM_QUICK_MODULE_DEFINE (_gum_quick_module_def_##mod_name)
+
+typedef enum
+{
+  /* Default for embedded VMs: block JS `import '*.so'` (C host API allowed). */
+  GUM_QUICK_NATIVE_MODULES_DISABLED = 0,
+  /* Allow JS `import` only for .so files resolved inside added module dirs. */
+  GUM_QUICK_NATIVE_MODULES_ALLOWLIST,
+  /* Allow JS `import` from any resolved .so path (used by standalone gqjs CLI). */
+  GUM_QUICK_NATIVE_MODULES_ALLOW_ALL,
+} GumQuickNativeModulePolicy;
+
+GUM_API void gum_quick_vm_set_native_module_policy (GumQuickVm * self,
+    GumQuickNativeModulePolicy policy);
+GUM_API void gum_quick_vm_add_native_module_dir (GumQuickVm * self,
+    const gchar * dir_path);
+
+/*
+ * Explicitly load a native .so module from the C host (unaffected by JS policy).
+ * Makes the module importable by @def->name and canonical path on this VM, and
+ * if @global_name != NULL, also exposes its exports at globalThis[@global_name].
+ */
+GUM_API gboolean gum_quick_vm_load_native_module (GumQuickVm * self,
+    const gchar * path, const gchar * global_name, GError ** error);
+
 /* ── Executing JS, Files & Bytecode ──────────────────────────────────────── */
 
 GUM_API gboolean gum_quick_vm_exec (GumQuickVm * self, const gchar * source,

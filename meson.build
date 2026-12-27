@@ -256,6 +256,26 @@ gumqjs_dep = declare_dependency(
   dependencies: [glib_dep, gobject_dep, gio_dep],
 )
 
+is_static_build = get_option('default_library') == 'static'
+if is_static_build
+  # Native .so addons resolve gum_quick_* / JS_* from the host binary when
+  # libgumqjs is statically linked, avoiding duplicate runtime / GType copies.
+  gumqjs_addon_dep = declare_dependency(
+    include_directories: [gumqjs_public_inc, quickjs_inc],
+    dependencies: [glib_dep, gobject_dep, gio_dep],
+  )
+  gumqjs_addon_host_dep = declare_dependency(
+    link_whole: gumqjs_lib,
+    include_directories: [gumqjs_public_inc, quickjs_inc],
+    dependencies: gumqjs_deps,
+  )
+  gqjs_cli_link_args = []
+else
+  gumqjs_addon_dep = gumqjs_dep
+  gumqjs_addon_host_dep = gumqjs_dep
+  gqjs_cli_link_args = gumqjs_link_args
+endif
+
 # ── Standalone CLI (tools/gqjs.c) ─────────────────────────────────────────────
 
 gqjs_cli = executable('gqjs',
@@ -265,8 +285,9 @@ gqjs_cli = executable('gqjs',
     '-DGQJS_VERSION="' + meson.project_version() + '"',
     '-Wno-unused-parameter',
   ],
-  link_args: gumqjs_link_args,
-  dependencies: [gumqjs_dep, gio_unix_dep],
+  link_args: gqjs_cli_link_args,
+  export_dynamic: is_static_build,
+  dependencies: [gumqjs_addon_host_dep, gio_unix_dep],
   install: true,
 )
 
@@ -349,7 +370,65 @@ if get_option('build_tests')
   )
   test('host_interop', test_host_interop, suite: 'library')
 
+  test_addon_ok = shared_module('test_addon_ok',
+    'tests/library/test_native_addon.c',
+    name_prefix: '',
+    c_args: ['-D_GNU_SOURCE', '-DTEST_ADDON_MODE=0', '-Wno-unused-parameter'],
+    gnu_symbol_visibility: 'hidden',
+    dependencies: [gumqjs_addon_dep],
+    install: false,
+  )
+  test_addon_bad_abi = shared_module('test_addon_bad_abi',
+    'tests/library/test_native_addon.c',
+    name_prefix: '',
+    c_args: ['-D_GNU_SOURCE', '-DTEST_ADDON_MODE=1', '-Wno-unused-parameter'],
+    gnu_symbol_visibility: 'hidden',
+    dependencies: [gumqjs_addon_dep],
+    install: false,
+  )
+  test_addon_no_sym = shared_module('test_addon_no_sym',
+    'tests/library/test_native_addon.c',
+    name_prefix: '',
+    c_args: ['-D_GNU_SOURCE', '-DTEST_ADDON_MODE=2', '-Wno-unused-parameter'],
+    gnu_symbol_visibility: 'hidden',
+    dependencies: [gumqjs_addon_dep],
+    install: false,
+  )
+  test_addon_fail_init = shared_module('test_addon_fail_init',
+    'tests/library/test_native_addon.c',
+    name_prefix: '',
+    c_args: ['-D_GNU_SOURCE', '-DTEST_ADDON_MODE=3', '-Wno-unused-parameter'],
+    gnu_symbol_visibility: 'hidden',
+    dependencies: [gumqjs_addon_dep],
+    install: false,
+  )
+  test_native_modules = executable('test_native_modules',
+    'tests/library/test_native_modules.c',
+    c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
+    export_dynamic: is_static_build,
+    dependencies: [gumqjs_addon_host_dep, dl_dep],
+  )
+  test('native_modules', test_native_modules,
+    args: [
+      test_addon_ok.full_path(),
+      test_addon_bad_abi.full_path(),
+      test_addon_no_sym.full_path(),
+      test_addon_fail_init.full_path(),
+    ],
+    depends: [test_addon_ok, test_addon_bad_abi, test_addon_no_sym, test_addon_fail_init],
+    suite: 'library',
+  )
+
   # ── Part 3: Runnable examples verification (examples/) ──────────────────────
+  example_native_addon_mod = shared_module('native_addon',
+    'examples/01_native_addon.c',
+    name_prefix: '',
+    c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
+    gnu_symbol_visibility: 'hidden',
+    dependencies: [gumqjs_addon_dep],
+    install: false,
+  )
+
   example_embed_host_class = executable('example_embed_host_class',
     'examples/03_embed_host_class.c',
     c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
@@ -371,6 +450,12 @@ if get_option('build_tests')
     install: false,
   )
 
+  test('example_native_addon', gqjs_cli,
+    args: ['run', meson.current_source_dir() / 'examples/01_native_addon.js'],
+    env: {'GQJS_MODULE_PATH': meson.current_build_dir()},
+    depends: [example_native_addon_mod],
+    suite: 'examples',
+  )
   test('example_embed_host_class', example_embed_host_class, suite: 'examples')
   test('example_embed_multithread', example_embed_multithread, suite: 'examples')
   test('example_linux_agent', gqjs_cli,

@@ -113,6 +113,12 @@ struct _GumQuickVm
   JSClassID async_call_box_class;
   JSClassID host_entry_box_class;
   JSClassID host_ctor_class;
+
+  GumQuickNativeModulePolicy native_module_policy; /* protected by state_mutex */
+  GPtrArray * native_module_dirs;                  /* canonical dir paths */
+  GHashTable * native_module_defs;                 /* JSModuleDef* -> GumQuickNativeReg* */
+  GHashTable * native_module_exports;              /* gchar* realpath -> JSValue* */
+  GHashTable * native_module_aliases;              /* gchar* name -> gchar* realpath */
 };
 
 /* ── Internal hooks provided by gumquickvm.c ─────────────────────────────── */
@@ -155,6 +161,13 @@ G_GNUC_INTERNAL void _gum_quick_host_dispose_bindings (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_user_data_box_free (GumQuickUserDataBox * box);
 G_GNUC_INTERNAL void _gum_quick_binding_entry_free (
     GumQuickBindingEntry * entry);
+G_GNUC_INTERNAL void _gum_quick_native_reg_free (gpointer data);
+G_GNUC_INTERNAL gchar * _gum_quick_host_resolve_native_specifier (
+    GumQuickVm * self, const gchar * base_name, const gchar * specifier);
+G_GNUC_INTERNAL gboolean _gum_quick_host_is_preloaded_native (GumQuickVm * self,
+    const gchar * module_name);
+G_GNUC_INTERNAL JSModuleDef * _gum_quick_host_load_native_esm (
+    GumQuickVm * self, JSContext * ctx, const gchar * module_name);
 
 G_END_DECLS
 

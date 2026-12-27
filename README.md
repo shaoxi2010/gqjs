@@ -28,7 +28,7 @@
 ## 核心特性
 
 - **零补丁上游引擎**：内置未修改的 `quickjs-ng v0.9.0`（ES2023+、ES Modules、Top-Level `await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`），所有适配收口在 `gumqjs/core/` 与 `gumqjs/runtime/`（见 [`gumqjs/quickjs/UPSTREAM.md`](gumqjs/quickjs/UPSTREAM.md)）。
-- **纯净安全的运行时边界**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写或任意 `dlopen` 蹦床；64 位大整数与弱引用统一使用标准 ES2020 `BigInt` 与 ES2021 `WeakRef`/`FinalizationRegistry`，所有原生硬件或业务能力均由 C 宿主经类型安全边界显式授予。
+- **纯净安全的运行时边界与原生 `.so` 插件拓展**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写；支持 Node N-API 风格的 **4 阶段 Context-Aware 原生 `.so` 模块（`GumQuickModuleDef`）**，可直接 `import mod, { fn, Cls } from './mod.so'` 或由 C 宿主显式装配（`gum_quick_vm_load_native_module`），嵌入式 VM 默认关闭 JS 侧 `.so` 导入并支持目录白名单策略，多 VM 隔离且自动走四阶段卸载。
 - **完整的 Linux 脚本化体验（零第三方依赖）**：
   - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，内置 `#!` 剥离并完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
   - **内置命令行解析器 `Cli.parse(spec)`**：短/长选项、`-vp` 组合、`-p8080`/`--k=v`、`--no-flag` 取反、`--` 透传、类型校验（`boolean`/`count`/`string`/`integer`/`number`）、`default`/`required`/`multiple`/`choices`、命名位置参数、子命令 + 别名、自动 `-h`/`--help` 与 `-V`/`--version`
@@ -164,6 +164,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 
 | 示例文件 | 展示的核心优势 |
 | :--- | :--- |
+| [`examples/01_native_addon.c`](examples/01_native_addon.c) + [`01_native_addon.js`](examples/01_native_addon.js) | **四阶段原生 `.so` 模块（`GumQuickModuleDef`）**：零 `libffi` 编写独立 `.so` 扩展（同步函数、异步 `GumQuickPromise`、原生 ES6 可继承类 `DeviceChannel` 与 `flush`/`finalize` 清理），JS 直接 `import addon, { add, DeviceChannel } from 'native_addon'` |
 | [`examples/03_embed_host_class.c`](examples/03_embed_host_class.c) | C 宿主显式绑定 `GMainLoop` + 统一 `GumQuickFuncDef`（同步/回调/异步 Promise）+ **四阶段 `GumQuickBindingDef` 原生 C 类**（`new TelemetryChannel`）+ 字节码预编译热加载 |
 | [`examples/04_embed_multithread.c`](examples/04_embed_multithread.c) | **多线程并发独立 VM**：每工作线程私有 VM、`bind_current_thread` 线程移交、主线程跨线程 `call` / `call_async` / `promise_resolve` / `quit` |
 | [`examples/05_linux_agent.js`](examples/05_linux_agent.js) | 一站式 Linux 边缘代理：串联 `KeyFile`、`Fs.watch` 热重载、`File.replaceContents` 原子快照、`SqliteDatabase`、`Socket` Unix 域异步 RPC、`Subprocess.exec`、`Process.onSignal`、`Crypto`/`Base64`/`Fs.Dir` |
@@ -179,7 +180,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 .
 ├── gumqjs/
 │   ├── quickjs/          # 引擎底座：未修改上游 quickjs-ng v0.9.0（MIT，严禁打补丁）
-│   ├── core/             # 核心运行时：GumQuickVm 公开桥与直连生命周期/后台线程、ESM/Shebang/字节码加载（gumquickesm）、共享 Core/Value/Variant/Object
+│   ├── core/             # 核心运行时：GumQuickVm 生命周期与跨线程路由、求值/调用、宿主扩展桥与原生 .so 模块加载、ESM/Shebang/字节码、共享 Core/Value/Variant/Object
 │   └── runtime/          # 预编译内建 JS：Promise 薄包装、AbortController/AbortSignal、Cli.parse、sleep、console、error-handler
 ├── bindings/
 │   ├── glib/             # 系统/进程/编解码/配置/子进程：gumquickglib(协调层) + process / signal / system / path / encoding(+Base64) / keyfile / xml / subprocess / checksum(+Crypto)
@@ -187,7 +188,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 │   ├── dbus/             # D-Bus 通信：DBus, DBusConnection（GDBusConnection + 共享 gumquickvariant）
 │   └── storage/          # 可选存储：SqliteDatabase, SqliteStatement, GumMemoryVfs（HAVE_SQLITE）
 ├── tools/gqjs.c          # 独立 CLI（仅依赖公开 <gumquick.h>，支持 run/eval/compile/shebang 与参数透传）
-├── examples/             # 6 组覆盖 C 类嵌入、多线程 VM、Linux 代理、D-Bus、JS/C 双宿主模块化守护进程与可执行 CLI 脚本的范例
+├── examples/             # 7 组覆盖原生 .so 模块、C 类嵌入、多线程 VM、Linux 代理、D-Bus、JS/C 双宿主模块化守护进程与可执行 CLI 脚本的范例
 ├── tests/                # engine（JS + CLI 端到端）与 library（C 宿主生命周期/多线程/4阶段绑定/互操作）测试套
 ├── doc/                  # 完整技术文档与 API 手册
 ├── LICENSE               # wxWindows Library Licence, Version 3.1（含 LGPL-2.0 全文与例外条款）

@@ -9,6 +9,7 @@
 
 #include "gumdefs.h"
 #include "gumquick-runtime.h"
+#include "gumquickvm-priv.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -239,6 +240,17 @@ gum_load_module (JSContext * ctx,
     return mod;
   }
 
+  {
+    GumQuickCore * core = JS_GetContextOpaque (ctx);
+    GumQuickVm * vm = (core != NULL) ? core->vm : NULL;
+
+    if (vm != NULL && (g_str_has_suffix (module_name, ".so") ||
+        _gum_quick_host_is_preloaded_native (vm, module_name)))
+    {
+      return _gum_quick_host_load_native_esm (vm, ctx, module_name);
+    }
+  }
+
   if (g_path_is_absolute (module_name) &&
       g_file_test (module_name, G_FILE_TEST_IS_REGULAR))
   {
@@ -449,9 +461,23 @@ gum_normalize_module_name (JSContext * ctx,
 
   if (name[0] != '.')
   {
+    GumQuickCore * core = JS_GetContextOpaque (ctx);
+    GumQuickVm * vm = (core != NULL) ? core->vm : NULL;
     GumESAsset * asset = g_hash_table_lookup (self->es_assets, name);
     if (asset != NULL)
       return js_strdup (ctx, asset->name);
+
+    if (vm != NULL)
+    {
+      gchar * native_path = _gum_quick_host_resolve_native_specifier (vm,
+          base_name, name);
+      if (native_path != NULL)
+      {
+        result = js_strdup (ctx, native_path);
+        g_free (native_path);
+        return result;
+      }
+    }
 
     if (g_path_is_absolute (name))
     {

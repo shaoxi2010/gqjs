@@ -205,6 +205,18 @@ int main(int argc, char **argv) {
 
     int error_count = 0;
     CliSignalWatcher sig_watcher = { 0 };
+    gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOW_ALL);
+    {
+        const char *mod_path = g_getenv("GQJS_MODULE_PATH");
+        if (mod_path != NULL && mod_path[0] != '\0') {
+            gchar **dirs = g_strsplit(mod_path, ":", -1);
+            for (gsize i = 0; dirs[i] != NULL; i++) {
+                if (dirs[i][0] != '\0')
+                    gum_quick_vm_add_native_module_dir(vm, dirs[i]);
+            }
+            g_strfreev(dirs);
+        }
+    }
     gum_quick_vm_set_log_handler(vm, on_log, NULL, NULL);
     gum_quick_vm_set_error_handler(vm, on_error, &error_count, NULL);
     gum_quick_vm_set_args(vm, script_argc, script_argv);
