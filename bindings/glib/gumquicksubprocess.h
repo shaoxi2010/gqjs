@@ -21,6 +21,7 @@ struct _GumQuickSubprocess
   GumQuickObjectManager objects;
 
   JSClassID subprocess_class;
+  JSAtom owner_atom;
 };
 
 G_GNUC_INTERNAL void _gum_quick_subprocess_init (GumQuickSubprocess * self,

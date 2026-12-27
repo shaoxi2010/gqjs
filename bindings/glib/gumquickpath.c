@@ -9,6 +9,8 @@
 
 #include "gumquickmacros.h"
 
+#include <string.h>
+
 GUMJS_DECLARE_FUNCTION (gumjs_path_join)
 GUMJS_DECLARE_FUNCTION (gumjs_path_basename)
 GUMJS_DECLARE_FUNCTION (gumjs_path_dirname)
@@ -62,31 +64,51 @@ path_to_js_string (JSContext * ctx,
 
 GUMJS_DEFINE_FUNCTION (gumjs_path_join)
 {
-  gchar ** parts;
+  const char ** parts;
+  int parsed = 0;
   gchar * joined;
   JSValue res;
 
   if (args->count == 0)
     return JS_NewString (ctx, "");
 
-  parts = g_new0 (gchar *, args->count + 1);
+  parts = g_new0 (const char *, (gsize) args->count + 1);
   for (int i = 0; i < args->count; i++)
   {
-    const char * s = JS_ToCString (ctx, args->elements[i]);
-    if (s == NULL)
+    size_t len = 0;
+    const char * s;
+
+    if (!JS_IsString (args->elements[i]))
     {
-      g_strfreev (parts);
-      return JS_EXCEPTION;
+      JS_ThrowTypeError (ctx, "Path.join arguments must be strings");
+      goto fail;
     }
-    parts[i] = g_strdup (s);
-    JS_FreeCString (ctx, s);
+    s = JS_ToCStringLen (ctx, &len, args->elements[i]);
+    if (s == NULL)
+      goto fail;
+    if (memchr (s, '\0', len) != NULL)
+    {
+      JS_FreeCString (ctx, s);
+      _gum_quick_throw_literal (ctx,
+          "path segment must not contain embedded NUL bytes");
+      goto fail;
+    }
+    parts[parsed++] = s;
   }
 
-  joined = g_build_filenamev (parts);
-  g_strfreev (parts);
+  joined = g_build_filenamev ((gchar **) parts);
+  for (int i = 0; i < parsed; i++)
+    JS_FreeCString (ctx, parts[i]);
+  g_free (parts);
   res = JS_NewString (ctx, joined);
   g_free (joined);
   return res;
+
+fail:
+  for (int i = 0; i < parsed; i++)
+    JS_FreeCString (ctx, parts[i]);
+  g_free (parts);
+  return JS_EXCEPTION;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_path_basename)

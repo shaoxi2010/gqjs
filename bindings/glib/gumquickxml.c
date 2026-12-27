@@ -15,6 +15,8 @@
 #define GUM_XML_DEFAULT_MAX_DEPTH  256U
 #define GUM_XML_MAX_DEPTH_LIMIT    4096U
 #define GUM_XML_MAX_INDENT_LEN     32U
+#define GUM_XML_MAX_CHILDREN       (1024U * 1024U)
+#define GUM_XML_SNAPSHOT_PREALLOC  64U
 #define GUM_XML_DECLARATION        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 
 typedef struct _GumXmlParseOptions GumXmlParseOptions;
@@ -67,6 +69,7 @@ struct _GumXmlStreamState
   JSValue on_passthrough;
   GString * pending_text;
   guint depth;
+  gboolean seen_root;
   gboolean has_js_exception;
   JSValue js_exception;
 };
@@ -864,27 +867,57 @@ gum_xml_stream_start_element (GMarkupParseContext * pctx,
   if (!gum_xml_stream_flush_text (st, error))
     return;
 
+  if (st->depth == 0 && st->seen_root)
+  {
+    g_set_error_literal (error, G_MARKUP_ERROR, G_MARKUP_ERROR_PARSE,
+        "multiple root elements are not allowed");
+    return;
+  }
+
   if (st->depth >= st->opts.max_depth)
   {
     g_set_error (error, G_MARKUP_ERROR, G_MARKUP_ERROR_PARSE,
         "maximum XML nesting depth (%u) exceeded", st->opts.max_depth);
     return;
   }
+  st->seen_root = TRUE;
   st->depth++;
 
   if (JS_IsUndefined (st->on_start))
   {
-    for (gsize i = 0; attribute_names[i] != NULL; i++)
+    gsize count = 0;
+    while (attribute_names[count] != NULL)
+      count++;
+
+    if (count <= 16)
     {
-      for (gsize j = 0; j < i; j++)
+      for (gsize i = 0; i < count; i++)
       {
-        if (strcmp (attribute_names[i], attribute_names[j]) == 0)
+        for (gsize j = 0; j < i; j++)
+        {
+          if (strcmp (attribute_names[i], attribute_names[j]) == 0)
+          {
+            g_set_error (error, G_MARKUP_ERROR, G_MARKUP_ERROR_PARSE,
+                "duplicate attribute '%s'", attribute_names[i]);
+            return;
+          }
+        }
+      }
+    }
+    else
+    {
+      GHashTable * seen = g_hash_table_new (g_str_hash, g_str_equal);
+      for (gsize i = 0; i < count; i++)
+      {
+        if (!g_hash_table_add (seen, (gpointer) attribute_names[i]))
         {
           g_set_error (error, G_MARKUP_ERROR, G_MARKUP_ERROR_PARSE,
               "duplicate attribute '%s'", attribute_names[i]);
+          g_hash_table_unref (seen);
           return;
         }
       }
+      g_hash_table_unref (seen);
     }
     return;
   }
@@ -1086,6 +1119,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_parse_stream)
   }
   if (!ok)
     return _gum_quick_throw_error (ctx, &error);
+  if (!st.seen_root)
+    return _gum_quick_throw_literal (ctx, "XML document has no root element");
 
   return JS_UNDEFINED;
 
@@ -1115,17 +1150,29 @@ gum_xml_append_escaped_text (GString * out,
                              const gchar * s,
                              gsize len)
 {
+  gsize run = 0;
+
   for (gsize i = 0; i < len; i++)
   {
+    const gchar * esc = NULL;
     switch (s[i])
     {
-      case '&':  g_string_append (out, "&amp;"); break;
-      case '<':  g_string_append (out, "&lt;");  break;
-      case '>':  g_string_append (out, "&gt;");  break;
-      case '\r': g_string_append (out, "&#xD;"); break;
-      default:   g_string_append_c (out, s[i]);  break;
+      case '&':  esc = "&amp;"; break;
+      case '<':  esc = "&lt;";  break;
+      case '>':  esc = "&gt;";  break;
+      case '\r': esc = "&#xD;"; break;
+      default:   break;
+    }
+    if (esc != NULL)
+    {
+      if (i > run)
+        g_string_append_len (out, s + run, i - run);
+      g_string_append (out, esc);
+      run = i + 1;
     }
   }
+  if (len > run)
+    g_string_append_len (out, s + run, len - run);
 }
 
 static void
@@ -1133,21 +1180,46 @@ gum_xml_append_escaped_attr (GString * out,
                              const gchar * s,
                              gsize len)
 {
+  gsize run = 0;
+
   for (gsize i = 0; i < len; i++)
   {
+    const gchar * esc = NULL;
     switch (s[i])
     {
-      case '&':  g_string_append (out, "&amp;");  break;
-      case '<':  g_string_append (out, "&lt;");   break;
-      case '>':  g_string_append (out, "&gt;");   break;
-      case '"':  g_string_append (out, "&quot;"); break;
-      case '\'': g_string_append (out, "&apos;"); break;
-      case '\t': g_string_append (out, "&#x9;");  break;
-      case '\n': g_string_append (out, "&#xA;");  break;
-      case '\r': g_string_append (out, "&#xD;");  break;
-      default:   g_string_append_c (out, s[i]);   break;
+      case '&':  esc = "&amp;";  break;
+      case '<':  esc = "&lt;";   break;
+      case '>':  esc = "&gt;";   break;
+      case '"':  esc = "&quot;"; break;
+      case '\'': esc = "&apos;"; break;
+      case '\t': esc = "&#x9;";  break;
+      case '\n': esc = "&#xA;";  break;
+      case '\r': esc = "&#xD;";  break;
+      default:   break;
+    }
+    if (esc != NULL)
+    {
+      if (i > run)
+        g_string_append_len (out, s + run, i - run);
+      g_string_append (out, esc);
+      run = i + 1;
     }
   }
+  if (len > run)
+    g_string_append_len (out, s + run, len - run);
+}
+
+static gboolean
+gum_xml_has_illegal_control_chars (const gchar * s,
+                                   gsize len)
+{
+  for (gsize i = 0; i < len; i++)
+  {
+    guchar c = (guchar) s[i];
+    if (c < 0x20 && c != '\t' && c != '\n' && c != '\r')
+      return TRUE;
+  }
+  return FALSE;
 }
 
 static gboolean
@@ -1177,6 +1249,14 @@ gum_xml_stringify_scalar (JSContext * ctx,
     JS_FreeCString (ctx, s);
     _gum_quick_throw_literal (ctx,
         "XML text must be valid UTF-8 without NUL bytes");
+    return FALSE;
+  }
+
+  if (gum_xml_has_illegal_control_chars (s, len))
+  {
+    JS_FreeCString (ctx, s);
+    _gum_quick_throw_literal (ctx,
+        "XML 1.0 text must not contain illegal control characters");
     return FALSE;
   }
 
@@ -1337,10 +1417,17 @@ gum_xml_stringify_element (JSContext * ctx,
     }
     if (!_gum_quick_array_get_length (ctx, children_val, core, &child_len))
       goto beach;
+    if (child_len > GUM_XML_MAX_CHILDREN)
+    {
+      _gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
+          GUM_XML_MAX_CHILDREN);
+      goto beach;
+    }
 
     if (child_len > 0)
     {
-      snapshot = g_array_sized_new (FALSE, FALSE, sizeof (JSValue), child_len);
+      snapshot = g_array_sized_new (FALSE, FALSE, sizeof (JSValue),
+          MIN (child_len, GUM_XML_SNAPSHOT_PREALLOC));
       for (guint i = 0; i < child_len; i++)
       {
         JSValue child = JS_GetPropertyUint32 (ctx, children_val, i);
@@ -1578,6 +1665,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_find)
     JS_FreeCString (ctx, wanted_name);
     return JS_EXCEPTION;
   }
+  if (len > GUM_XML_MAX_CHILDREN)
+  {
+    JS_FreeValue (ctx, children_val);
+    JS_FreeCString (ctx, wanted_name);
+    return _gum_quick_throw (ctx,
+        "element 'children' exceeds maximum length (%u)", GUM_XML_MAX_CHILDREN);
+  }
 
   for (guint i = 0; i < len; i++)
   {
@@ -1655,6 +1749,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_find_all)
 
   if (!_gum_quick_array_get_length (ctx, children_val, core, &len))
     goto fail;
+  if (len > GUM_XML_MAX_CHILDREN)
+  {
+    _gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
+        GUM_XML_MAX_CHILDREN);
+    goto fail;
+  }
 
   for (guint i = 0; i < len; i++)
   {
@@ -1703,15 +1803,16 @@ gum_xml_collect_text (JSContext * ctx,
                       JSValueConst node,
                       GumQuickCore * core,
                       guint depth,
+                      guint max_depth,
                       GString * out)
 {
   JSValue children_val;
   guint len = 0;
 
-  if (depth >= GUM_XML_DEFAULT_MAX_DEPTH)
+  if (depth >= max_depth)
   {
     _gum_quick_throw (ctx, "maximum XML nesting depth (%u) exceeded",
-        GUM_XML_DEFAULT_MAX_DEPTH);
+        max_depth);
     return FALSE;
   }
 
@@ -1744,6 +1845,13 @@ gum_xml_collect_text (JSContext * ctx,
     JS_FreeValue (ctx, children_val);
     return FALSE;
   }
+  if (len > GUM_XML_MAX_CHILDREN)
+  {
+    JS_FreeValue (ctx, children_val);
+    _gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
+        GUM_XML_MAX_CHILDREN);
+    return FALSE;
+  }
 
   for (guint i = 0; i < len; i++)
   {
@@ -1754,7 +1862,7 @@ gum_xml_collect_text (JSContext * ctx,
       return FALSE;
     }
 
-    if (!gum_xml_collect_text (ctx, child, core, depth + 1, out))
+    if (!gum_xml_collect_text (ctx, child, core, depth + 1, max_depth, out))
     {
       JS_FreeValue (ctx, child);
       JS_FreeValue (ctx, children_val);
@@ -1770,6 +1878,7 @@ gum_xml_collect_text (JSContext * ctx,
 
 GUMJS_DEFINE_FUNCTION (gumjs_xml_text_of)
 {
+  guint max_depth = GUM_XML_DEFAULT_MAX_DEPTH;
   GString * out;
   JSValue res;
 
@@ -1783,8 +1892,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_text_of)
         "expected an XML element object or primitive value");
   }
 
+  if (args->count >= 2 &&
+      !JS_IsUndefined (args->elements[1]) && !JS_IsNull (args->elements[1]))
+  {
+    if (!gum_xml_is_plain_object (ctx, args->elements[1]))
+      return _gum_quick_throw_literal (ctx, "options must be an object");
+    if (!gum_xml_read_max_depth_opt (ctx, args->elements[1], &max_depth))
+      return JS_EXCEPTION;
+  }
+
   out = g_string_new (NULL);
-  if (!gum_xml_collect_text (ctx, args->elements[0], core, 0, out))
+  if (!gum_xml_collect_text (ctx, args->elements[0], core, 0, max_depth, out))
   {
     g_string_free (out, TRUE);
     return JS_EXCEPTION;

@@ -143,8 +143,6 @@ utf8_trailing_incomplete_len (const guint8 * data,
 
     if (b0 >= 0xF0 && b0 <= 0xF4)
     {
-      if (back >= 4)
-        return 0;
       if (back >= 2)
       {
         guint8 b1 = data[len - back + 1];
@@ -276,106 +274,6 @@ utf8_decode_bytes (JSContext * ctx,
 }
 
 static gboolean
-get_buffer_source_span (JSContext * ctx,
-                        JSValueConst val,
-                        const guint8 ** out_ptr,
-                        gsize * out_len,
-                        JSValue * out_owner)
-{
-  *out_ptr = NULL;
-  *out_len = 0;
-  *out_owner = JS_UNDEFINED;
-
-  if (JS_IsArrayBuffer (val))
-  {
-    size_t sz = 0;
-    uint8_t * p = JS_GetArrayBuffer (ctx, &sz, val);
-    if (p == NULL && JS_HasException (ctx))
-      return FALSE;
-    *out_ptr = p;
-    *out_len = sz;
-    return TRUE;
-  }
-
-  if (JS_GetTypedArrayType (val) >= 0)
-  {
-    size_t off = 0, len = 0, bpe = 0, ab_sz = 0;
-    JSValue ab = JS_GetTypedArrayBuffer (ctx, val, &off, &len, &bpe);
-    if (JS_IsException (ab))
-      return FALSE;
-    uint8_t * p = JS_GetArrayBuffer (ctx, &ab_sz, ab);
-    if ((p == NULL && JS_HasException (ctx)) || off > ab_sz || len > ab_sz - off)
-    {
-      JS_FreeValue (ctx, ab);
-      if (!JS_HasException (ctx))
-        JS_ThrowTypeError (ctx, "detached or out-of-bounds TypedArray");
-      return FALSE;
-    }
-    *out_ptr = (p != NULL) ? p + off : NULL;
-    *out_len = len;
-    *out_owner = ab;
-    return TRUE;
-  }
-
-  if (JS_IsObject (val))
-  {
-    JSValue global = JS_GetGlobalObject (ctx);
-    JSValue dv_ctor = JS_GetPropertyStr (ctx, global, "DataView");
-    int is_dv = JS_IsFunction (ctx, dv_ctor)
-        ? JS_IsInstanceOf (ctx, val, dv_ctor) : 0;
-    JS_FreeValue (ctx, dv_ctor);
-    JS_FreeValue (ctx, global);
-
-    if (is_dv < 0)
-      return FALSE;
-
-    if (is_dv > 0)
-    {
-      JSValue ab = JS_UNDEFINED, off_v = JS_UNDEFINED, len_v = JS_UNDEFINED;
-      int64_t off = 0, len = 0;
-      size_t ab_sz = 0;
-      gboolean ok = FALSE;
-
-      ab = JS_GetPropertyStr (ctx, val, "buffer");
-      if (!JS_IsException (ab))
-        off_v = JS_GetPropertyStr (ctx, val, "byteOffset");
-      if (!JS_IsException (ab) && !JS_IsException (off_v))
-        len_v = JS_GetPropertyStr (ctx, val, "byteLength");
-
-      if (!JS_IsException (ab) && !JS_IsException (off_v) &&
-          !JS_IsException (len_v) && JS_IsArrayBuffer (ab) &&
-          JS_ToInt64 (ctx, &off, off_v) == 0 &&
-          JS_ToInt64 (ctx, &len, len_v) == 0 &&
-          off >= 0 && len >= 0)
-      {
-        uint8_t * p = JS_GetArrayBuffer (ctx, &ab_sz, ab);
-        if ((p != NULL || !JS_HasException (ctx)) &&
-            (gsize) off <= ab_sz && (gsize) len <= ab_sz - (gsize) off)
-        {
-          *out_ptr = (p != NULL) ? p + (gsize) off : NULL;
-          *out_len = (gsize) len;
-          *out_owner = ab;
-          ab = JS_UNDEFINED;
-          ok = TRUE;
-        }
-      }
-
-      JS_FreeValue (ctx, len_v);
-      JS_FreeValue (ctx, off_v);
-      JS_FreeValue (ctx, ab);
-      if (ok)
-        return TRUE;
-      if (!JS_HasException (ctx))
-        JS_ThrowTypeError (ctx, "detached or out-of-bounds DataView");
-      return FALSE;
-    }
-  }
-
-  JS_ThrowTypeError (ctx, "expected an ArrayBuffer or ArrayBufferView");
-  return FALSE;
-}
-
-static gboolean
 is_utf8_label (const gchar * label)
 {
   static const gchar * const k_labels[] =
@@ -472,7 +370,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode)
   }
 
   /* Slow path: replace CESU-8 lone surrogates (ED [A0..BF] [80..BF]) with U+FFFD. */
-  buf = g_malloc (len > 0 ? len : 1);
+  buf = g_try_malloc (len > 0 ? len : 1);
+  if (buf == NULL)
+  {
+    JS_FreeCString (ctx, str);
+    return _gum_quick_throw_literal (ctx, "out of memory");
+  }
   memcpy (buf, str, len);
   JS_FreeCString (ctx, str);
 
@@ -512,14 +415,23 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode_into)
     return JS_ThrowTypeError (ctx, "destination must be a Uint8Array");
 
   /* Convert source before touching destination pointer (guards against toString detach). */
-  src_str = JS_ToCStringLen (ctx, &src_len, args->elements[0]);
-  if (src_str == NULL)
-    return JS_EXCEPTION;
+  if (JS_IsUndefined (args->elements[0]))
+  {
+    src_str = NULL;
+    src_len = 0;
+  }
+  else
+  {
+    src_str = JS_ToCStringLen (ctx, &src_len, args->elements[0]);
+    if (src_str == NULL)
+      return JS_EXCEPTION;
+  }
 
   dst = JS_GetUint8Array (ctx, &dst_len, args->elements[1]);
   if (dst == NULL && JS_HasException (ctx))
   {
-    JS_FreeCString (ctx, src_str);
+    if (src_str != NULL)
+      JS_FreeCString (ctx, src_str);
     return JS_EXCEPTION;
   }
 
@@ -591,7 +503,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode_into)
     }
   }
 
-  JS_FreeCString (ctx, src_str);
+  if (src_str != NULL)
+    JS_FreeCString (ctx, src_str);
 
   res = JS_NewObject (ctx);
   if (JS_IsException (res))
@@ -719,9 +632,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
 {
   GumTextDecoder * dec;
   gboolean stream = FALSE;
+  GumQuickBufferSpan span = { NULL, 0, JS_UNDEFINED };
   const guint8 * in_ptr = NULL;
   gsize in_len = 0;
-  JSValue owner = JS_UNDEFINED;
   guint8 stack_buf[GUM_UTF8_STACK_MERGE];
   guint8 * heap_buf = NULL;
   const guint8 * data;
@@ -748,9 +661,31 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
 
   if (args->count >= 1 && !JS_IsUndefined (args->elements[0]))
   {
-    if (!get_buffer_source_span (ctx, args->elements[0], &in_ptr, &in_len,
-        &owner))
+    if (!_gum_quick_buffer_span_get (ctx, args->elements[0], core, &span))
+    {
+      if (!JS_HasException (ctx))
+        JS_ThrowTypeError (ctx, "expected an ArrayBuffer or ArrayBufferView");
       return JS_EXCEPTION;
+    }
+    in_ptr = span.data;
+    in_len = span.size;
+  }
+
+  /* Fast-path split BOM across streaming chunks without copying a large payload. */
+  if (dec->pending_len > 0 && !dec->ignore_bom && !dec->bom_seen &&
+      dec->pending[0] == 0xEF &&
+      (dec->pending_len == 1 || dec->pending[1] == 0xBB))
+  {
+    gsize need = 3 - dec->pending_len;
+    if (in_len >= need &&
+        (dec->pending_len == 2 ? in_ptr[0] == 0xBF
+                               : (in_ptr[0] == 0xBB && in_ptr[1] == 0xBF)))
+    {
+      dec->pending_len = 0;
+      dec->bom_seen = TRUE;
+      in_ptr += need;
+      in_len -= need;
+    }
   }
 
   if (dec->pending_len == 0)
@@ -761,9 +696,22 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
   else
   {
     gsize total = dec->pending_len + in_len;
-    guint8 * merged = (total <= sizeof (stack_buf))
-        ? stack_buf
-        : (heap_buf = g_malloc (total));
+    guint8 * merged;
+
+    if (total <= sizeof (stack_buf))
+    {
+      merged = stack_buf;
+    }
+    else
+    {
+      heap_buf = g_try_malloc (total);
+      if (heap_buf == NULL)
+      {
+        _gum_quick_buffer_span_release (ctx, &span);
+        return _gum_quick_throw_literal (ctx, "out of memory");
+      }
+      merged = heap_buf;
+    }
     memcpy (merged, dec->pending, dec->pending_len);
     if (in_len > 0)
       memcpy (merged + dec->pending_len, in_ptr, in_len);
@@ -780,7 +728,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
       memcpy (dec->pending, data, len);
       dec->pending_len = (guint8) len;
       g_free (heap_buf);
-      JS_FreeValue (ctx, owner);
+      _gum_quick_buffer_span_release (ctx, &span);
       return JS_NewStringLen (ctx, "", 0);
     }
 
@@ -822,17 +770,49 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
     }
   }
   g_free (heap_buf);
-  JS_FreeValue (ctx, owner);
+  _gum_quick_buffer_span_release (ctx, &span);
   return res;
 }
 
 /* ── Base64 ──────────────────────────────────────────────────────────────── */
 
+static gboolean
+gum_base64_validate_strict (const gchar * text)
+{
+  gsize chars = 0;
+  gsize pad = 0;
+
+  for (const guchar * p = (const guchar *) text; *p != '\0'; p++)
+  {
+    guchar c = *p;
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')
+      continue;
+    if (c == '=')
+    {
+      pad++;
+      if (pad > 2)
+        return FALSE;
+      chars++;
+      continue;
+    }
+    if (pad > 0)
+      return FALSE;
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '+' || c == '/'))
+      return FALSE;
+    chars++;
+  }
+
+  if (pad > 0)
+    return (chars % 4) == 0;
+  return (chars % 4) != 1;
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_base64_encode)
 {
   GBytes * bytes;
   gconstpointer data;
-  gsize size;
+  gsize size, enc_len;
   gchar * encoded;
   JSValue res;
 
@@ -840,8 +820,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_base64_encode)
     return JS_EXCEPTION;
 
   data = g_bytes_get_data (bytes, &size);
+  if (size == 0)
+    return JS_NewStringLen (ctx, "", 0);
+
   encoded = g_base64_encode ((const guchar *) data, size);
-  res = JS_NewString (ctx, encoded);
+  enc_len = ((size + 2) / 3) * 4;
+  res = JS_NewStringLen (ctx, encoded, enc_len);
   g_free (encoded);
   return res;
 }
@@ -855,6 +839,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_base64_decode)
 
   if (!_gum_quick_args_parse (args, "s", &text))
     return JS_EXCEPTION;
+
+  if (!gum_base64_validate_strict (text))
+    return _gum_quick_throw_literal (ctx, "invalid Base64 input");
 
   decoded = g_base64_decode (text, &out_len);
   ab = JS_NewArrayBuffer (ctx, decoded, out_len,

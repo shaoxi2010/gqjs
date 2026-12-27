@@ -70,23 +70,34 @@ _gum_quick_strv_to_js_array (JSContext * ctx,
                              gssize length)
 {
   JSValue arr = JS_NewArray (ctx);
-  if (strv == NULL)
+  if (JS_IsException (arr) || strv == NULL)
     return arr;
 
   if (length < 0)
   {
     for (guint32 i = 0; strv[i] != NULL; i++)
     {
-      JS_DefinePropertyValueUint32 (ctx, arr, i, JS_NewString (ctx, strv[i]),
-          JS_PROP_C_W_E);
+      JSValue s = JS_NewString (ctx, strv[i]);
+      if (JS_IsException (s) ||
+          JS_DefinePropertyValueUint32 (ctx, arr, i, s, JS_PROP_C_W_E) < 0)
+      {
+        JS_FreeValue (ctx, arr);
+        return JS_EXCEPTION;
+      }
     }
   }
   else
   {
     for (gssize i = 0; i < length; i++)
     {
-      JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i,
-          JS_NewString (ctx, strv[i]), JS_PROP_C_W_E);
+      JSValue s = JS_NewString (ctx, strv[i]);
+      if (JS_IsException (s) ||
+          JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i, s,
+              JS_PROP_C_W_E) < 0)
+      {
+        JS_FreeValue (ctx, arr);
+        return JS_EXCEPTION;
+      }
     }
   }
   return arr;

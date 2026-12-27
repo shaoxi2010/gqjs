@@ -230,10 +230,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_exit)
   /* Host-safe exit: never calls libc exit(); stops only this VM cleanly. */
   _gum_quick_vm_request_exit (core->vm, code);
 
-  err = JS_NewError (ctx);
-  JS_DefinePropertyValueStr (ctx, err, "message",
-      JS_NewString (ctx, "process exited"),
-      JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+  err = _gum_quick_error_new (ctx, "process exited", core);
+  if (JS_IsException (err))
+    return JS_EXCEPTION;
   JS_SetUncatchableError (ctx, err);
   return JS_Throw (ctx, err);
 }

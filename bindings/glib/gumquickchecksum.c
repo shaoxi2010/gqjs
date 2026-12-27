@@ -12,7 +12,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
-#ifdef HAVE_LINUX
+#ifdef __linux__
 #include <sys/random.h>
 #endif
 
@@ -174,7 +174,7 @@ gum_fill_random_bytes (guint8 * buf,
 {
   gsize offset = 0;
 
-#ifdef HAVE_LINUX
+#ifdef __linux__
   while (offset < len)
   {
     ssize_t n = getrandom (buf + offset, len - offset, 0);
@@ -214,10 +214,11 @@ gum_fill_random_bytes (guint8 * buf,
       }
       if (n < 0 && errno == EINTR)
         continue;
+      int saved_errno = errno;
+      close (fd);
       g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
           "failed reading /dev/urandom: %s",
-          n < 0 ? g_strerror (errno) : "unexpected EOF");
-      close (fd);
+          n < 0 ? g_strerror (saved_errno) : "unexpected EOF");
       return FALSE;
     }
 
@@ -237,28 +238,34 @@ GUMJS_DEFINE_FUNCTION (gumjs_crypto_random_uuid)
 GUMJS_DEFINE_FUNCTION (gumjs_crypto_random_bytes)
 {
   gsize size;
-  guint8 * buf;
+  size_t actual_len = 0;
+  uint8_t * buf;
   GError * error = NULL;
   JSValue res;
 
   if (!_gum_quick_args_parse (args, "Z", &size))
     return JS_EXCEPTION;
+  if (size > (gsize) G_MAXINT32)
+    return _gum_quick_throw_literal (ctx, "size too large");
 
-  if (size == 0)
-    return JS_NewUint8ArrayCopy (ctx, NULL, 0);
+  res = JS_NewUint8ArrayCopy (ctx, NULL, size);
+  if (JS_IsException (res) || size == 0)
+    return res;
 
-  buf = g_try_malloc (size);
-  if (buf == NULL)
-    return _gum_quick_throw_literal (ctx, "out of memory");
+  buf = JS_GetUint8Array (ctx, &actual_len, res);
+  if (buf == NULL || actual_len < size)
+  {
+    JS_FreeValue (ctx, res);
+    return JS_HasException (ctx) ? JS_EXCEPTION
+        : _gum_quick_throw_literal (ctx, "failed to allocate randomBytes buffer");
+  }
 
   if (!gum_fill_random_bytes (buf, size, &error))
   {
-    g_free (buf);
+    JS_FreeValue (ctx, res);
     return _gum_quick_throw_error (ctx, &error);
   }
 
-  res = JS_NewUint8ArrayCopy (ctx, buf, size);
-  g_free (buf);
   return res;
 }
 
@@ -266,9 +273,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_crypto_get_random_values)
 {
   JSValueConst target;
   int ta_type;
-  size_t byte_offset = 0, byte_length = 0, bpe = 0, ab_size = 0;
-  JSValue ab;
-  uint8_t * ptr;
+  GumQuickBufferSpan span;
   GError * error = NULL;
 
   if (args->count < 1)
@@ -279,35 +284,27 @@ GUMJS_DEFINE_FUNCTION (gumjs_crypto_get_random_values)
   if (ta_type < 0 || ta_type >= JS_TYPED_ARRAY_FLOAT16)
     return JS_ThrowTypeError (ctx, "argument must be an integer TypedArray");
 
-  ab = JS_GetTypedArrayBuffer (ctx, target, &byte_offset, &byte_length, &bpe);
-  if (JS_IsException (ab))
-    return JS_EXCEPTION;
-
-  if (byte_length > GUM_CRYPTO_MAX_GET_RANDOM_BYTES)
+  if (!_gum_quick_buffer_span_get (ctx, target, core, &span))
   {
-    JS_FreeValue (ctx, ab);
+    if (!JS_HasException (ctx))
+      JS_ThrowTypeError (ctx, "TypedArray buffer is detached");
+    return JS_EXCEPTION;
+  }
+
+  if (span.size > GUM_CRYPTO_MAX_GET_RANDOM_BYTES)
+  {
+    _gum_quick_buffer_span_release (ctx, &span);
     return JS_ThrowRangeError (ctx,
         "getRandomValues() byteLength exceeds 65536 bytes");
   }
 
-  if (byte_length > 0)
+  if (span.size > 0 && !gum_fill_random_bytes (span.data, span.size, &error))
   {
-    ptr = JS_GetArrayBuffer (ctx, &ab_size, ab);
-    if (ptr == NULL || byte_offset > ab_size ||
-        byte_length > ab_size - byte_offset)
-    {
-      JS_FreeValue (ctx, ab);
-      return JS_ThrowTypeError (ctx, "TypedArray buffer is detached");
-    }
-
-    if (!gum_fill_random_bytes (ptr + byte_offset, byte_length, &error))
-    {
-      JS_FreeValue (ctx, ab);
-      return _gum_quick_throw_error (ctx, &error);
-    }
+    _gum_quick_buffer_span_release (ctx, &span);
+    return _gum_quick_throw_error (ctx, &error);
   }
 
-  JS_FreeValue (ctx, ab);
+  _gum_quick_buffer_span_release (ctx, &span);
   return JS_DupValue (ctx, target);
 }
 

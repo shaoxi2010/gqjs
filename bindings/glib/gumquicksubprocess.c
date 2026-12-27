@@ -12,6 +12,9 @@
 #include "gumquickstream.h"
 
 #include <string.h>
+#ifdef G_OS_UNIX
+# include <signal.h>
+#endif
 
 typedef struct _GumQuickExecOperation GumQuickExecOperation;
 typedef struct _GumQuickWaitOperation GumQuickWaitOperation;
@@ -85,10 +88,31 @@ _gum_quick_subprocess_init (GumQuickSubprocess * self,
   JSValue proto, ctor;
 
   self->core = core;
+  self->owner_atom = JS_ATOM_NULL;
   _gum_quick_core_store_module_data (core, "subprocess", self);
   _gum_quick_object_manager_init (&self->objects, self, core);
   self->objects.handle_destroy =
       (GDestroyNotify) gum_quick_subprocess_kill_and_unref;
+
+  {
+    JSValue sym_ctor = JS_GetPropertyStr (ctx, ns, "Symbol");
+    if (JS_IsFunction (ctx, sym_ctor))
+    {
+      JSValue desc = JS_NewString (ctx, "gumqjs.subprocess");
+      JSValue sym = JS_Call (ctx, sym_ctor, JS_UNDEFINED, 1, &desc);
+      if (!JS_IsException (sym))
+        self->owner_atom = JS_ValueToAtom (ctx, sym);
+      else
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      JS_FreeValue (ctx, sym);
+      JS_FreeValue (ctx, desc);
+    }
+    else if (JS_IsException (sym_ctor))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+    JS_FreeValue (ctx, sym_ctor);
+  }
 
   _gum_quick_create_class (ctx, &gumjs_subprocess_def, core,
       &self->subprocess_class, &proto);
@@ -139,7 +163,11 @@ _gum_quick_subprocess_flush (GumQuickSubprocess * self)
 void
 _gum_quick_subprocess_dispose (GumQuickSubprocess * self)
 {
-  (void) self;
+  if (self->owner_atom != JS_ATOM_NULL)
+  {
+    JS_FreeAtom (self->core->ctx, self->owner_atom);
+    self->owner_atom = JS_ATOM_NULL;
+  }
 }
 
 void
@@ -225,6 +253,7 @@ build_subprocess_launcher (JSContext * ctx,
                            GSubprocessFlags base_flags,
                            gboolean allow_stdio,
                            GSubprocessLauncher ** out_launcher,
+                           GSubprocessFlags * out_flags,
                            GBytes ** out_stdin_bytes)
 {
   GSubprocessFlags flags = base_flags;
@@ -305,6 +334,7 @@ build_subprocess_launcher (JSContext * ctx,
           }
           return FALSE;
         }
+        flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
       }
       else
       {
@@ -323,16 +353,25 @@ build_subprocess_launcher (JSContext * ctx,
       goto fail;
     if (!JS_IsUndefined (cwd_val) && !JS_IsNull (cwd_val))
     {
+      size_t cwd_len = 0;
+      const char * cwd;
+
       if (!JS_IsString (cwd_val))
       {
         JS_FreeValue (ctx, cwd_val);
         JS_ThrowTypeError (ctx, "options.cwd must be a string");
         goto fail;
       }
-      const char * cwd = JS_ToCString (ctx, cwd_val);
+      cwd = JS_ToCStringLen (ctx, &cwd_len, cwd_val);
       JS_FreeValue (ctx, cwd_val);
       if (cwd == NULL)
         goto fail;
+      if (memchr (cwd, '\0', cwd_len) != NULL)
+      {
+        JS_FreeCString (ctx, cwd);
+        JS_ThrowTypeError (ctx, "options.cwd must not contain NUL bytes");
+        goto fail;
+      }
       g_subprocess_launcher_set_cwd (launcher, cwd);
       JS_FreeCString (ctx, cwd);
     }
@@ -361,10 +400,11 @@ build_subprocess_launcher (JSContext * ctx,
       JSPropertyEnum * props = NULL;
       uint32_t prop_count = 0;
 
-      if (!JS_IsObject (env_val))
+      if (!JS_IsObject (env_val) || JS_IsArray (env_val) ||
+          JS_IsFunction (ctx, env_val))
       {
         JS_FreeValue (ctx, env_val);
-        JS_ThrowTypeError (ctx, "options.env must be an object");
+        JS_ThrowTypeError (ctx, "options.env must be a plain object");
         goto fail;
       }
 
@@ -377,8 +417,16 @@ build_subprocess_launcher (JSContext * ctx,
 
       for (uint32_t i = 0; i < prop_count; i++)
       {
-        const char * key = JS_AtomToCString (ctx, props[i].atom);
-        JSValue val = JS_GetProperty (ctx, env_val, props[i].atom);
+        JSValue key_val = JS_AtomToString (ctx, props[i].atom);
+        size_t key_len = 0;
+        const char * key = NULL;
+        JSValue val = JS_UNDEFINED;
+
+        if (!JS_IsException (key_val))
+          key = JS_ToCStringLen (ctx, &key_len, key_val);
+        JS_FreeValue (ctx, key_val);
+        if (key != NULL)
+          val = JS_GetProperty (ctx, env_val, props[i].atom);
         if (key == NULL || JS_IsException (val))
         {
           if (key != NULL)
@@ -388,7 +436,8 @@ build_subprocess_launcher (JSContext * ctx,
           JS_FreeValue (ctx, env_val);
           goto fail;
         }
-        if (key[0] == '\0' || strchr (key, '=') != NULL)
+        if (key_len == 0 || memchr (key, '\0', key_len) != NULL ||
+            memchr (key, '=', key_len) != NULL)
         {
           JS_ThrowTypeError (ctx, "invalid environment variable name '%s'", key);
           JS_FreeCString (ctx, key);
@@ -403,13 +452,25 @@ build_subprocess_launcher (JSContext * ctx,
         }
         else
         {
-          const char * sval = JS_ToCString (ctx, val);
+          size_t vlen = 0;
+          const char * sval = JS_ToCStringLen (ctx, &vlen, val);
           if (sval == NULL)
           {
             JS_FreeCString (ctx, key);
             JS_FreeValue (ctx, val);
             JS_FreePropertyEnum (ctx, props, prop_count);
             JS_FreeValue (ctx, env_val);
+            goto fail;
+          }
+          if (memchr (sval, '\0', vlen) != NULL)
+          {
+            JS_FreeCString (ctx, sval);
+            JS_FreeCString (ctx, key);
+            JS_FreeValue (ctx, val);
+            JS_FreePropertyEnum (ctx, props, prop_count);
+            JS_FreeValue (ctx, env_val);
+            JS_ThrowTypeError (ctx,
+                "environment variable value must not contain NUL bytes");
             goto fail;
           }
           g_subprocess_launcher_setenv (launcher, key, sval, TRUE);
@@ -425,6 +486,8 @@ build_subprocess_launcher (JSContext * ctx,
   }
 
   *out_launcher = launcher;
+  if (out_flags != NULL)
+    *out_flags = flags;
   if (out_stdin_bytes != NULL)
     *out_stdin_bytes = stdin_bytes;
   else
@@ -444,6 +507,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_spawn)
   JSValue opts_val = JS_UNDEFINED;
   gchar ** strv = NULL;
   GSubprocessLauncher * launcher = NULL;
+  GSubprocessFlags flags = G_SUBPROCESS_FLAGS_NONE;
   GError * error = NULL;
   GSubprocess * proc;
   JSValue wrapper;
@@ -456,7 +520,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_spawn)
     return JS_EXCEPTION;
 
   if (!build_subprocess_launcher (ctx, opts_val, G_SUBPROCESS_FLAGS_NONE, TRUE,
-      &launcher, NULL))
+      &launcher, &flags, NULL))
   {
     g_strfreev (strv);
     return JS_EXCEPTION;
@@ -468,6 +532,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_spawn)
   g_strfreev (strv);
   if (proc == NULL)
     return _gum_quick_throw_error (ctx, &error);
+
+  g_object_set_data (G_OBJECT (proc), "gum-stdio-flags",
+      GUINT_TO_POINTER ((guint) flags));
 
   wrapper = JS_NewObjectClass (ctx, parent->subprocess_class);
   if (JS_IsException (wrapper))
@@ -504,9 +571,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
     return JS_EXCEPTION;
 
   if (!build_subprocess_launcher (ctx, opts_val,
-      G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-      G_SUBPROCESS_FLAGS_STDERR_PIPE,
-      FALSE, &launcher, &stdin_bytes))
+      G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
+      FALSE, &launcher, NULL, &stdin_bytes))
   {
     g_strfreev (strv);
     return JS_EXCEPTION;
@@ -546,17 +612,9 @@ static void
 gum_quick_exec_op_start (GumQuickExecOperation * self)
 {
   GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
-  GMainContext * js_ctx =
-      op->core->js_context;
-  GBytes * input = (self->stdin_bytes != NULL)
-      ? g_bytes_ref (self->stdin_bytes)
-      : g_bytes_new_static ("", 0);
 
-  g_main_context_push_thread_default (js_ctx);
-  g_subprocess_communicate_async (self->proc, input, op->cancellable,
-      (GAsyncReadyCallback) gum_quick_exec_op_finish, self);
-  g_main_context_pop_thread_default (js_ctx);
-  g_bytes_unref (input);
+  g_subprocess_communicate_async (self->proc, self->stdin_bytes,
+      op->cancellable, (GAsyncReadyCallback) gum_quick_exec_op_finish, self);
 }
 
 static void
@@ -585,18 +643,43 @@ gum_quick_exec_op_finish (GObject * source,
         ? (const char *) g_bytes_get_data (out_bytes, &out_len) : "";
     const char * err_str = err_bytes
         ? (const char *) g_bytes_get_data (err_bytes, &err_len) : "";
-
     JSValue obj = JS_NewObject (ctx);
-    JS_DefinePropertyValueStr (ctx, obj, "status",
-        JS_NewInt32 (ctx, subprocess_exit_code (G_SUBPROCESS (source))),
-        JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr (ctx, obj, "stdout",
-        JS_NewStringLen (ctx, out_str ? out_str : "", out_len), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr (ctx, obj, "stderr",
-        JS_NewStringLen (ctx, err_str ? err_str : "", err_len), JS_PROP_C_W_E);
+    JSValue out_val = JS_UNDEFINED;
+    JSValue err_val = JS_UNDEFINED;
+    gboolean built = !JS_IsException (obj);
 
-    argv[0] = JS_NULL;
-    argv[1] = obj;
+    if (built)
+    {
+      out_val = JS_NewStringLen (ctx, out_str ? out_str : "", out_len);
+      err_val = JS_NewStringLen (ctx, err_str ? err_str : "", err_len);
+      built = !JS_IsException (out_val) && !JS_IsException (err_val) &&
+          JS_DefinePropertyValueStr (ctx, obj, "status",
+              JS_NewInt32 (ctx, subprocess_exit_code (G_SUBPROCESS (source))),
+              JS_PROP_C_W_E) >= 0 &&
+          JS_DefinePropertyValueStr (ctx, obj, "stdout", out_val,
+              JS_PROP_C_W_E) >= 0 &&
+          JS_DefinePropertyValueStr (ctx, obj, "stderr", err_val,
+              JS_PROP_C_W_E) >= 0;
+      if (built)
+      {
+        out_val = JS_UNDEFINED;
+        err_val = JS_UNDEFINED;
+      }
+    }
+
+    if (built)
+    {
+      argv[0] = JS_NULL;
+      argv[1] = obj;
+    }
+    else
+    {
+      JS_FreeValue (ctx, out_val);
+      JS_FreeValue (ctx, err_val);
+      JS_FreeValue (ctx, obj);
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
   }
   else
   {
@@ -618,6 +701,26 @@ gum_quick_exec_op_finish (GObject * source,
   _gum_quick_module_operation_finish (op);
 }
 
+static JSValue
+gum_subprocess_attach_owner (JSContext * ctx,
+                             GumQuickSubprocess * parent,
+                             JSValueConst subprocess_val,
+                             JSValue stream_val)
+{
+  if (JS_IsObject (stream_val) && parent->owner_atom != JS_ATOM_NULL)
+  {
+    int exists = JS_GetOwnProperty (ctx, NULL, stream_val, parent->owner_atom);
+    if (exists == 0)
+    {
+      /* Retain parent Subprocess JS wrapper while stdio stream lives to avoid GC SIGKILL. */
+      if (JS_DefinePropertyValue (ctx, stream_val, parent->owner_atom,
+          JS_DupValue (ctx, subprocess_val), 0) < 0)
+        JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+  }
+  return stream_val;
+}
+
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_pid)
 {
   GumQuickObject * self;
@@ -630,29 +733,53 @@ GUMJS_DEFINE_GETTER (gumjs_subprocess_get_pid)
 
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stdin)
 {
+  GumQuickSubprocess * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
+  GSubprocessFlags flags;
+
   if (!gum_subprocess_object_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  return _gum_quick_stream_wrap_output (core,
-      g_subprocess_get_stdin_pipe (G_SUBPROCESS (self->handle)));
+  flags = (GSubprocessFlags) GPOINTER_TO_UINT (
+      g_object_get_data (G_OBJECT (self->handle), "gum-stdio-flags"));
+  if ((flags & G_SUBPROCESS_FLAGS_STDIN_PIPE) == 0)
+    return JS_NULL;
+  return gum_subprocess_attach_owner (ctx, parent, this_val,
+      _gum_quick_stream_wrap_output (core,
+          g_subprocess_get_stdin_pipe (G_SUBPROCESS (self->handle))));
 }
 
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stdout)
 {
+  GumQuickSubprocess * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
+  GSubprocessFlags flags;
+
   if (!gum_subprocess_object_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  return _gum_quick_stream_wrap_input (core,
-      g_subprocess_get_stdout_pipe (G_SUBPROCESS (self->handle)));
+  flags = (GSubprocessFlags) GPOINTER_TO_UINT (
+      g_object_get_data (G_OBJECT (self->handle), "gum-stdio-flags"));
+  if ((flags & G_SUBPROCESS_FLAGS_STDOUT_PIPE) == 0)
+    return JS_NULL;
+  return gum_subprocess_attach_owner (ctx, parent, this_val,
+      _gum_quick_stream_wrap_input (core,
+          g_subprocess_get_stdout_pipe (G_SUBPROCESS (self->handle))));
 }
 
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stderr)
 {
+  GumQuickSubprocess * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
+  GSubprocessFlags flags;
+
   if (!gum_subprocess_object_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  return _gum_quick_stream_wrap_input (core,
-      g_subprocess_get_stderr_pipe (G_SUBPROCESS (self->handle)));
+  flags = (GSubprocessFlags) GPOINTER_TO_UINT (
+      g_object_get_data (G_OBJECT (self->handle), "gum-stdio-flags"));
+  if ((flags & G_SUBPROCESS_FLAGS_STDERR_PIPE) == 0)
+    return JS_NULL;
+  return gum_subprocess_attach_owner (ctx, parent, this_val,
+      _gum_quick_stream_wrap_input (core,
+          g_subprocess_get_stderr_pipe (G_SUBPROCESS (self->handle))));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_subprocess_force_exit)
@@ -673,7 +800,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_send_signal)
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "i", &sig))
     return JS_EXCEPTION;
-  if (sig <= 0)
+  if (sig <= 0 || sig >= NSIG)
     return _gum_quick_throw_literal (ctx, "invalid signal number");
   g_subprocess_send_signal (G_SUBPROCESS (self->handle), sig);
   return JS_UNDEFINED;
@@ -710,14 +837,10 @@ static void
 gum_quick_wait_op_start (GumQuickWaitOperation * self)
 {
   GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-  GMainContext * js_ctx =
-      op->core->js_context;
 
-  g_main_context_push_thread_default (js_ctx);
   g_subprocess_wait_async (G_SUBPROCESS (op->object->handle),
       op->cancellable,
       (GAsyncReadyCallback) gum_quick_wait_op_finish, self);
-  g_main_context_pop_thread_default (js_ctx);
 }
 
 static void
