@@ -9,7 +9,7 @@
 #define __GUM_QUICK_VARIANT_H__
 
 #include "gumquickcore.h"
-#include "gumqjsvm.h"
+#include "gumquickvm.h"
 
 G_BEGIN_DECLS
 

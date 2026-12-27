@@ -10,7 +10,7 @@
 #define __GUM_QUICK_CORE_H__
 
 #include "gumquickesm.h"
-#include "gumqjsvm.h"
+#include "gumquickvm.h"
 
 #define GUM_QUICK_CORE_ATOM(core, name) \
     core->G_PASTE (atom_for_, name)
@@ -29,14 +29,14 @@ typedef struct _GumQuickScheduledCallback GumQuickScheduledCallback;
 typedef struct _GumQuickExceptionSink GumQuickExceptionSink;
 
 typedef void (* GumQuickFlushNotify) (gpointer data);
-typedef void (* GumQuickLogEmitter) (GumQjsLogLevel level, const gchar * text,
+typedef void (* GumQuickLogEmitter) (GumQuickLogLevel level, const gchar * text,
     gpointer user_data);
-typedef void (* GumQuickErrorEmitter) (const GumQjsErrorInfo * info,
+typedef void (* GumQuickErrorEmitter) (const GumQuickErrorInfo * info,
     gpointer user_data);
 
 struct _GumQuickCore
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   GumESProgram * program;
   GumQuickLogEmitter log_emitter;
   GumQuickErrorEmitter error_emitter;
@@ -95,7 +95,7 @@ struct _GumQuickScope
 };
 
 G_GNUC_INTERNAL void _gum_quick_core_init (GumQuickCore * self,
-    GumQjsVm * vm, JSContext * ctx, JSValue ns, GRecMutex * mutex,
+    GumQuickVm * vm, JSContext * ctx, JSValue ns, GRecMutex * mutex,
     GumESProgram * program, GumQuickLogEmitter log_emitter,
     GumQuickErrorEmitter error_emitter, gpointer emitter_data,
     GMainContext * js_context);

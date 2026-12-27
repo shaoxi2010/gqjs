@@ -8,7 +8,7 @@
 examples/08_modular_daemon/
 ├── README.md        # 本文档：架构设计、D-Bus 规范、插件契约与 JS/C 差异
 ├── main.js          # 纯 JS 宿主（gqjs：1 线程 + 1 VM + Fs.watch）
-├── main.c           # C 宿主（libgumqjs：1 线程 + 每服务独立 GumQjsVm + GFileMonitor）
+├── main.c           # C 宿主（libgumqjs：1 线程 + 每服务独立 GumQuickVm + GFileMonitor）
 └── services/        # 双宿主共用的热插拔子服务目录（一个文件 = 一个子服务）
     ├── power.js     # 电源策略服务：导出 /Power，广播 D-Bus 信号与进程内事件
     ├── led.js       # LED 控制服务：导出 /Led，监听电源事件自动联动调光，退出关灯
@@ -74,7 +74,7 @@ Bus Name: org.gumqjs.ModularDaemon  (自测模式附加 PID 避免冲突)
 
 - **自动对象树自省**：在 GDBus 上，当各子路径挂在同一条 `GDBusConnection` 下时，客户端对 `/org/gumqjs/Daemon` 调用 `org.freedesktop.DBus.Introspectable.Introspect`（或执行 `busctl tree org.gumqjs.ModularDaemon`）会自动枚举出所有在线子节点 `Led`、`Power`、`Telemetry`；某子服务停服或被删后，该节点自动从对象树消失。
 - **零启动竞态顺序**：启动阶段严格遵循 **先加载全部初始子服务并导出对象路径 -> 导出控制面 -> 最后再 `ownName()`**。客户端一旦监听到服务名上线，所有子路径已全部就绪，不会出现 `UnknownObject` 竞态。
-- **多 VM 共享单例连接（C 宿主关键原理）**：GLib 的 `g_bus_get()` 返回**进程级单例 `GDBusConnection`**。在 `main.c` 中，C 宿主与 N 个独立 `GumQjsVm` 自动复用同一条连接；`bindings/dbus/gumquickdbus.c` 按 VM 各自记录导出 ID，因此调用 `gum_qjs_vm_close(vm)` 时**只会注销该故障/卸载 VM 自己的对象路径**，绝不影响宿主控制面及其他子服务。
+- **多 VM 共享单例连接（C 宿主关键原理）**：GLib 的 `g_bus_get()` 返回**进程级单例 `GDBusConnection`**。在 `main.c` 中，C 宿主与 N 个独立 `GumQuickVm` 自动复用同一条连接；`bindings/dbus/gumquickdbus.c` 按 VM 各自记录导出 ID，因此调用 `gum_quick_vm_close(vm)` 时**只会注销该故障/卸载 VM 自己的对象路径**，绝不影响宿主控制面及其他子服务。
 
 ### 2.2 控制面接口：`org.gumqjs.Daemon1`（路径 `/org/gumqjs/Daemon`）
 
@@ -127,7 +127,7 @@ export async function exit(ctx) {
 | `ctx.setInterval(fn, ms)` / `ctx.setTimeout(fn, ms)` | 托管定时器 | 自动捕获同步异常与 Promise rejection 计入该服务故障数，卸载自动取消 |
 | `ctx.runTask(fn)` | 托管后台异步任务 | 捕获 fire-and-forget 异步异常，防止产生未归属的 unhandled rejection |
 | `ctx.onStop(fn)` | 补充清理钩子 | 除顶层 `export exit(ctx)` 外，可在闭包内就近登记额外清理回调 |
-| `ctx.host.readHardwareTemp()` | 宿主扩展控制接口 | 演示向所有插件暴露统一宿主能力（C 宿主走原生异步 `GumQjsPromise`，JS 宿主走异步模拟） |
+| `ctx.host.readHardwareTemp()` | 宿主扩展控制接口 | 演示向所有插件暴露统一宿主能力（C 宿主走原生异步 `GumQuickPromise`，JS 宿主走异步模拟） |
 | `ctx.log(...args)` | 规范化日志 | 常驻 `--serve` 模式下输出 `[serviceName] ...` |
 
 ### 3.2 严格生命周期与卸载顺序
@@ -144,7 +144,7 @@ export async function exit(ctx) {
                         ▼
   1. 停止接新请求：取消定时器 -> 退订事件 -> 注销 D-Bus 对象
   2. 执行 await exit(ctx) 及 onStop 钩子（独立 try/catch + 1000ms 超时保护）
-  3. 释放运行时（C 宿主调用 gum_qjs_vm_close 彻底销毁 JSRuntime）
+  3. 释放运行时（C 宿主调用 gum_quick_vm_close 彻底销毁 JSRuntime）
 ```
 
 ---
@@ -156,14 +156,14 @@ export async function exit(ctx) {
 | 对比维度 | `main.js`（纯 JS 宿主） | `main.c`（C 宿主 `libgumqjs`） |
 | :--- | :--- | :--- |
 | **运行形态** | 直接由 `gqjs` CLI 执行（支持 `#!` 直跑），无需编译 | 编译链接 `libgumqjs` 与 `gio-unix-2.0` 的独立二进制 |
-| **VM 与隔离模型** | **1 线程 + 1 个 `GumQjsVm`**（所有插件共享同一 `JSRuntime`） | **1 线程 + N 个独立 `GumQjsVm`**（经 `gum_qjs_vm_new_for_loop` 共享 1 个 `GMainLoop`） |
+| **VM 与隔离模型** | **1 线程 + 1 个 `GumQuickVm`**（所有插件共享同一 `JSRuntime`） | **1 线程 + N 个独立 `GumQuickVm`**（经 `gum_quick_vm_new_for_loop` 共享 1 个 `GMainLoop`） |
 | **全局作用域隔离** | 软隔离（依赖 ESM 模块作用域，插件若修改 `globalThis` 会互相可见） | **硬隔离**（每服务独立 `JSRuntime`/`JSContext`，互不可见） |
-| **热重载实现与残留** | 通过 `Script.load("${file}?rev=N", src)` 绕过 ESM 路径缓存；旧模块定义在进程生命周期内驻留缓存 | 先等待 `exit(ctx)`，再 `gum_qjs_vm_close(vm)` **100% 彻底销毁旧运行时**，新建 VM 重新加载，**零模块/闭包/内存残留** |
-| **裸 `setInterval` 崩溃归属** | 仅托管 `ctx.setInterval` 可精准归属熔断；插件若直接调裸 `setInterval` 抛错无法精准定位到子服务 | **全量精准归属**：每 VM 独立绑定 `gum_qjs_vm_set_error_handler()`，连插件里裸 `setInterval` 抛错也能精准计入该 VM 并自动熔断销毁 |
+| **热重载实现与残留** | 通过 `Script.load("${file}?rev=N", src)` 绕过 ESM 路径缓存；旧模块定义在进程生命周期内驻留缓存 | 先等待 `exit(ctx)`，再 `gum_quick_vm_close(vm)` **100% 彻底销毁旧运行时**，新建 VM 重新加载，**零模块/闭包/内存残留** |
+| **裸 `setInterval` 崩溃归属** | 仅托管 `ctx.setInterval` 可精准归属熔断；插件若直接调裸 `setInterval` 抛错无法精准定位到子服务 | **全量精准归属**：每 VM 独立绑定 `gum_quick_vm_set_error_handler()`，连插件里裸 `setInterval` 抛错也能精准计入该 VM 并自动熔断销毁 |
 | **`Process.exit()` 影响** | 在单 VM 中会触发退出当前整个 `gqjs` VM | **仅退出该子服务 VM**（由 `on_exit_sweep` 回收并记为 `failed`/`stopped`），绝不影响宿主和其他服务 |
-| **进程内事件与状态** | JS 内存 `Map` 与 `Set` | C 侧免锁 `GHashTable`（`GVariant`）+ 生命周期安全 `GumQjsCallback` 跨 VM 调用 |
-| **原生控制接口扩展** | 仅限内置 GLib/GIO 绑定，或经子进程/D-Bus 协同外部服务 | 直接 `gum_qjs_vm_register_module()` / `GumQjsBindingDef` 零锁注入任意 C/C++ 控制接口与异步 `GumQjsPromise` |
-| **`SIGTERM` 下 `async exit()`** | `gqjs` CLI 收到 `SIGTERM` 会主动 `gum_qjs_vm_quit()`，同步 `exit(ctx)` 立即执行，异步 `await` 会被截断（热重载/删文件/`StopService` 下仍完整等待异步 `exit`） | 宿主完全掌控 `GMainLoop`，`SIGTERM` 时**完整等待所有 `async exit(ctx)`**（带 1s 超时）后再安全退出 |
+| **进程内事件与状态** | JS 内存 `Map` 与 `Set` | C 侧免锁 `GHashTable`（`GVariant`）+ 生命周期安全 `GumQuickCallback` 跨 VM 调用 |
+| **原生控制接口扩展** | 仅限内置 GLib/GIO 绑定，或经子进程/D-Bus 协同外部服务 | 直接 `gum_quick_vm_register_module()` / `GumQuickBindingDef` 零锁注入任意 C/C++ 控制接口与异步 `GumQuickPromise` |
+| **`SIGTERM` 下 `async exit()`** | `gqjs` CLI 收到 `SIGTERM` 会主动 `gum_quick_vm_quit()`，同步 `exit(ctx)` 立即执行，异步 `await` 会被截断（热重载/删文件/`StopService` 下仍完整等待异步 `exit`） | 宿主完全掌控 `GMainLoop`，`SIGTERM` 时**完整等待所有 `async exit(ctx)`**（带 1s 超时）后再安全退出 |
 | **适合场景** | 快速编写轻量 Linux 自动化/桌面/边缘脚本，不想维护 C 构建 | 需要暴露大量原生 C/C++ 控制接口、要求长期 7×24 运行零热更内存积累、或希望隔离半可信子服务插件 |
 
 ### 4.1 性能实测参考与选型取舍
@@ -173,7 +173,7 @@ export async function exit(ctx) {
 | 指标 | `main.js`（纯 JS，1 VM） | `main.c`（C 宿主，3 独立 VM） | 差异原因 |
 | :--- | :---: | :---: | :--- |
 | **冷启动到总线就绪** | ~17 ms | ~12 ms | `main.c` 省去 `gqjs` CLI 解析与 JS 监督器编译开销 |
-| **稳态内存（`VmRSS`）** | ~8.2–8.4 MB | ~8.8–8.9 MB | 每增加 1 个独立 `GumQjsVm` 约增加 ~200–300 KB |
+| **稳态内存（`VmRSS`）** | ~8.2–8.4 MB | ~8.8–8.9 MB | 每增加 1 个独立 `GumQuickVm` 约增加 ~200–300 KB |
 | **`SetProfile` 跨服务联动** | ~0.151 ms/次（~6,625 req/s） | ~0.108 ms/次（~9,288 req/s） | `main.c` 省去 JS 监督器代理包装开销，快 ~40% |
 | **`GetStatus` 控制面查询** | ~0.125 ms/次（~7,985 req/s） | ~0.122 ms/次（~8,171 req/s） | 两者均接近 `dbus-daemon` IPC 往返下限（~0.1 ms） |
 
@@ -182,12 +182,12 @@ export async function exit(ctx) {
   - 进程内存在**超高频纯 JS 互调**（`ctx.emit` / `ctx.getMetrics` 直接传递 JS 对象引用，零序列化拷贝；多 VM 需走 `JSValue <-> GVariant` 编组）；
   - 子服务数量极多（如 30–50 个）且不常原地热更，需要把内存压到最低。
 - **偏好 `main.c`（单线程多 VM）的场景**：
-  - 需要频繁调用**原生 C/C++ 硬件控制接口**（直接通过 `GumQjsFuncDef` / `GumQjsBindingDef` 绑定，控制面不进 JS）；
-  - **7×24 长期运行且高频热重载**（每次重载 `gum_qjs_vm_close()` 彻底释放旧 `JSRuntime`，内存曲线平稳不涨）；
+  - 需要频繁调用**原生 C/C++ 硬件控制接口**（直接通过 `GumQuickFuncDef` / `GumQuickBindingDef` 绑定，控制面不进 JS）；
+  - **7×24 长期运行且高频热重载**（每次重载 `gum_quick_vm_close()` 彻底释放旧 `JSRuntime`，内存曲线平稳不涨）；
   - 要求硬隔离全局作用域、裸定时器崩溃自动归属熔断，以及 `SIGTERM` 完整等待异步 `exit(ctx)`。
 
 > **架构天花板提醒**：两套实现均运行在单线程单进程中，能够完整隔离 JS/异步/初始化故障，但**无法拦截两类硬故障**：
-> 1. **同步死循环 / 长时间阻塞 C 调用**（会卡住共享事件循环）——此类服务应拆分到独立线程 VM（参见 [`examples/04_embed_multithread.c`](../04_embed_multithread.c)，支持 `gum_qjs_vm_interrupt()`/`terminate()` 强杀）；
+> 1. **同步死循环 / 长时间阻塞 C 调用**（会卡住共享事件循环）——此类服务应拆分到独立线程 VM（参见 [`examples/04_embed_multithread.c`](../04_embed_multithread.c)，支持 `gum_quick_vm_interrupt()`/`terminate()` 强杀）；
 > 2. **宿主原生 C 扩展或底层驱动缺陷引发进程级崩溃（`SIGSEGV`/`SIGABRT`）**——此类高危模块应拆分为独立进程，交由 systemd 守护隔离。
 
 ---

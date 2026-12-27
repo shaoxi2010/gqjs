@@ -5,7 +5,7 @@
  * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
  */
 
-#include <gumqjs.h>
+#include <gumquick.h>
 #include <glib-unix.h>
 
 #include <signal.h>
@@ -13,7 +13,7 @@
 #include <string.h>
 
 typedef struct {
-    GumQjsVm *vm;
+    GumQuickVm *vm;
     GMainContext *ctx;
     GSource *sigint_src;
     GSource *sigterm_src;
@@ -25,8 +25,8 @@ typedef struct {
 static gboolean on_unix_signal(gpointer ud) {
     CliSignalWatcher *sw = (CliSignalWatcher *)ud;
     g_atomic_int_set(&sw->received, TRUE);
-    gum_qjs_vm_quit(sw->vm);
-    gum_qjs_vm_interrupt(sw->vm);
+    gum_quick_vm_quit(sw->vm);
+    gum_quick_vm_interrupt(sw->vm);
     return G_SOURCE_REMOVE;
 }
 
@@ -39,7 +39,7 @@ static gpointer cli_signal_thread(gpointer ud) {
     return NULL;
 }
 
-static void cli_signal_watcher_start(CliSignalWatcher *sw, GumQjsVm *vm) {
+static void cli_signal_watcher_start(CliSignalWatcher *sw, GumQuickVm *vm) {
     memset(sw, 0, sizeof(*sw));
     sw->vm = vm;
     sw->ctx = g_main_context_new();
@@ -73,15 +73,15 @@ static void cli_signal_watcher_stop(CliSignalWatcher *sw) {
     g_clear_pointer(&sw->ctx, g_main_context_unref);
 }
 
-static void on_log(GumQjsLogLevel level, const gchar *text, gpointer ud) {
+static void on_log(GumQuickLogLevel level, const gchar *text, gpointer ud) {
     (void)ud;
-    FILE *out = (level == GUM_QJS_LOG_ERROR || level == GUM_QJS_LOG_WARNING)
+    FILE *out = (level == GUM_QUICK_LOG_ERROR || level == GUM_QUICK_LOG_WARNING)
         ? stderr : stdout;
     fprintf(out, "%s\n", text);
     fflush(out);
 }
 
-static void on_error(const GumQjsErrorInfo *info, gpointer ud) {
+static void on_error(const GumQuickErrorInfo *info, gpointer ud) {
     int *error_count = (int *)ud;
     const char *text = (info->stack != NULL && info->stack[0] != '\0')
         ? info->stack : info->message;
@@ -168,7 +168,7 @@ int main(int argc, char **argv) {
     }
 
     GError *err = NULL;
-    GumQjsVm *vm = gum_qjs_vm_new(&err);
+    GumQuickVm *vm = gum_quick_vm_new(&err);
     int rc = 0;
 
     if (vm == NULL) {
@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
             goto beach;
         }
         char *base = g_path_get_basename(target);
-        GBytes *bc = gum_qjs_vm_compile(vm, src, base, &err);
+        GBytes *bc = gum_quick_vm_compile(vm, src, base, &err);
         g_free(base);
         g_free(src);
         if (bc == NULL) {
@@ -205,16 +205,16 @@ int main(int argc, char **argv) {
 
     int error_count = 0;
     CliSignalWatcher sig_watcher = { 0 };
-    gum_qjs_vm_set_log_handler(vm, on_log, NULL, NULL);
-    gum_qjs_vm_set_error_handler(vm, on_error, &error_count, NULL);
-    gum_qjs_vm_set_args(vm, script_argc, script_argv);
+    gum_quick_vm_set_log_handler(vm, on_log, NULL, NULL);
+    gum_quick_vm_set_error_handler(vm, on_error, &error_count, NULL);
+    gum_quick_vm_set_args(vm, script_argc, script_argv);
 
     /* Dedicated signal thread interrupts tight JS loops AND cleanly exits vm_run(). */
     cli_signal_watcher_start(&sig_watcher, vm);
 
     gboolean ok = is_eval
-        ? gum_qjs_vm_exec(vm, target, "<eval>", &err)
-        : gum_qjs_vm_dofile(vm, target, &err);
+        ? gum_quick_vm_exec(vm, target, "<eval>", &err)
+        : gum_quick_vm_dofile(vm, target, &err);
 
     if (!ok) {
         if (!g_atomic_int_get(&sig_watcher.received)) {
@@ -223,13 +223,13 @@ int main(int argc, char **argv) {
         }
         g_clear_error(&err);
     } else if (!g_atomic_int_get(&sig_watcher.received)) {
-        gum_qjs_vm_run(vm, TRUE);
+        gum_quick_vm_run(vm, TRUE);
     }
 
     cli_signal_watcher_stop(&sig_watcher);
 
     gboolean has_exited = FALSE;
-    gint exit_code = gum_qjs_vm_get_exit_code(vm, &has_exited);
+    gint exit_code = gum_quick_vm_get_exit_code(vm, &has_exited);
     if (has_exited)
         rc = exit_code;
     else if (error_count > 0)
@@ -238,7 +238,7 @@ int main(int argc, char **argv) {
         rc = exit_code;
 
 beach:
-    gum_qjs_vm_close(vm);
+    gum_quick_vm_close(vm);
     g_clear_error(&err);
     return rc;
 }

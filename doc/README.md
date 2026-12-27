@@ -8,20 +8,20 @@
 | :--- | :--- | :--- |
 | [项目总览 (README)](../README.md) | 所有用户 | 项目简介、核心优势、构建安装、6 组示例矩阵、快速上手、许可与致谢 |
 | [JavaScript API 参考手册](./js-api-reference.md) | 脚本开发者 | **按功能域组织的完整 JS 手册**（含 `[async]`/`[sync]`/`[callback]` 速查、`AbortController`/`Cli`/`TextEncoder`/`TextDecoder`/`sleep`/磁盘 ESM/`Fs`/`File`/`Path`/`Process`/`System`/`Subprocess`/`KeyFile`/`Xml`/`Base64`/`Crypto`/`Checksum`/`Socket`/`Stream`/`DBus`/`SqliteDatabase`） |
-| [GumQJS 使用与外部集成指南](./gumqjs-usage.md) | 宿主应用与 CLI 开发者 | 构建安装、`gqjs` CLI、显式 5 选 1 循环/线程构造器、统一 `GumQjsCall`/`GumQjsFuncDef`、四阶段 `GumQjsBindingDef` 原生 C 类扩展、多线程并发 VM 与 `GVariant` 映射 |
+| [GumQJS 使用与外部集成指南](./gumqjs-usage.md) | 宿主应用与 CLI 开发者 | 构建安装、`gqjs` CLI、显式 5 选 1 循环/线程构造器、统一 `GumQuickCall`/`GumQuickFuncDef`、四阶段 `GumQuickBindingDef` 原生 C 类扩展、多线程并发 VM 与 `GVariant` 映射 |
 | [Binding 编程规划与实现详解](./bindings-guide.md) | 运行时与绑定开发者 | Binding 目录分层、生命周期四阶段、宏与共享参数解析/GVariant 引擎、异步 `GumQuickOperation` 模型、新增 Binding 检查清单，以及全部模块实现剖析 |
 
 ## 项目整体架构
 
 ```mermaid
 flowchart TD
-    CLI["tools/gqjs.c (gqjs CLI)"] --> PublicAPI["gumqjs.h / GumQjsVm (显式循环/多线程 + 直连生命周期)"]
+    CLI["tools/gqjs.c (gqjs CLI)"] --> PublicAPI["gumquick.h / GumQuickVm (显式循环/多线程 + 直连生命周期)"]
     HostApp["外部 C/C++ 宿主应用"] --> PublicAPI
-    PublicAPI --> VMBridge["GumQjsCall / GumQjsFuncDef / GumQjsBindingDef / Callback / Promise"]
-    PublicAPI --> ESM["GumQuickESM (磁盘 ESM / Shebang / 字节码) + GumScriptScheduler"]
+    PublicAPI --> VMBridge["GumQuickCall / GumQuickFuncDef / GumQuickBindingDef / Callback / Promise"]
+    PublicAPI --> ESM["GumQuickESM (磁盘 ESM / Shebang / 字节码)"]
     PublicAPI --> Core["GumQuickCore + GumQuickValue + GumQuickVariant + GumQuickObject"]
     Core --> QJS["gumqjs/quickjs (上游 quickjs-ng v0.9.0, 零补丁)"]
-    Core --> RuntimeJS["gumqjs/runtime/*.js (预编译字节码 gumqjs-runtime.h)"]
+    Core --> RuntimeJS["gumqjs/runtime/*.js (预编译字节码 gumquick-runtime.h)"]
     PublicAPI --> Bindings["原生功能绑定 bindings/"]
 
     Bindings --> B1["glib: Process (+SignalWatcher), System, Path, TextEncoder/TextDecoder, Base64, KeyFile, Xml, Subprocess, Checksum/Crypto"]
@@ -35,7 +35,7 @@ flowchart TD
 | 目录 / 文件 | 职责 |
 | :--- | :--- |
 | `gumqjs/quickjs/` | 未修改的上游 `quickjs-ng v0.9.0`（见 `UPSTREAM.md`） |
-| `gumqjs/core/` | 引擎核心：`GumQjsVm` 公开 API 与直连四阶段生命周期、`gumquickesm`（磁盘 ESM/`#!`/字节码）、调度器、共享 `gumquickvalue`/`gumquickvariant`/`gumquickobject` |
+| `gumqjs/core/` | 引擎核心：`GumQuickVm` 公开 API 与直连四阶段生命周期/后台线程、`gumquickesm`（磁盘 ESM/`#!`/字节码）、共享 `gumquickcore`/`gumquickvalue`/`gumquickvariant`/`gumquickobject` |
 | `gumqjs/runtime/` | 预编译 JS 运行时层（Promise 封装、`AbortController`/`AbortSignal`、`Cli.parse`、`sleep`、`console`、错误堆栈格式化） |
 | `bindings/glib/` | `Process`（含 `SignalWatcher`）、`System`、`Path`、`Base64`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
 | `bindings/io/` | `File`、`Fs`（含 `Fs.Dir` 与 `Fs.watch`）、异步 `Stream` 与 `Socket`（含 TLS 与 `DatagramSocket`） |

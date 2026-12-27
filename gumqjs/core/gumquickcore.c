@@ -13,7 +13,7 @@
 #include "gumquickcore.h"
 
 #include "gumquickmacros.h"
-#include "gumqjsvm-priv.h"
+#include "gumquickvm-priv.h"
 
 #include <string.h>
 
@@ -165,7 +165,7 @@ static const JSCFunctionListEntry gumjs_script_entries[] =
 
 void
 _gum_quick_core_init (GumQuickCore * self,
-                      GumQjsVm * vm,
+                      GumQuickVm * vm,
                       JSContext * ctx,
                       JSValue ns,
                       GRecMutex * mutex,
@@ -376,7 +376,7 @@ _gum_quick_core_on_unhandled_exception (GumQuickCore * self,
                                         JSValue exception)
 {
   if (self->unhandled_exception_sink == NULL ||
-      _gum_qjs_vm_is_exit_requested (self->vm))
+      _gum_quick_vm_is_exit_requested (self->vm))
     return;
 
   gum_quick_exception_sink_handle_exception (self->unhandled_exception_sink,
@@ -416,7 +416,7 @@ _gum_quick_scope_enter (GumQuickScope * self,
 
     JS_UpdateStackTop (core->rt);
 
-    _gum_qjs_vm_on_scope_entered (core->vm);
+    _gum_quick_vm_on_scope_entered (core->vm);
   }
 
   g_queue_init (&self->tick_callbacks);
@@ -471,7 +471,7 @@ _gum_quick_scope_catch_and_emit (GumQuickScope * self)
     return;
   exception = JS_GetException (ctx);
 
-  if (_gum_qjs_vm_is_exit_requested (core->vm) ||
+  if (_gum_quick_vm_is_exit_requested (core->vm) ||
       gum_quick_exception_is_interrupt (ctx, exception))
   {
     JS_FreeValue (ctx, exception);
@@ -707,7 +707,7 @@ _gum_quick_scope_leave (GumQuickScope * self)
   if (core->scope_depth == 1)
   {
     _gum_quick_scope_perform_pending_io (self);
-    _gum_qjs_vm_on_scope_left (core->vm);
+    _gum_quick_vm_on_scope_left (core->vm);
 
     core->current_scope = NULL;
   }
@@ -1045,17 +1045,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_emit_log)
 {
   const char * level_str;
   const char * text;
-  GumQjsLogLevel level = GUM_QJS_LOG_INFO;
+  GumQuickLogLevel level = GUM_QUICK_LOG_INFO;
 
   if (!_gum_quick_args_parse (args, "ss", &level_str, &text))
     return JS_EXCEPTION;
 
   if (g_strcmp0 (level_str, "debug") == 0)
-    level = GUM_QJS_LOG_DEBUG;
+    level = GUM_QUICK_LOG_DEBUG;
   else if (g_strcmp0 (level_str, "warning") == 0)
-    level = GUM_QJS_LOG_WARNING;
+    level = GUM_QUICK_LOG_WARNING;
   else if (g_strcmp0 (level_str, "error") == 0)
-    level = GUM_QJS_LOG_ERROR;
+    level = GUM_QUICK_LOG_ERROR;
 
   if (core->log_emitter != NULL)
     core->log_emitter (level, text, core->emitter_data);
@@ -1065,7 +1065,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_emit_log)
 
 GUMJS_DEFINE_FUNCTION (gumjs_emit_error)
 {
-  GumQjsErrorInfo info = { 0, };
+  GumQuickErrorInfo info = { 0, };
   gint line = 0, col = 0;
 
   if (!_gum_quick_args_parse (args, "ss?s?|ii",

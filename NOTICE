@@ -27,7 +27,7 @@ file for the full license text and binary distribution exception.
   (`LGPL-2.0-or-later WITH WxWindows-exception-3.1`)
 - Scope:
   - `gumqjs/core/` (`gumquickcore.{h,c}`, `gumquickesm.{h,c}`,
-    `gumscriptscheduler.{h,c}`, `gumquickvalue.{h,c}`, `gumquickobject.{h,c}`,
+    `gumquickvalue.{h,c}`, `gumquickobject.{h,c}`,
     `gumquickmacros.h`, `gumquickcompile.c`)
   - `gumqjs/runtime/` (`entrypoint.js`, `core.js`, `error-handler.js`,
     `console.js`, `generate-runtime.py`)
@@ -50,8 +50,8 @@ file for the full license text and binary distribution exception.
     `Kernel`, `ObjC`, `Java`, `Worker`, `Memory`, `Module`, `NativePointer`,
     `NativeFunction`/`SystemFunction`/`NativeCallback`, `Int64`/`UInt64`,
     `SourceMap`, `hexdump`, `libffi`, etc.).
-  - Flattened Frida's multi-backend `Backend`/`Script`/`Task` GObject wrapper
-    layers directly into `GumQjsVm` and a standalone `gumquickesm` loader.
+  - Flattened Frida's multi-backend `Backend`/`Script`/`Task`/`Scheduler`
+    GObject wrapper layers directly into `GumQuickVm` and `gumquickesm`.
   - Removed the `libfrida-gum` dependency completely (retaining only a minimal
     `gumdefs.h` for `GUM_API` and `GUM_ERROR`).
   - Adapted QuickJS integration to unmodified upstream `quickjs-ng` v0.9.0.
@@ -78,8 +78,8 @@ file for the full license text and binary distribution exception.
 --------------------------------------------------------------------------------
 
 Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
-- `gumqjs/core/{gumdefs.h,gumqjsvm.h,gumqjsvm-priv.h,
-  gumqjsvm.c,gumquickvariant.h,gumquickvariant.c}`
+- `gumqjs/core/{gumdefs.h,gumquickvm.h,gumquickvm-priv.h,
+  gumquickvm.c,gumquickvariant.h,gumquickvariant.c}`
 - `gumqjs/runtime/{abort.js,cli.js}`
 - `bindings/glib/{gumquickglib.h,gumquickglib.c,gumquickprocess.c,
   gumquicksystem.c,gumquickpath.c,gumquickencoding.c,gumquicksignal.c,

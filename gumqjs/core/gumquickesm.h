@@ -51,8 +51,8 @@ G_GNUC_INTERNAL gboolean gum_es_program_load_runtime (GumESProgram * self,
 G_GNUC_INTERNAL void gum_es_program_free (GumESProgram * program,
     JSContext * ctx);
 
-G_GNUC_INTERNAL gchar * _gum_qjs_strip_shebang (const gchar * source);
-G_GNUC_INTERNAL void _gum_qjs_populate_import_meta (JSContext * ctx,
+G_GNUC_INTERNAL gchar * _gum_quick_strip_shebang (const gchar * source);
+G_GNUC_INTERNAL void _gum_quick_populate_import_meta (JSContext * ctx,
     JSModuleDef * mod, const gchar * name);
 
 G_GNUC_INTERNAL GumESAsset * gum_es_asset_new (const gchar * name,

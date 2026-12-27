@@ -8,7 +8,7 @@
 #include "gumquickesm.h"
 
 #include "gumdefs.h"
-#include "gumqjs-runtime.h"
+#include "gumquick-runtime.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +40,7 @@ static GError * gum_capture_parse_error (JSContext * ctx,
     const gchar * filename);
 
 gchar *
-_gum_qjs_strip_shebang (const gchar * source)
+_gum_quick_strip_shebang (const gchar * source)
 {
   gchar * stripped;
 
@@ -213,7 +213,7 @@ gum_es_compile_program (JSContext * ctx,
   }
   else
   {
-    gchar * stripped = _gum_qjs_strip_shebang (source);
+    gchar * stripped = _gum_quick_strip_shebang (source);
     const gchar * code = (stripped != NULL) ? stripped : source;
     JSValue val;
 
@@ -456,7 +456,7 @@ gum_load_module_during_runtime (JSContext * ctx,
 }
 
 void
-_gum_qjs_populate_import_meta (JSContext * ctx,
+_gum_quick_populate_import_meta (JSContext * ctx,
                                JSModuleDef * mod,
                                const gchar * name)
 {
@@ -550,7 +550,7 @@ gum_compile_module (JSContext * ctx,
   }
 
   mod = JS_VALUE_GET_PTR (val);
-  _gum_qjs_populate_import_meta (ctx, mod, asset->name);
+  _gum_quick_populate_import_meta (ctx, mod, asset->name);
 
   return val;
 }

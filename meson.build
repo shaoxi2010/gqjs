@@ -115,7 +115,7 @@ gumqjs_runtime_sources = files(
 
 gumqjs_runtime = custom_target('gumqjs-runtime',
   input: gumqjs_runtime_sources,
-  output: 'gumqjs-runtime.h',
+  output: 'gumquick-runtime.h',
   command: [
     python,
     files('gumqjs/runtime/generate-runtime.py'),
@@ -162,7 +162,7 @@ elif host_cpu == 'mips' or host_cpu == 'mips64'
 endif
 
 gumqjs_core_sources = files(
-  'gumqjs/core/gumqjsvm.c',
+  'gumqjs/core/gumquickvm.c',
   'gumqjs/core/gumquickesm.c',
   'gumqjs/core/gumquickvalue.c',
   'gumqjs/core/gumquickvariant.c',
@@ -272,8 +272,8 @@ gqjs_cli = executable('gqjs',
 
 install_headers(
   'gumqjs/core/gumdefs.h',
-  'gumqjs/core/gumqjs.h',
-  'gumqjs/core/gumqjsvm.h',
+  'gumqjs/core/gumquick.h',
+  'gumqjs/core/gumquickvm.h',
   'gumqjs/quickjs/quickjs.h',
   subdir: 'gumqjs',
 )

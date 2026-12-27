@@ -9,11 +9,11 @@
  *  - 100% plugin-compatible with pure-JS `main.js`: loads identical `services/<name>.js`
  *    via `export async function init(ctx)` with matching `ctx` primitives
  *  - True per-service JSRuntime isolation: hot-reload / delete / quarantine calls
- *    `gum_qjs_vm_close(vm)` to reclaim 100% of timers, globals, closures & D-Bus exports
+ *    `gum_quick_vm_close(vm)` to reclaim 100% of timers, globals, closures & D-Bus exports
  *  - All VMs share the process-wide GDBusConnection under one Bus Name (`/org/gumqjs/Daemon`)
- *  - Native C `ctx.host.readHardwareTemp()` returns a real `GumQjsPromise`, while
+ *  - Native C `ctx.host.readHardwareTemp()` returns a real `GumQuickPromise`, while
  *    `ctx.on`/`ctx.emit` & `ctx.setMetric`/`ctx.getMetrics` bridge across VMs lock-free
- *  - Per-VM `gum_qjs_vm_set_error_handler()` attributes even raw `setInterval` crashes
+ *  - Per-VM `gum_quick_vm_set_error_handler()` attributes even raw `setInterval` crashes
  *    and quarantines flapping VMs; `Process.exit()` only exits that single VM
  *
  * Build standalone (after `meson install`):
@@ -29,7 +29,7 @@
  *       --services-dir examples/08_modular_daemon/services
  */
 
-#include <gumqjs.h>
+#include <gumquick.h>
 #include <glib/gstdio.h>
 #include <glib-unix.h>
 
@@ -177,7 +177,7 @@ struct _EventSub {
     gint ref_count;
     ServiceEntry *svc;
     gchar *topic;
-    GumQjsCallback *cb;
+    GumQuickCallback *cb;
     gboolean active;
 };
 
@@ -190,7 +190,7 @@ struct _ServiceEntry {
     gchar *last_error;
     gchar *pending_detail;
     GPtrArray *exported_paths; /* owned gchar* */
-    GumQjsVm *vm;
+    GumQuickVm *vm;
     ServiceStatus status;
     gint revision;
     gint fault_count;
@@ -348,7 +348,7 @@ static EventSub *event_sub_ref(EventSub *sub) {
 
 static void event_sub_unref(EventSub *sub) {
     if (g_atomic_int_dec_and_test(&sub->ref_count)) {
-        g_clear_pointer(&sub->cb, gum_qjs_callback_unref);
+        g_clear_pointer(&sub->cb, gum_quick_callback_unref);
         g_free(sub->topic);
         g_free(sub);
     }
@@ -430,7 +430,7 @@ static void close_service_vm(ServiceEntry *svc, gboolean run_exit_hooks) {
     detach_service_subs(svc);
     g_ptr_array_set_size(svc->exported_paths, 0);
     if (svc->vm != NULL) {
-        GumQjsVm *vm = svc->vm;
+        GumQuickVm *vm = svc->vm;
         svc->vm = NULL;
         if (run_exit_hooks && svc->status == SVC_RUNNING) {
             /* Await async `exit(ctx)` with a bounded timeout before closing the VM. */
@@ -440,7 +440,7 @@ static void close_service_vm(ServiceEntry *svc, gboolean run_exit_hooks) {
             attach_timeout_on_ctx(app->ctx, EXIT_HOOK_TIMEOUT_MS,
                                   on_exit_hook_timeout, exit_wait_ref(wait),
                                   (GDestroyNotify)exit_wait_unref, &timeout_id);
-            gum_qjs_vm_call_async(vm, "__daemonExit", NULL,
+            gum_quick_vm_call_async(vm, "__daemonExit", NULL,
                                   on_vm_exit_hook_done, exit_wait_ref(wait),
                                   (GDestroyNotify)exit_wait_unref);
             while (!wait->done)
@@ -449,7 +449,7 @@ static void close_service_vm(ServiceEntry *svc, gboolean run_exit_hooks) {
             exit_wait_unref(wait);
         }
         /* Full 4-phase teardown: unexports D-Bus objects, cancels timers & frees JSRuntime. */
-        gum_qjs_vm_close(vm);
+        gum_quick_vm_close(vm);
     }
 }
 
@@ -488,7 +488,7 @@ static void schedule_quarantine(ServiceEntry *svc, gboolean as_failed,
     if (svc->quarantine_src_id != 0)
         return;
 
-    /* Defer gum_qjs_vm_close() to next loop tick so we never close a VM inside its own frame. */
+    /* Defer gum_quick_vm_close() to next loop tick so we never close a VM inside its own frame. */
     GSource *src = g_idle_source_new();
     g_source_set_callback(src, do_quarantine_idle, service_entry_ref(svc),
                           (GDestroyNotify)service_entry_unref);
@@ -518,16 +518,16 @@ static void record_service_fault(ServiceEntry *svc, const gchar *source,
         schedule_quarantine(svc, FALSE, reason);
 }
 
-static void on_service_log(GumQjsLogLevel level, const gchar *text, gpointer ud) {
+static void on_service_log(GumQuickLogLevel level, const gchar *text, gpointer ud) {
     ServiceEntry *svc = ud;
     if (!svc->app->serve_mode)
         return;
-    FILE *out = (level >= GUM_QJS_LOG_WARNING) ? stderr : stdout;
+    FILE *out = (level >= GUM_QUICK_LOG_WARNING) ? stderr : stdout;
     fprintf(out, "[%s] %s\n", svc->name, text);
     fflush(out);
 }
 
-static void on_service_error(const GumQjsErrorInfo *info, gpointer ud) {
+static void on_service_error(const GumQuickErrorInfo *info, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *msg = (info->message != NULL && info->message[0] != '\0')
         ? info->message : "unhandled JS error";
@@ -547,7 +547,7 @@ static gboolean on_exit_sweep(gpointer ud) {
         if (svc->vm == NULL || svc->quarantine_src_id != 0)
             continue;
         gboolean has_exited = FALSE;
-        gint code = gum_qjs_vm_get_exit_code(svc->vm, &has_exited);
+        gint code = gum_quick_vm_get_exit_code(svc->vm, &has_exited);
         if (has_exited) {
             gchar *msg = g_strdup_printf("Process.exit(%d)", code);
             close_service_vm(svc, FALSE);
@@ -564,18 +564,18 @@ static gboolean on_exit_sweep(gpointer ud) {
 
 /* ── Native C control interface injected into every JS VM (`HostCtl`) ───── */
 
-static JSValue host_ctl_register_meta(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_register_meta(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     DaemonApp *app = svc->app;
     const gchar *mod_name = NULL;
     gint max_faults = 0;
-    if (!gum_qjs_call_parse_args(call, "si", &mod_name, &max_faults))
+    if (!gum_quick_call_parse_args(call, "si", &mod_name, &max_faults))
         return JS_EXCEPTION;
 
     if (mod_name != NULL && mod_name[0] != '\0' && g_strcmp0(mod_name, svc->name) != 0) {
         ServiceEntry *conflict = g_hash_table_lookup(app->by_name, mod_name);
         if (conflict != NULL && conflict != svc)
-            return gum_qjs_call_throw(call, "duplicate service name '%s'", mod_name);
+            return gum_quick_call_throw(call, "duplicate service name '%s'", mod_name);
         g_hash_table_steal(app->by_name, svc->name);
         g_free(svc->name);
         svc->name = g_strdup(mod_name);
@@ -586,18 +586,18 @@ static JSValue host_ctl_register_meta(GumQjsCall *call, gpointer ud) {
     return JS_UNDEFINED;
 }
 
-static JSValue host_ctl_register_path(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_register_path(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *path = NULL;
-    if (!gum_qjs_call_parse_args(call, "s", &path))
+    if (!gum_quick_call_parse_args(call, "s", &path))
         return JS_EXCEPTION;
     if (!g_variant_is_object_path(path))
-        return gum_qjs_call_throw(call, "invalid D-Bus path '%s'", path);
+        return gum_quick_call_throw(call, "invalid D-Bus path '%s'", path);
     g_ptr_array_add(svc->exported_paths, g_strdup(path));
     return JS_UNDEFINED;
 }
 
-static JSValue host_ctl_mark_ready(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_mark_ready(GumQuickCall *call, gpointer ud) {
     (void)call;
     ServiceEntry *svc = ud;
     if (svc->status == SVC_STARTING && svc->quarantine_src_id == 0) {
@@ -613,38 +613,38 @@ static JSValue host_ctl_mark_ready(GumQjsCall *call, gpointer ud) {
     return JS_UNDEFINED;
 }
 
-static JSValue host_ctl_mark_failed(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_mark_failed(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *msg = NULL;
-    if (!gum_qjs_call_parse_args(call, "s", &msg))
+    if (!gum_quick_call_parse_args(call, "s", &msg))
         return JS_EXCEPTION;
     record_service_fault(svc, "init", msg);
     return JS_UNDEFINED;
 }
 
-static JSValue host_ctl_report_fault(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_report_fault(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *source = NULL;
     const gchar *msg = NULL;
-    if (!gum_qjs_call_parse_args(call, "ss", &source, &msg))
+    if (!gum_quick_call_parse_args(call, "ss", &source, &msg))
         return JS_EXCEPTION;
     record_service_fault(svc, source, msg);
     return JS_UNDEFINED;
 }
 
-static JSValue host_ctl_set_metric(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_set_metric(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *key = NULL;
     GVariant *val = NULL;
-    if (!gum_qjs_call_parse_args(call, "sG", &key, &val))
+    if (!gum_quick_call_parse_args(call, "sG", &key, &val))
         return JS_EXCEPTION;
 
-    GVariant *owned = gum_qjs_call_steal_variant(call, val);
+    GVariant *owned = gum_quick_call_steal_variant(call, val);
     g_hash_table_replace(svc->app->metrics, g_strdup(key), owned);
     return JS_UNDEFINED;
 }
 
-static JSValue host_ctl_get_metrics(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_get_metrics(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     GVariantDict dict;
     g_variant_dict_init(&dict, NULL);
@@ -655,32 +655,32 @@ static JSValue host_ctl_get_metrics(GumQjsCall *call, gpointer ud) {
     while (g_hash_table_iter_next(&iter, &k, &v))
         g_variant_dict_insert_value(&dict, (const gchar *)k, (GVariant *)v);
 
-    return gum_qjs_variant_take_to_js(call->ctx, g_variant_dict_end(&dict));
+    return gum_quick_variant_take_to_js(call->ctx, g_variant_dict_end(&dict));
 }
 
-static JSValue host_ctl_on(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_on(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *topic = NULL;
     JSValue fn = JS_UNDEFINED;
-    if (!gum_qjs_call_parse_args(call, "sF", &topic, &fn))
+    if (!gum_quick_call_parse_args(call, "sF", &topic, &fn))
         return JS_EXCEPTION;
 
     EventSub *sub = g_new0(EventSub, 1);
     sub->ref_count = 1;
     sub->svc = svc;
     sub->topic = g_strdup(topic);
-    sub->cb = gum_qjs_call_dup_callback(call, fn);
+    sub->cb = gum_quick_call_dup_callback(call, fn);
     sub->active = TRUE;
     g_ptr_array_add(svc->app->subs, sub);
     return JS_UNDEFINED;
 }
 
-static JSValue host_ctl_emit(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_emit(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     DaemonApp *app = svc->app;
     const gchar *topic = NULL;
     GVariant *payload = NULL;
-    if (!gum_qjs_call_parse_args(call, "s|G?", &topic, &payload))
+    if (!gum_quick_call_parse_args(call, "s|G?", &topic, &payload))
         return JS_EXCEPTION;
 
     GPtrArray *targets = g_ptr_array_new_with_free_func((GDestroyNotify)event_sub_unref);
@@ -692,10 +692,10 @@ static JSValue host_ctl_emit(GumQjsCall *call, gpointer ud) {
 
     for (guint i = 0; i < targets->len; i++) {
         EventSub *sub = g_ptr_array_index(targets, i);
-        if (!sub->active || !gum_qjs_callback_is_valid(sub->cb))
+        if (!sub->active || !gum_quick_callback_is_valid(sub->cb))
             continue;
         GError *cb_err = NULL;
-        GVariant *res = gum_qjs_callback_call(sub->cb, payload, &cb_err);
+        GVariant *res = gum_quick_callback_call(sub->cb, payload, &cb_err);
         g_clear_pointer(&res, g_variant_unref);
         if (cb_err != NULL) {
             record_service_fault(sub->svc, "event", cb_err->message);
@@ -709,12 +709,12 @@ static JSValue host_ctl_emit(GumQjsCall *call, gpointer ud) {
 
 typedef struct {
     DaemonApp *app;
-    GumQjsPromise *promise;
+    GumQuickPromise *promise;
 } TempReadReq;
 
 static void temp_read_req_free(gpointer ud) {
     TempReadReq *req = ud;
-    g_clear_pointer(&req->promise, gum_qjs_promise_unref);
+    g_clear_pointer(&req->promise, gum_quick_promise_unref);
     g_free(req);
 }
 
@@ -729,14 +729,14 @@ static gboolean finish_temp_read(gpointer ud) {
         else if (g_strcmp0(p, "powersave") == 0)
             temp_c = 36.0;
     }
-    gum_qjs_promise_resolve(req->promise, g_variant_new_double(temp_c));
+    gum_quick_promise_resolve(req->promise, g_variant_new_double(temp_c));
     return G_SOURCE_REMOVE;
 }
 
-static JSValue host_ctl_read_hardware_temp(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_read_hardware_temp(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
-    GumQjsPromise *promise = NULL;
-    JSValue js_promise = gum_qjs_call_new_promise(call, &promise);
+    GumQuickPromise *promise = NULL;
+    JSValue js_promise = gum_quick_call_new_promise(call, &promise);
     if (JS_IsException(js_promise))
         return JS_EXCEPTION;
 
@@ -748,10 +748,10 @@ static JSValue host_ctl_read_hardware_temp(GumQjsCall *call, gpointer ud) {
     return js_promise;
 }
 
-static JSValue host_ctl_log(GumQjsCall *call, gpointer ud) {
+static JSValue host_ctl_log(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *msg = NULL;
-    if (!gum_qjs_call_parse_args(call, "s", &msg))
+    if (!gum_quick_call_parse_args(call, "s", &msg))
         return JS_EXCEPTION;
     if (svc->app->serve_mode) {
         printf("[%s] %s\n", svc->name, msg);
@@ -760,7 +760,7 @@ static JSValue host_ctl_log(GumQjsCall *call, gpointer ud) {
     return JS_UNDEFINED;
 }
 
-static const GumQjsFuncDef k_host_ctl[] = {
+static const GumQuickFuncDef k_host_ctl[] = {
     { "_registerMeta",    host_ctl_register_meta,      2 },
     { "_registerPath",    host_ctl_register_path,      1 },
     { "_markReady",       host_ctl_mark_ready,         0 },
@@ -804,23 +804,23 @@ static gboolean start_service(ServiceEntry *svc, const gchar *new_hash,
     }
 
     /* Bind every sub-service VM onto the host's single GMainLoop (0 extra threads, 0 locks). */
-    svc->vm = gum_qjs_vm_new_for_loop(app->loop, &err);
+    svc->vm = gum_quick_vm_new_for_loop(app->loop, &err);
     if (svc->vm == NULL)
         goto fail;
 
-    gum_qjs_vm_set_log_handler(svc->vm, on_service_log, svc, NULL);
-    gum_qjs_vm_set_error_handler(svc->vm, on_service_error, svc, NULL);
-    gum_qjs_vm_register_module(svc->vm, "HostCtl", k_host_ctl, svc, NULL);
-    gum_qjs_vm_set_global(svc->vm, "HostCtl.basePath",
+    gum_quick_vm_set_log_handler(svc->vm, on_service_log, svc, NULL);
+    gum_quick_vm_set_error_handler(svc->vm, on_service_error, svc, NULL);
+    gum_quick_vm_register_module(svc->vm, "HostCtl", k_host_ctl, svc, NULL);
+    gum_quick_vm_set_global(svc->vm, "HostCtl.basePath",
                           g_variant_new_string(BASE_PATH), NULL);
-    gum_qjs_vm_set_global(svc->vm, "HostCtl.file",
+    gum_quick_vm_set_global(svc->vm, "HostCtl.file",
                           g_variant_new_string(svc->file_path), NULL);
-    gum_qjs_vm_set_global(svc->vm, "HostCtl.busType",
+    gum_quick_vm_set_global(svc->vm, "HostCtl.busType",
                           g_variant_new_string(app->bus_type == G_BUS_TYPE_SYSTEM
                                                ? "system" : "session"),
                           NULL);
 
-    if (!gum_qjs_vm_exec(svc->vm, k_plugin_bootstrap_js, "<plugin-bootstrap>", &err))
+    if (!gum_quick_vm_exec(svc->vm, k_plugin_bootstrap_js, "<plugin-bootstrap>", &err))
         goto fail;
 
     return TRUE;
@@ -1622,7 +1622,7 @@ int main(int argc, char **argv) {
     g_dbus_node_info_unref(node);
     g_assert_no_error(err);
 
-    /* 2. Load initial services (1 isolated GumQjsVm per .js file on our single GMainLoop) */
+    /* 2. Load initial services (1 isolated GumQuickVm per .js file on our single GMainLoop) */
     reconcile_directory(&app);
     g_assert_true(wait_for_initial_services(&app));
     app.daemon_ready = TRUE;

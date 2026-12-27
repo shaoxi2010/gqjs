@@ -38,7 +38,7 @@ def generate_runtime(
         if s.suffix == ".js"
     ]
 
-    with OutputFile(output_dir / "gumqjs-runtime.h") as out:
+    with OutputFile(output_dir / "gumquick-runtime.h") as out:
         out.write(
             """\
 typedef struct _GumQuickRuntimeModule GumQuickRuntimeModule;
@@ -62,7 +62,7 @@ struct _GumQuickRuntimeModule
         for source in js_sources:
             stem = source.path.stem
             bytecode = (priv_dir / f"{stem}.qjs").read_bytes()
-            ident = f"gumqjs_{identifier(stem)}_bytecode"
+            ident = f"gumquick_{identifier(stem)}_bytecode"
 
             out.write(f"\nstatic const guint8 {ident}[{len(bytecode)}] =\n{{")
             write_bytes(bytecode, out)

@@ -13,10 +13,10 @@
 #include <math.h>
 #include <string.h>
 
-#define GUM_QJS_VARIANT_MAX_DEPTH 64
-#define GUM_QJS_MAX_SAFE_INT      ((gint64) 9007199254740991LL)
-#define GUM_QJS_MAX_SAFE_UINT     ((guint64) 9007199254740991ULL)
-#define GUM_QJS_MAX_SAFE_INT_D    9007199254740991.0
+#define GUM_QUICK_VARIANT_MAX_DEPTH 64
+#define GUM_QUICK_MAX_SAFE_INT      ((gint64) 9007199254740991LL)
+#define GUM_QUICK_MAX_SAFE_UINT     ((guint64) 9007199254740991ULL)
+#define GUM_QUICK_MAX_SAFE_INT_D    9007199254740991.0
 
 static gboolean
 variant_validate_utf8_no_nul (const char * s,
@@ -70,7 +70,7 @@ variant_set_js_exception_error (JSContext * ctx,
 }
 
 JSValue
-gum_qjs_variant_to_js (JSContext * ctx,
+gum_quick_variant_to_js (JSContext * ctx,
                        GVariant * value)
 {
   const GVariantType * t;
@@ -85,7 +85,7 @@ gum_qjs_variant_to_js (JSContext * ctx,
     case G_VARIANT_CLASS_VARIANT:
     {
       GVariant * inner = g_variant_get_variant (value);
-      JSValue r = gum_qjs_variant_to_js (ctx, inner);
+      JSValue r = gum_quick_variant_to_js (ctx, inner);
       g_variant_unref (inner);
       return r;
     }
@@ -95,7 +95,7 @@ gum_qjs_variant_to_js (JSContext * ctx,
       JSValue r;
       if (inner == NULL)
         return JS_NULL;
-      r = gum_qjs_variant_to_js (ctx, inner);
+      r = gum_quick_variant_to_js (ctx, inner);
       g_variant_unref (inner);
       return r;
     }
@@ -114,14 +114,14 @@ gum_qjs_variant_to_js (JSContext * ctx,
     case G_VARIANT_CLASS_INT64:
     {
       gint64 v = g_variant_get_int64 (value);
-      if (v >= -GUM_QJS_MAX_SAFE_INT && v <= GUM_QJS_MAX_SAFE_INT)
+      if (v >= -GUM_QUICK_MAX_SAFE_INT && v <= GUM_QUICK_MAX_SAFE_INT)
         return JS_NewInt64 (ctx, v);
       return JS_NewBigInt64 (ctx, v);
     }
     case G_VARIANT_CLASS_UINT64:
     {
       guint64 u = g_variant_get_uint64 (value);
-      if (u <= GUM_QJS_MAX_SAFE_UINT)
+      if (u <= GUM_QUICK_MAX_SAFE_UINT)
         return JS_NewInt64 (ctx, (int64_t) u);
       return JS_NewBigUint64 (ctx, u);
     }
@@ -155,7 +155,7 @@ gum_qjs_variant_to_js (JSContext * ctx,
           GVariant * kv = g_variant_get_child_value (entry, 0);
           GVariant * vv = g_variant_get_child_value (entry, 1);
           const GVariantType * kt = g_variant_get_type (kv);
-          JSValue jv = gum_qjs_variant_to_js (ctx, vv);
+          JSValue jv = gum_quick_variant_to_js (ctx, vv);
 
           if (variant_type_is_string_like (kt))
           {
@@ -186,7 +186,7 @@ gum_qjs_variant_to_js (JSContext * ctx,
       {
         GVariant * c = g_variant_get_child_value (value, i);
         JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i,
-            gum_qjs_variant_to_js (ctx, c), JS_PROP_C_W_E);
+            gum_quick_variant_to_js (ctx, c), JS_PROP_C_W_E);
         g_variant_unref (c);
       }
       return arr;
@@ -197,7 +197,7 @@ gum_qjs_variant_to_js (JSContext * ctx,
 }
 
 JSValue
-gum_qjs_variant_take_to_js (JSContext * ctx,
+gum_quick_variant_take_to_js (JSContext * ctx,
                             GVariant * value)
 {
   JSValue res;
@@ -206,7 +206,7 @@ gum_qjs_variant_take_to_js (JSContext * ctx,
     return JS_NULL;
 
   g_variant_take_ref (value);
-  res = gum_qjs_variant_to_js (ctx, value);
+  res = gum_quick_variant_to_js (ctx, value);
   g_variant_unref (value);
   return res;
 }
@@ -260,7 +260,7 @@ js_to_variant_depth (JSContext * ctx,
                      guint depth,
                      GError ** error)
 {
-  if (depth > GUM_QJS_VARIANT_MAX_DEPTH)
+  if (depth > GUM_QUICK_VARIANT_MAX_DEPTH)
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
         "JS value exceeds maximum nesting depth (possible cycle)");
@@ -285,7 +285,7 @@ js_to_variant_depth (JSContext * ctx,
     {
       if (d >= (double) G_MININT32 && d <= (double) G_MAXINT32)
         return g_variant_ref_sink (g_variant_new_int32 ((gint32) d));
-      if (d >= -GUM_QJS_MAX_SAFE_INT_D && d <= GUM_QJS_MAX_SAFE_INT_D)
+      if (d >= -GUM_QUICK_MAX_SAFE_INT_D && d <= GUM_QUICK_MAX_SAFE_INT_D)
         return g_variant_ref_sink (g_variant_new_int64 ((gint64) d));
     }
     return g_variant_ref_sink (g_variant_new_double (d));
@@ -468,7 +468,7 @@ js_to_variant_depth (JSContext * ctx,
 }
 
 GVariant *
-gum_qjs_js_to_variant (JSContext * ctx,
+gum_quick_js_to_variant (JSContext * ctx,
                        JSValueConst value,
                        GError ** error)
 {
@@ -529,7 +529,7 @@ js_to_variant_typed_depth (JSContext * ctx,
                            guint depth,
                            GError ** error)
 {
-  if (depth > GUM_QJS_VARIANT_MAX_DEPTH)
+  if (depth > GUM_QUICK_VARIANT_MAX_DEPTH)
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
         "JS value exceeds maximum nesting depth (possible cycle)");

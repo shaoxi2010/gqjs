@@ -29,27 +29,27 @@
 
 ### 1.2 Binding 四阶段生命周期与精确顺序
 
-每个内置 Binding 结构体都直接内嵌在 `GumQjsVm`（`gumqjs/core/gumqjsvm.c`）中，**外部宿主通过 `GumQjsBindingDef` 注册的原生类也严格复用完全相同的四阶段协议**：
+每个内置 Binding 结构体都直接内嵌在 `GumQuickVm`（`gumqjs/core/gumquickvm.c`）中，**外部宿主通过 `GumQuickBindingDef` 注册的原生类也严格复用完全相同的四阶段协议**：
 
 | 阶段 | 调用时机 | 是否在 `GumQuickScope` 内 | 核心职责 |
 | :--- | :--- | :---: | :--- |
-| **1. `_init(self, ns, core)`** | `gum_qjs_vm_do_init_context()` | 是 | 分配本 `JSRuntime` 专属 `JSClassID`、创建原型/构造函数、挂接命名空间、初始化容器与 `GumQuickObjectManager` |
-| **2. `_flush(self)`** | `gum_qjs_vm_do_start_unload()`（VM 开始卸载） | 是 | 取消所有进行中的异步 `GCancellable`（`_gum_quick_object_manager_flush`），注销外部事件源（SignalWatcher/FileMonitor/DBus）并**释放全部持有的强引用 `JSValue`** |
-| **3. `_dispose(self)`** | `gum_qjs_vm_do_destroy_context()`（`JS_FreeContext` 之前） | 是 | 兜底清理剩余对 `JSValue` / `JSContext` 的引用（防止跳过 `_flush` 直接销毁上下文时触发 QuickJS GC 断言） |
-| **4. `_finalize(self)`** | `gum_qjs_vm_do_destroy_context()`（`JS_FreeRuntime` 之后） | **否** | 释放纯 C 资源（`GHashTable`、`GPtrArray`、取消注册 `GumMemoryVfs` 等）；**严禁再访问 `JSContext`/`JSValue`** |
+| **1. `_init(self, ns, core)`** | `gum_quick_vm_do_init_context()` | 是 | 分配本 `JSRuntime` 专属 `JSClassID`、创建原型/构造函数、挂接命名空间、初始化容器与 `GumQuickObjectManager` |
+| **2. `_flush(self)`** | `gum_quick_vm_do_start_unload()`（VM 开始卸载） | 是 | 取消所有进行中的异步 `GCancellable`（`_gum_quick_object_manager_flush`），注销外部事件源（SignalWatcher/FileMonitor/DBus）并**释放全部持有的强引用 `JSValue`** |
+| **3. `_dispose(self)`** | `gum_quick_vm_do_destroy_context()`（`JS_FreeContext` 之前） | 是 | 兜底清理剩余对 `JSValue` / `JSContext` 的引用（防止跳过 `_flush` 直接销毁上下文时触发 QuickJS GC 断言） |
+| **4. `_finalize(self)`** | `gum_quick_vm_do_destroy_context()`（`JS_FreeRuntime` 之后） | **否** | 释放纯 C 资源（`GHashTable`、`GPtrArray`、取消注册 `GumMemoryVfs` 等）；**严禁再访问 `JSContext`/`JSValue`** |
 
-**当前精确初始化顺序**（`gumqjs/core/gumqjsvm.c`，注意依赖关系）：
+**当前精确初始化顺序**（`gumqjs/core/gumquickvm.c`，注意依赖关系）：
 ```text
 Core -> File -> Checksum(+Crypto) -> Stream -> Socket(依赖 Stream)
      -> Database(HAVE_SQLITE) -> Glib(Process/Signal/System/Path/Encoding+Base64/KeyFile/Xml)
      -> Fs(独立顶层 Fs + Fs.Dir) -> FileMonitor(挂 Fs.watch，依赖 Fs)
-     -> Subprocess -> DBus -> [外部宿主 GumQjsBindingDef]
+     -> Subprocess -> DBus -> [外部宿主 GumQuickBindingDef]
 ```
 `_flush` / `_dispose` / `_finalize` 按相反顺序执行，确保依赖方先于被依赖方清理。
 
 ---
 
-### 1.3 宏体系与统一参数解析器（`_gum_quick_args_parse` / `gum_qjs_call_parse_args`）
+### 1.3 宏体系与统一参数解析器（`_gum_quick_args_parse` / `gum_quick_call_parse_args`）
 
 #### 1.3.1 内部声明与定义宏（`gumqjs/core/gumquickmacros.h`）
 
@@ -59,7 +59,7 @@ Core -> File -> Checksum(+Crypto) -> Stream -> Socket(依赖 Stream)
 - `GUMJS_DEFINE_FINALIZER(fn)` / `GUMJS_DEFINE_GC_MARKER(fn)`：从 `JS_GetRuntimeOpaque(rt)` 取出 `core`；
 - `GUMJS_DEFINE_CALL_HANDLER(fn)`：用于可调用类对象（如宿主构造器类）。
 
-外部宿主通过 `GumQjsCall` 调用 `gum_qjs_call_parse_args(call, fmt, ...)`，底层直接复用 `_gum_quick_args_parse_va()`，与内置 Binding **100% 共享同一份格式语法与自动内存回收逻辑**。
+外部宿主通过 `GumQuickCall` 调用 `gum_quick_call_parse_args(call, fmt, ...)`，底层直接复用 `_gum_quick_args_parse_va()`，与内置 Binding **100% 共享同一份格式语法与自动内存回收逻辑**。
 
 #### 1.3.2 全格式符速查（`gumqjs/core/gumquickvalue.c`）
 
@@ -79,7 +79,7 @@ Core -> File -> Checksum(+Crypto) -> Stream -> Socket(依赖 Stream)
 | `A` / `A?` | `JSValue *` | `Array` | 借用 |
 | `V` / `V?` | `JSValue *` | 对象或字符串 | 借用 |
 | `v` | `JSValue *` | 任意 `JSValue` | 借用 |
-| `F` / `F?` | `JSValue *` | 严格 `Function`（`?` 允许 `null`） | 借用（异步保存须 `JS_DupValue` 或 `gum_qjs_call_dup_callback`） |
+| `F` / `F?` | `JSValue *` | 严格 `Function`（`?` 允许 `null`） | 借用（异步保存须 `JS_DupValue` 或 `gum_quick_call_dup_callback`） |
 | `F{a,b?}` | 多个 `JSValue *` | 从回调配置对象提取命名函数属性（`?` 表示可选，缺省返回 `JS_NULL`） | 自动追踪释放临时属性值 |
 | `\|` | *(分隔符)* | 之后参数全部可选；遇到 `undefined` 即刻停止解析后续参数 | — |
 
@@ -90,7 +90,7 @@ Core -> File -> Checksum(+Crypto) -> Stream -> Socket(依赖 Stream)
 #### 1.4.1 动态 `JSClassID` 与单层子类注册
 由于项目支持多 `JSRuntime` 隔离（含多线程每线程独立 VM），**严禁**将 `JSClassID` 定义为全局静态变量，必须存放在 Binding 结构体中：
 - 内部 Binding：`_gum_quick_create_class(ctx, &def, core, &self->cls, &proto)` / `_gum_quick_create_subclass(...)`
-- 外部宿主 `GumQjsBindingDef`：`gum_qjs_vm_create_class(vm, &def, &cls, &proto)` / `gum_qjs_vm_create_subclass(...)` + `gum_qjs_vm_define_funcs(vm, proto, ...)` + `gum_qjs_vm_new_constructor(...)`
+- 外部宿主 `GumQuickBindingDef`：`gum_quick_vm_create_class(vm, &def, &cls, &proto)` / `gum_quick_vm_create_subclass(...)` + `gum_quick_vm_define_funcs(vm, proto, ...)` + `gum_quick_vm_new_constructor(...)`
 - **注意**：`JS_SetClassProto` 已接管 `proto` 所有权，因此 `out_proto` 是**借用引用**，切勿对其调用 `JS_FreeValue`。
 
 #### 1.4.2 两种 C 对象所有权模式
@@ -120,9 +120,9 @@ _gum_quick_module_operation_schedule (op);
 
 #### 1.4.4 新增一个内置 Binding 的端到端 Checklist
 
-1. 在 `bindings/<domain>/` 创建 `gumquick<name>.h/.c`，定义结构体与四阶段钩子（或若为应用专属扩展，直接通过公开 `GumQjsBindingDef` 注册，无需改动引擎源码）；
+1. 在 `bindings/<domain>/` 创建 `gumquick<name>.h/.c`，定义结构体与四阶段钩子（或若为应用专属扩展，直接通过公开 `GumQuickBindingDef` 注册，无需改动引擎源码）；
 2. 将源文件加入 `meson.build` 对应分组；
-3. 在 `gumqjs/core/gumqjsvm.c` 的 `GumQjsVm` 结构体、`do_init_context`、`do_start_unload`、`do_destroy_context` 与 `has_pending_activity` 接入四阶段钩子；
+3. 在 `gumqjs/core/gumquickvm.c` 的 `GumQuickVm` 结构体、`do_init_context`、`do_start_unload`、`do_destroy_context` 与 `has_pending_activity` 接入四阶段钩子；
 4. 若有异步原语或迭代器扩展，在 `gumqjs/runtime/core.js` 添加封装；
 5. 在 `tests/engine/` 添加端到端测试并加入 `meson.build`。
 
@@ -136,8 +136,8 @@ _gum_quick_module_operation_schedule (op);
 - **关键实现**：
   - **定时器与单次操作取消**：`GumQuickScheduledCallback` 封装 `g_idle_source_new`/`g_timeout_source_new`（支持 `keep_alive` 控制，供 `AbortSignal.timeout` 按需保活），统一在 `_gum_quick_scope_perform_pending_io()` attach 到 `js_context`；`_createCancellable`/`_cancelCancellable` 将 JS `AbortSignal` 级联映射到底层 `GCancellable`。
   - **类型化日志/错误通道**：`console.*` 与 `error-handler.js` 直调 `_emitLog` / `_emitError`，零 JSON 序列化；`error-handler.js` 定制 V8 兼容的 `Error.prepareStackTrace`（格式化 quickjs-ng `CallSite[]` 堆栈与行列号）。
-  - **共享 `GVariant <-> JS` 引擎（`gumquickvariant.{h,c}`）**：公开 `gum_qjs_variant[_take]_to_js`（64 位超安全整数自动保真为 `BigInt`）与动态 `gum_qjs_js_to_variant`（64 层循环引用保护、严格 `BigInt` 十进制范围校验、`maybe` 保真容器内 `null`、`ArrayBuffer`/`TypedArray`/`DataView`、拒绝已分离缓冲区与含 `\0` 字典键），同时提供内部类型化 `_gum_quick_js_to_variant_typed` 专供 D-Bus（严格校验 `o`/`g`/`s`、拒绝嵌入式 `\0`、支持 `a{is}`/`a{xs}`/`a{ts}` 等非字符串键字典与对齐动态规则的嵌套 `v`）。
-  - **独立 ESM / Shebang / 字节码加载器（`gumquickesm.{h,c}`）**：`_gum_qjs_strip_shebang()` 将首行 `#!` 等长替换为 `//` 保持行号；模块规范化器优先查虚拟 `es_assets`，未命中时按相对/绝对路径在磁盘查找（自动补全 `.js`/`.mjs` 与目录 `index.js`/`index.mjs` 并经 `realpath` 去重确保 ESM 单例），同时注入 `import.meta.url` 与 `import.meta.dirname`；内置运行时经 `gum_es_program_load_runtime()` 同步加载。
+  - **共享 `GVariant <-> JS` 引擎（`gumquickvariant.{h,c}`）**：公开 `gum_quick_variant[_take]_to_js`（64 位超安全整数自动保真为 `BigInt`）与动态 `gum_quick_js_to_variant`（64 层循环引用保护、严格 `BigInt` 十进制范围校验、`maybe` 保真容器内 `null`、`ArrayBuffer`/`TypedArray`/`DataView`、拒绝已分离缓冲区与含 `\0` 字典键），同时提供内部类型化 `_gum_quick_js_to_variant_typed` 专供 D-Bus（严格校验 `o`/`g`/`s`、拒绝嵌入式 `\0`、支持 `a{is}`/`a{xs}`/`a{ts}` 等非字符串键字典与对齐动态规则的嵌套 `v`）。
+  - **独立 ESM / Shebang / 字节码加载器（`gumquickesm.{h,c}`）**：`_gum_quick_strip_shebang()` 将首行 `#!` 等长替换为 `//` 保持行号；模块规范化器优先查虚拟 `es_assets`，未命中时按相对/绝对路径在磁盘查找（自动补全 `.js`/`.mjs` 与目录 `index.js`/`index.mjs` 并经 `realpath` 去重确保 ESM 单例），同时注入 `import.meta.url` 与 `import.meta.dirname`；内置运行时经 `gum_es_program_load_runtime()` 同步加载。
   - **预编译运行时扩展（`gumqjs/runtime/`）**：包含 `core.js`（异步 `promisify` 包装、`sleep(ms, opts?)` 与延迟缓存的 `Process.getStdin`/`getStdout`/`getStderr`）、`abort.js`（零 DOM 依赖 `AbortController`/`AbortSignal`）、`cli.js`（`Cli.parse`/`Cli.formatHelp`）、`console.js` 与 `error-handler.js`。
 
 ### 2.2 `Process` / `System` / `Path` / 编解码（`bindings/glib/` 按功能域分文件）
@@ -189,17 +189,17 @@ _gum_quick_module_operation_schedule (op);
 
 ### 2.12 `DBus` 与 `DBusConnection`（`bindings/dbus/gumquickdbus.{h,c}` + `core.js`）
 
-- **挂接点**：`globalThis.DBus`、`globalThis.DBusConnection`。纯基于 `GDBusConnection`：单例连接查重复用；`call`/`ownName`/`subscribeSignal`/`exportObject`/`emitSignal` 入口前置校验总线名/对象路径/接口名/成员名，避免非法参数触发 `g_return_if_fail` 挂起；`subscribeSignal`/`ownName`/`exportObject` 均纳入 `has_pending_activity` 并在 `_flush` 清理；导出方法支持 `async`/`Promise` 异步回复；所有 GVariant 编组直接复用共享的 `gum_qjs_variant_to_js` 与 `_gum_quick_js_to_variant_typed`（消除重复实现）。
+- **挂接点**：`globalThis.DBus`、`globalThis.DBusConnection`。纯基于 `GDBusConnection`：单例连接查重复用；`call`/`ownName`/`subscribeSignal`/`exportObject`/`emitSignal` 入口前置校验总线名/对象路径/接口名/成员名，避免非法参数触发 `g_return_if_fail` 挂起；`subscribeSignal`/`ownName`/`exportObject` 均纳入 `has_pending_activity` 并在 `_flush` 清理；导出方法支持 `async`/`Promise` 异步回复；所有 GVariant 编组直接复用共享的 `gum_quick_variant_to_js` 与 `_gum_quick_js_to_variant_typed`（消除重复实现）。
 
 ### 2.13 `SqliteDatabase`、`SqliteStatement` 与 `GumMemoryVfs`（`bindings/storage/`）
 
 - **挂接点**：`HAVE_SQLITE` 条件编译，暴露 `SqliteDatabase`。每 VM 注册独立互斥锁保护的 `GumMemoryVfs` 支持 `openInline()`/`dump()`，全同步参数绑定与列元数据读取。
 
-### 2.14 宿主统一绑定桥（`gumqjs/core/gumqjsvm.{h,c}`）
+### 2.14 宿主统一绑定桥（`gumqjs/core/gumquickvm.{h,c}`）
 
-- **挂接点**：按 VM 实例动态注册函数表（`GumQjsFuncDef`）与四阶段原生类绑定（`GumQjsBindingDef`）。
+- **挂接点**：按 VM 实例动态注册函数表（`GumQuickFuncDef`）与四阶段原生类绑定（`GumQuickBindingDef`）。
 - **实现**：
-  - 所有宿主函数通过单一 `gum_qjs_vm_trampoline` 构造 `GumQjsCall` 并复用 `_gum_quick_args_parse_va()`；
-  - `gum_qjs_vm_create_class`/`create_subclass`/`define_funcs`/`new_constructor`（独立 `host_ctor_class` 强制 `new` 调用）/`gum_qjs_call_new_instance`（按 `new.target.prototype` 分配实例以支持 ES6 `class Sub extends HostClass`）/`unwrap` 让外部类与内置 Binding 在行为和内存安全上完全一致；
-  - 另提供 `gum_qjs_vm_set_args`、`gum_qjs_vm_set_script_path`、`gum_qjs_vm_get_exit_code` 将脚本参数与宿主安全退出码透传给宿主；
+  - 所有宿主函数通过单一 `gum_quick_vm_trampoline` 构造 `GumQuickCall` 并复用 `_gum_quick_args_parse_va()`；
+  - `gum_quick_vm_create_class`/`create_subclass`/`define_funcs`/`new_constructor`（独立 `host_ctor_class` 强制 `new` 调用）/`gum_quick_call_new_instance`（按 `new.target.prototype` 分配实例以支持 ES6 `class Sub extends HostClass`）/`unwrap` 让外部类与内置 Binding 在行为和内存安全上完全一致；
+  - 另提供 `gum_quick_vm_set_args`、`gum_quick_vm_set_script_path`、`gum_quick_vm_get_exit_code` 将脚本参数与宿主安全退出码透传给宿主；
   - 所有跨线程操作依据 `owner_thread`（非后台模式）或 `js_thread`（后台模式）自动路由到 VM 绑定的 `GMainContext`，确保严格单线程亲和。

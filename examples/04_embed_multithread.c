@@ -1,21 +1,21 @@
 /*
  * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
  *
- * Example 04: Multi-thread parallel GumQjsVm workers & thread-safe cross-thread calls
+ * Example 04: Multi-thread parallel GumQuickVm workers & thread-safe cross-thread calls
  *
  * Highlights libgumqjs's explicit event-loop & thread-ownership model:
- *  - Each worker OS thread binds its own private-context VM via gum_qjs_vm_new()
+ *  - Each worker OS thread binds its own private-context VM via gum_quick_vm_new()
  *    (zero contention on g_main_context_default(), zero global lock)
- *  - Main-thread setup -> worker-thread handoff via gum_qjs_vm_bind_current_thread()
- *  - Cross-thread gum_qjs_vm_call_va(), gum_qjs_vm_call_async(), and external
- *    GumQjsPromise settlement route automatically onto each VM's bound owner thread
- *  - Clean remote shutdown via gum_qjs_vm_quit()
+ *  - Main-thread setup -> worker-thread handoff via gum_quick_vm_bind_current_thread()
+ *  - Cross-thread gum_quick_vm_call_va(), gum_quick_vm_call_async(), and external
+ *    GumQuickPromise settlement route automatically onto each VM's bound owner thread
+ *  - Clean remote shutdown via gum_quick_vm_quit()
  *
  * Build standalone (after `meson install`):
  *   gcc examples/04_embed_multithread.c $(pkg-config --cflags --libs gumqjs) -o embed_multithread
  */
 
-#include <gumqjs.h>
+#include <gumquick.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -34,21 +34,21 @@ static guint64 get_current_tid(void) {
 
 typedef struct {
     int id;
-    GumQjsVm *vm;
+    GumQuickVm *vm;
     GThread *caller_thread;
     guint64 worker_tid;
     GMutex mutex;
     GCond cond;
     gboolean ready;
-    GumQjsPromise *pending_job;
+    GumQuickPromise *pending_job;
     gboolean async_done;
     gchar *async_reply;
 } WorkerSlot;
 
-static JSValue worker_await_host_job(GumQjsCall *call, gpointer ud) {
+static JSValue worker_await_host_job(GumQuickCall *call, gpointer ud) {
     WorkerSlot *slot = ud;
-    GumQjsPromise *p = NULL;
-    JSValue ret = gum_qjs_call_new_promise(call, &p);
+    GumQuickPromise *p = NULL;
+    JSValue ret = gum_quick_call_new_promise(call, &p);
     if (JS_IsException(ret))
         return JS_EXCEPTION;
 
@@ -64,19 +64,19 @@ static gpointer worker_thread_main(gpointer ud) {
 
     /* Worker 0 was created on main thread (handoff demo); Worker 1 creates locally. */
     if (slot->vm != NULL) {
-        gum_qjs_vm_bind_current_thread(slot->vm);
+        gum_quick_vm_bind_current_thread(slot->vm);
     } else {
         GError *err = NULL;
-        slot->vm = gum_qjs_vm_new(&err);
+        slot->vm = gum_quick_vm_new(&err);
         g_assert_no_error(err);
     }
-    g_assert_true(gum_qjs_vm_is_owner_thread(slot->vm));
+    g_assert_true(gum_quick_vm_is_owner_thread(slot->vm));
 
     GError *err = NULL;
-    gum_qjs_vm_register_func(slot->vm, "awaitHostData", worker_await_host_job,
+    gum_quick_vm_register_func(slot->vm, "awaitHostData", worker_await_host_job,
                              0, slot, NULL);
 
-    g_assert_true(gum_qjs_vm_exec(slot->vm,
+    g_assert_true(gum_quick_vm_exec(slot->vm,
         "globalThis.compute = x => ({ tid: String(Process.getTid()), sq: x * x });\n"
         "globalThis.asyncPipeline = async tag => {\n"
         "  const payload = await awaitHostData();\n"
@@ -91,9 +91,9 @@ static gpointer worker_thread_main(gpointer ud) {
     g_cond_signal(&slot->cond);
     g_mutex_unlock(&slot->mutex);
 
-    /* Drive this worker's private event loop until coordinator calls gum_qjs_vm_quit() */
-    gum_qjs_vm_run(slot->vm, FALSE);
-    gum_qjs_vm_close(slot->vm);
+    /* Drive this worker's private event loop until coordinator calls gum_quick_vm_quit() */
+    gum_quick_vm_run(slot->vm, FALSE);
+    gum_quick_vm_close(slot->vm);
     return NULL;
 }
 
@@ -121,7 +121,7 @@ int main(void) {
     }
 
     /* Worker 0 demonstrates creating VM on main thread, then handing off to worker */
-    slots[0].vm = gum_qjs_vm_new(&err);
+    slots[0].vm = gum_quick_vm_new(&err);
     g_assert_no_error(err);
 
     for (int i = 0; i < N_WORKERS; i++) {
@@ -141,7 +141,7 @@ int main(void) {
 
     /* Cross-thread sync calls & async Promise settlement from coordinator thread */
     for (int i = 0; i < N_WORKERS; i++) {
-        GVariant *res = gum_qjs_vm_call_va(slots[i].vm, "compute", &err, "(i)", i + 5);
+        GVariant *res = gum_quick_vm_call_va(slots[i].vm, "compute", &err, "(i)", i + 5);
         g_assert_no_error(err);
         const gchar *tid_str = NULL;
         gint sq = 0;
@@ -155,19 +155,19 @@ int main(void) {
 
         char tag[32];
         snprintf(tag, sizeof(tag), "job%d", i);
-        gum_qjs_vm_call_async(slots[i].vm, "asyncPipeline", g_variant_new("(s)", tag),
+        gum_quick_vm_call_async(slots[i].vm, "asyncPipeline", g_variant_new("(s)", tag),
                               on_pipeline_ready, &slots[i], NULL);
 
         g_mutex_lock(&slots[i].mutex);
         while (slots[i].pending_job == NULL)
             g_cond_wait(&slots[i].cond, &slots[i].mutex);
-        GumQjsPromise *p = slots[i].pending_job;
+        GumQuickPromise *p = slots[i].pending_job;
         slots[i].pending_job = NULL;
         g_mutex_unlock(&slots[i].mutex);
 
         /* Settle worker VM's Promise safely from main thread */
-        gum_qjs_promise_resolve(p, g_variant_new_string("FROM_MAIN"));
-        gum_qjs_promise_unref(p);
+        gum_quick_promise_resolve(p, g_variant_new_string("FROM_MAIN"));
+        gum_quick_promise_unref(p);
     }
 
     /* Pump main thread's default context to receive async completion callbacks */
@@ -180,7 +180,7 @@ int main(void) {
                  i, slots[i].worker_tid);
         g_assert_cmpstr(slots[i].async_reply, ==, expected);
 
-        gum_qjs_vm_quit(slots[i].vm);
+        gum_quick_vm_quit(slots[i].vm);
         g_thread_join(threads[i]);
         g_free(slots[i].async_reply);
         g_cond_clear(&slots[i].cond);

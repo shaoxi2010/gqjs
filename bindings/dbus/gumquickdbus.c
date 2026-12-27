@@ -411,12 +411,12 @@ unpack_dbus_tuple (JSContext * ctx,
     if (n == 1)
     {
       GVariant * c = g_variant_get_child_value (v, 0);
-      JSValue r = gum_qjs_variant_to_js (ctx, c);
+      JSValue r = gum_quick_variant_to_js (ctx, c);
       g_variant_unref (c);
       return r;
     }
   }
-  return gum_qjs_variant_to_js (ctx, v);
+  return gum_quick_variant_to_js (ctx, v);
 }
 
 /* ---- DBus._get ---- */
@@ -1130,7 +1130,7 @@ on_dbus_method_call (GDBusConnection * conn,
   for (gsize i = 0; i < n_args; i++)
   {
     GVariant * c = g_variant_get_child_value (params, i);
-    argv[i] = gum_qjs_variant_to_js (ctx, c);
+    argv[i] = gum_quick_variant_to_js (ctx, c);
     g_variant_unref (c);
   }
 
@@ -1349,7 +1349,7 @@ on_dbus_set_property (GDBusConnection * conn,
   }
   if (JS_IsFunction (ctx, setter))
   {
-    JSValue arg = gum_qjs_variant_to_js (ctx, value);
+    JSValue arg = gum_quick_variant_to_js (ctx, value);
     JSValue ret = JS_Call (ctx, setter, cont, 1, &arg);
     JS_FreeValue (ctx, arg);
     if (JS_IsException (ret))

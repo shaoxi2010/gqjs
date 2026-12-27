@@ -1,0 +1,308 @@
+/*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ *
+ * GumQJS / gqjs — standalone QuickJS-NG + GLib/GIO scripting runtime
+ * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
+ */
+
+#ifndef __GUM_QUICK_VM_H__
+#define __GUM_QUICK_VM_H__
+
+#include <gio/gio.h>
+#include <quickjs.h>
+
+#include "gumdefs.h"
+
+G_BEGIN_DECLS
+
+#define GUM_TYPE_QUICK_VM (gum_quick_vm_get_type ())
+GUM_API GType gum_quick_vm_get_type (void);
+G_DECLARE_FINAL_TYPE (GumQuickVm, gum_quick_vm, GUM, QUICK_VM, GObject)
+
+typedef struct _GumQuickCall GumQuickCall;
+typedef struct _GumQuickCallback GumQuickCallback;
+typedef struct _GumQuickPromise GumQuickPromise;
+
+typedef enum
+{
+  GUM_QUICK_LOG_DEBUG,
+  GUM_QUICK_LOG_INFO,
+  GUM_QUICK_LOG_WARNING,
+  GUM_QUICK_LOG_ERROR,
+} GumQuickLogLevel;
+
+typedef struct
+{
+  const gchar * message;
+  const gchar * stack;
+  const gchar * file_name;
+  gint line_number;
+  gint column_number;
+} GumQuickErrorInfo;
+
+typedef void (* GumQuickLogHandler) (GumQuickLogLevel level, const gchar * text,
+    gpointer user_data);
+typedef void (* GumQuickErrorHandler) (const GumQuickErrorInfo * info,
+    gpointer user_data);
+
+/*
+ * Unified GumJS-style call context passed to every registered host function.
+ * Shares the exact argument parser (gum_quick_call_parse_args), error throwing,
+ * GVariant conversion, Callback handles, and Promise creation with bindings/.
+ */
+struct _GumQuickCall
+{
+  GumQuickVm * vm;
+  JSContext * ctx;
+  JSValueConst this_val;
+  int argc;
+  JSValueConst * argv;
+
+  gpointer _args;
+};
+
+/*
+ * Unified host function signature for sync, async (via gum_quick_call_new_promise),
+ * and native QuickJS operations. Return JS_EXCEPTION on error.
+ */
+typedef JSValue (* GumQuickFunc) (GumQuickCall * call, gpointer user_data);
+
+/* NULL-terminated module function table. */
+typedef struct
+{
+  const gchar * name;
+  GumQuickFunc func;
+  gint length;
+} GumQuickFuncDef;
+
+/*
+ * Full 4-phase GumJS-compatible native binding protocol (mirrors bindings/).
+ * Allows hosts to register custom native classes/subsystems with constructors,
+ * prototypes, flush cancellation, GC cleanup, and event-loop keepalive.
+ */
+typedef struct
+{
+  const gchar * name;
+  gboolean (* init) (GumQuickVm * vm, JSContext * ctx, JSValue global_obj,
+      gpointer user_data, GError ** error);
+  void (* flush) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
+  void (* dispose) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
+  void (* finalize) (gpointer user_data);
+  gboolean (* has_pending_activity) (gpointer user_data);
+} GumQuickBindingDef;
+
+/* Completion callback for C -> JS async calls. */
+typedef void (* GumQuickAsyncCallReady) (GVariant * result, const GError * error,
+    gpointer user_data);
+
+/* ── Explicit VM & Event-Loop / Thread Binding Constructors ──────────────── */
+
+/*
+ * Create a standalone VM owning its own private GMainContext on the calling
+ * thread (zero background threads). Safe to call independently across N worker
+ * threads without touching g_main_context_default().
+ */
+GUM_API GumQuickVm * gum_quick_vm_new (GError ** error);
+
+/*
+ * Create a VM explicitly bound to an existing non-NULL GMainContext (zero
+ * background threads). Passing NULL fails with GUM_ERROR_INVALID_ARGUMENT so
+ * callers never accidentally collide on g_main_context_default().
+ */
+GUM_API GumQuickVm * gum_quick_vm_new_for_context (GMainContext * js_context,
+    GError ** error);
+
+/* Explicitly bind a VM to the process-global g_main_context_default() (GTK/Qt). */
+GUM_API GumQuickVm * gum_quick_vm_new_for_default_context (GError ** error);
+
+/* Explicitly bind a VM to an existing non-NULL GMainLoop's GMainContext. */
+GUM_API GumQuickVm * gum_quick_vm_new_for_loop (GMainLoop * loop, GError ** error);
+
+/* Create a VM running on its own dedicated background thread ("gum-js-loop"). */
+GUM_API GumQuickVm * gum_quick_vm_new_threaded (GError ** error);
+
+/* Cleanly unload, cancel pending async work/bindings, and release the VM. */
+GUM_API void gum_quick_vm_close (GumQuickVm * self);
+
+/* ── Event-Loop Driving & Thread Ownership ───────────────────────────────── */
+
+GUM_API GMainContext * gum_quick_vm_get_context (GumQuickVm * self);
+GUM_API gboolean gum_quick_vm_is_threaded (GumQuickVm * self);
+GUM_API gboolean gum_quick_vm_is_owner_thread (GumQuickVm * self);
+GUM_API void gum_quick_vm_bind_current_thread (GumQuickVm * self);
+
+GUM_API gboolean gum_quick_vm_has_pending_activity (GumQuickVm * self);
+GUM_API gboolean gum_quick_vm_pump (GumQuickVm * self, gboolean may_block);
+/* Drive the VM loop on the current thread until quit() or (if exit_when_idle) idle. */
+GUM_API void gum_quick_vm_run (GumQuickVm * self, gboolean exit_when_idle);
+/* Thread-safe wakeup to exit gum_quick_vm_run(). */
+GUM_API void gum_quick_vm_quit (GumQuickVm * self);
+
+GUM_API void gum_quick_vm_interrupt (GumQuickVm * self);
+GUM_API void gum_quick_vm_terminate (GumQuickVm * self);
+
+/* Direct typed callbacks for console.* output and async/unhandled JS errors. */
+GUM_API void gum_quick_vm_set_log_handler (GumQuickVm * self,
+    GumQuickLogHandler handler, gpointer user_data, GDestroyNotify destroy);
+GUM_API void gum_quick_vm_set_error_handler (GumQuickVm * self,
+    GumQuickErrorHandler handler, gpointer user_data, GDestroyNotify destroy);
+
+/* ── Script Arguments, Script Path & Host-Safe Exit Code ─────────────────── */
+
+/* Set arguments visible to JS via Process.getArgs() (argc < 0 for NULL-terminated). */
+GUM_API void gum_quick_vm_set_args (GumQuickVm * self, gint argc,
+    const gchar * const * argv);
+/* Set script path visible to JS via Process.getScriptPath() (auto-set by dofile). */
+GUM_API void gum_quick_vm_set_script_path (GumQuickVm * self, const gchar * path);
+/* Query exit code set by Process.exit() / Process.setExitCode() (never calls libc exit). */
+GUM_API gint gum_quick_vm_get_exit_code (GumQuickVm * self,
+    gboolean * out_has_exited);
+
+/* ── Unified Host Function, Module & Binding Registration ────────────────── */
+
+GUM_API void gum_quick_vm_register_func (GumQuickVm * self, const gchar * name,
+    GumQuickFunc func, gint length, gpointer user_data, GDestroyNotify destroy);
+
+/*
+ * Register a NULL-terminated GumQuickFuncDef table onto globalThis[module_name]
+ * (merging into an existing namespace, or onto globalThis if module_name == NULL).
+ * @destroy is invoked once when the VM closes after JSRuntime teardown.
+ */
+GUM_API void gum_quick_vm_register_module (GumQuickVm * self,
+    const gchar * module_name, const GumQuickFuncDef * funcs, gpointer user_data,
+    GDestroyNotify destroy);
+
+/* Register a full 4-phase GumJS-compatible native binding on this VM. */
+GUM_API gboolean gum_quick_vm_register_binding (GumQuickVm * self,
+    const GumQuickBindingDef * def, gpointer user_data, GError ** error);
+
+/*
+ * Per-runtime class/subclass helpers for GumQuickBindingDef authors (mirror bindings/).
+ * @out_proto is a borrowed reference owned by JSRuntime (do not JS_FreeValue).
+ */
+GUM_API void gum_quick_vm_create_class (GumQuickVm * self, const JSClassDef * def,
+    JSClassID * out_class_id, JSValue * out_proto);
+GUM_API void gum_quick_vm_create_subclass (GumQuickVm * self,
+    const JSClassDef * def, JSClassID parent_class, JSValue parent_proto,
+    JSClassID * out_class_id, JSValue * out_proto);
+/* Define GumQuickFuncDef methods onto an arbitrary JS object (e.g. class prototype). */
+GUM_API void gum_quick_vm_define_funcs (GumQuickVm * self, JSValue target,
+    const GumQuickFuncDef * funcs, gpointer user_data, GDestroyNotify destroy);
+/* Create a JS constructor backed by a GumQuickFunc (enforces `new`) and wire it to @proto. */
+GUM_API JSValue gum_quick_vm_new_constructor (GumQuickVm * self, const gchar * name,
+    GumQuickFunc ctor, gint length, JSValue proto, gpointer user_data);
+/* Allocate an instance of @class_id honoring ES6 subclass new.target.prototype. */
+GUM_API JSValue gum_quick_call_new_instance (GumQuickCall * call,
+    JSClassID class_id);
+GUM_API gboolean gum_quick_vm_unwrap (GumQuickVm * self, JSValueConst val,
+    JSClassID class_id, gpointer * out_instance);
+
+/* ── Executing JS, Files & Bytecode ──────────────────────────────────────── */
+
+GUM_API gboolean gum_quick_vm_exec (GumQuickVm * self, const gchar * source,
+    const gchar * filename, GError ** error);
+GUM_API GVariant * gum_quick_vm_eval (GumQuickVm * self, const gchar * source,
+    const gchar * filename, GError ** error);
+GUM_API gboolean gum_quick_vm_dofile (GumQuickVm * self, const gchar * path,
+    GError ** error);
+GUM_API GBytes * gum_quick_vm_compile (GumQuickVm * self, const gchar * source,
+    const gchar * filename, GError ** error);
+GUM_API gboolean gum_quick_vm_load_bytes (GumQuickVm * self, GBytes * bytecode,
+    GError ** error);
+
+/* ── C -> JS Calls & Globals (GVariant-based, thread-safe) ───────────────── */
+
+/*
+ * Call a JS function at @func_path (global name or dotted path, preserving `this`).
+ * @args: NULL (0 args), a GVariant tuple (unpacked positionally), or a single
+ * non-tuple GVariant (1 arg). Floating refs on @args are consumed.
+ */
+GUM_API GVariant * gum_quick_vm_call (GumQuickVm * self, const gchar * func_path,
+    GVariant * args, GError ** error);
+GUM_API GVariant * gum_quick_vm_call_va (GumQuickVm * self, const gchar * func_path,
+    GError ** error, const gchar * format, ...);
+GUM_API void gum_quick_vm_call_async (GumQuickVm * self, const gchar * func_path,
+    GVariant * args, GumQuickAsyncCallReady callback, gpointer user_data,
+    GDestroyNotify destroy);
+
+GUM_API gboolean gum_quick_vm_set_global (GumQuickVm * self, const gchar * path,
+    GVariant * value, GError ** error);
+GUM_API GVariant * gum_quick_vm_get_global (GumQuickVm * self, const gchar * path,
+    GError ** error);
+
+/* ── Unified GumJS Call Primitives (shared grammar with bindings/) ───────── */
+
+/*
+ * Parse JS arguments using the unified GumJS format grammar:
+ *   i (gint*), u (guint*), q/q~ (gint64*), Q/Q~ (guint64*), z (gssize*),
+ *   Z (gsize*), n (gdouble*), t (gboolean*), s/s? (const char**),
+ *   B/B~/B? (GBytes**), G/G? (GVariant**), O/O? (JSValue*), A/A? (JSValue*),
+ *   V/V? (JSValue*), v (JSValue*), F/F?/F{a,b?} (JSValue*), | (optional split).
+ * Parsed strings, GBytes, and GVariants are auto-freed when the call returns.
+ */
+GUM_API gboolean gum_quick_call_parse_args (GumQuickCall * call,
+    const gchar * format, ...);
+GUM_API GBytes * gum_quick_call_steal_bytes (GumQuickCall * call, GBytes * bytes);
+GUM_API GVariant * gum_quick_call_steal_variant (GumQuickCall * call,
+    GVariant * variant);
+
+GUM_API GumQuickCallback * gum_quick_call_dup_callback (GumQuickCall * call,
+    JSValueConst func);
+GUM_API JSValue gum_quick_call_new_promise (GumQuickCall * call,
+    GumQuickPromise ** out_promise);
+
+GUM_API JSValue gum_quick_call_throw (GumQuickCall * call,
+    const gchar * format, ...) G_GNUC_PRINTF (2, 3);
+GUM_API JSValue gum_quick_call_throw_error (GumQuickCall * call, GError ** error);
+
+/* ── Value Conversion Helpers (shared with bindings/dbus & GumQuickVm) ─────── */
+
+/* Borrowed (transfer none) GVariant -> JSValue. */
+GUM_API JSValue gum_quick_variant_to_js (JSContext * ctx, GVariant * value);
+/* Consumes floating or owned GVariant ref -> JSValue. */
+GUM_API JSValue gum_quick_variant_take_to_js (JSContext * ctx, GVariant * value);
+/* Dynamic JSValue -> (transfer full) GVariant (NULL on null/undefined). */
+GUM_API GVariant * gum_quick_js_to_variant (JSContext * ctx, JSValueConst value,
+    GError ** error);
+
+GUM_API JSValue gum_quick_bytes_to_js (JSContext * ctx, GBytes * bytes);
+GUM_API JSValue gum_quick_bytes_take_to_js (JSContext * ctx, GBytes * bytes);
+/* Converts heap string to JS string and g_free()s @str. */
+GUM_API JSValue gum_quick_string_take_to_js (JSContext * ctx, gchar * str);
+
+/* ── Lifecycle-Safe JS Callback Handles ──────────────────────────────────── */
+
+GUM_API GumQuickCallback * gum_quick_callback_ref (GumQuickCallback * self);
+GUM_API void gum_quick_callback_unref (GumQuickCallback * self);
+GUM_API gboolean gum_quick_callback_is_valid (GumQuickCallback * self);
+GUM_API GVariant * gum_quick_callback_call (GumQuickCallback * self,
+    GVariant * args, GError ** error);
+GUM_API GVariant * gum_quick_callback_call_va (GumQuickCallback * self,
+    GError ** error, const gchar * format, ...);
+GUM_API void gum_quick_callback_call_async (GumQuickCallback * self,
+    GVariant * args, GumQuickAsyncCallReady callback, gpointer user_data,
+    GDestroyNotify destroy);
+
+/* ── Thread-Safe Async Host Promises ─────────────────────────────────────── */
+
+GUM_API GumQuickPromise * gum_quick_promise_ref (GumQuickPromise * self);
+GUM_API void gum_quick_promise_unref (GumQuickPromise * self);
+/* Floating ref on @value is consumed; NULL resolves to JS undefined. */
+GUM_API void gum_quick_promise_resolve (GumQuickPromise * self, GVariant * value);
+GUM_API void gum_quick_promise_resolve_bytes (GumQuickPromise * self,
+    GBytes * value);
+GUM_API void gum_quick_promise_reject (GumQuickPromise * self,
+    const GError * error);
+GUM_API void gum_quick_promise_reject_literal (GumQuickPromise * self,
+    const gchar * message);
+
+/* ── Direct QuickJS Context & Scope Access ───────────────────────────────── */
+
+GUM_API JSContext * gum_quick_vm_get_js_context (GumQuickVm * self);
+GUM_API JSRuntime * gum_quick_vm_get_js_runtime (GumQuickVm * self);
+GUM_API gpointer gum_quick_vm_enter_scope (GumQuickVm * self);
+GUM_API void gum_quick_vm_leave_scope (GumQuickVm * self, gpointer scope);
+
+G_END_DECLS
+
+#endif

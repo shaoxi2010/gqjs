@@ -1,13 +1,13 @@
 /*
  * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
  *
- * Library Test Suite 2: Unified GumQjsVm host module registration & arg parsing
+ * Library Test Suite 2: Unified GumQuickVm host module registration & arg parsing
  * (native BigInt, GBytes, GVariant, GError, arity checks), sandbox surface
  * verification, UnixStream (autoClose, empty options & EPIPE), Socket fd
  * introspection (TCP/Unix sun_path), and Process.sdNotify.
  */
 
-#include <gumqjs.h>
+#include <gumquick.h>
 #include <glib/gstdio.h>
 
 #include <arpa/inet.h>
@@ -31,113 +31,113 @@ typedef struct {
     gchar *last_error;
 } InteropState;
 
-static JSValue host_mark_void(GumQjsCall *call, gpointer ud) {
+static JSValue host_mark_void(GumQuickCall *call, gpointer ud) {
     (void)call; (void)ud;
     g_void_api_called = TRUE;
     return JS_UNDEFINED;
 }
 
-static JSValue host_bool_not(GumQjsCall *call, gpointer ud) {
+static JSValue host_bool_not(GumQuickCall *call, gpointer ud) {
     (void)ud;
     gboolean b = FALSE;
-    if (!gum_qjs_call_parse_args(call, "t", &b))
+    if (!gum_quick_call_parse_args(call, "t", &b))
         return JS_EXCEPTION;
     return JS_NewBool(call->ctx, !b);
 }
 
-static JSValue host_int_uint(GumQjsCall *call, gpointer ud) {
+static JSValue host_int_uint(GumQuickCall *call, gpointer ud) {
     (void)ud;
     gint i = 0;
     guint u = 0;
-    if (!gum_qjs_call_parse_args(call, "iu", &i, &u))
+    if (!gum_quick_call_parse_args(call, "iu", &i, &u))
         return JS_EXCEPTION;
     return JS_NewUint32(call->ctx, (guint)(i + (gint)u));
 }
 
-static JSValue host_sum_i64(GumQjsCall *call, gpointer ud) {
+static JSValue host_sum_i64(GumQuickCall *call, gpointer ud) {
     (void)ud;
     gint64 a = 0;
     guint64 b = 0;
-    if (!gum_qjs_call_parse_args(call, "qQ", &a, &b))
+    if (!gum_quick_call_parse_args(call, "qQ", &a, &b))
         return JS_EXCEPTION;
     return JS_NewBigInt64(call->ctx, a + (gint64)b);
 }
 
-static JSValue host_inc_u64(GumQjsCall *call, gpointer ud) {
+static JSValue host_inc_u64(GumQuickCall *call, gpointer ud) {
     (void)ud;
     guint64 u = 0;
-    if (!gum_qjs_call_parse_args(call, "Q", &u))
+    if (!gum_quick_call_parse_args(call, "Q", &u))
         return JS_EXCEPTION;
     return JS_NewBigUint64(call->ctx, u + 1);
 }
 
-static JSValue host_mul_num(GumQjsCall *call, gpointer ud) {
+static JSValue host_mul_num(GumQuickCall *call, gpointer ud) {
     (void)ud;
     gdouble a = 0, b = 0;
-    if (!gum_qjs_call_parse_args(call, "nn", &a, &b))
+    if (!gum_quick_call_parse_args(call, "nn", &a, &b))
         return JS_EXCEPTION;
     return JS_NewFloat64(call->ctx, a * b);
 }
 
-static JSValue host_concat(GumQjsCall *call, gpointer ud) {
+static JSValue host_concat(GumQuickCall *call, gpointer ud) {
     (void)ud;
     const gchar *a = NULL, *b = NULL;
-    if (!gum_qjs_call_parse_args(call, "ss", &a, &b))
+    if (!gum_quick_call_parse_args(call, "ss", &a, &b))
         return JS_EXCEPTION;
-    return gum_qjs_string_take_to_js(call->ctx, g_strdup_printf("%s:%s", a, b));
+    return gum_quick_string_take_to_js(call->ctx, g_strdup_printf("%s:%s", a, b));
 }
 
-static JSValue host_echo_variant(GumQjsCall *call, gpointer ud) {
+static JSValue host_echo_variant(GumQuickCall *call, gpointer ud) {
     (void)ud;
     GVariant *v = NULL;
-    if (!gum_qjs_call_parse_args(call, "G?", &v))
+    if (!gum_quick_call_parse_args(call, "G?", &v))
         return JS_EXCEPTION;
-    return v != NULL ? gum_qjs_variant_to_js(call->ctx, v) : JS_NULL;
+    return v != NULL ? gum_quick_variant_to_js(call->ctx, v) : JS_NULL;
 }
 
-static JSValue host_xor_bytes(GumQjsCall *call, gpointer ud) {
+static JSValue host_xor_bytes(GumQuickCall *call, gpointer ud) {
     (void)ud;
     GBytes *in = NULL;
-    if (!gum_qjs_call_parse_args(call, "B", &in))
+    if (!gum_quick_call_parse_args(call, "B", &in))
         return JS_EXCEPTION;
     gsize len = 0;
     const guint8 *raw = g_bytes_get_data(in, &len);
     guint8 *copy = g_malloc(len > 0 ? len : 1);
     for (gsize i = 0; i < len; i++)
         copy[i] = raw[i] ^ 0xFF;
-    return gum_qjs_bytes_take_to_js(call->ctx, g_bytes_new_take(copy, len));
+    return gum_quick_bytes_take_to_js(call->ctx, g_bytes_new_take(copy, len));
 }
 
-static JSValue host_fail_with(GumQjsCall *call, gpointer ud) {
+static JSValue host_fail_with(GumQuickCall *call, gpointer ud) {
     (void)ud;
     const gchar *msg = NULL;
-    if (!gum_qjs_call_parse_args(call, "s", &msg))
+    if (!gum_quick_call_parse_args(call, "s", &msg))
         return JS_EXCEPTION;
     GError *err = g_error_new(GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
                               "HOST_ERR:%s", msg);
-    return gum_qjs_call_throw_error(call, &err);
+    return gum_quick_call_throw_error(call, &err);
 }
 
-static JSValue host_report_done(GumQjsCall *call, gpointer ud) {
+static JSValue host_report_done(GumQuickCall *call, gpointer ud) {
     InteropState *st = ud;
     const gchar *tag = NULL;
-    if (!gum_qjs_call_parse_args(call, "s", &tag))
+    if (!gum_quick_call_parse_args(call, "s", &tag))
         return JS_EXCEPTION;
     g_free(st->result);
     st->result = g_strdup(tag);
     st->done = TRUE;
-    gum_qjs_vm_quit(call->vm);
+    gum_quick_vm_quit(call->vm);
     return JS_UNDEFINED;
 }
 
-static void on_js_error(const GumQjsErrorInfo *info, gpointer ud) {
+static void on_js_error(const GumQuickErrorInfo *info, gpointer ud) {
     InteropState *st = ud;
     st->error_count++;
     g_free(st->last_error);
     st->last_error = g_strdup(info->stack ? info->stack : info->message);
 }
 
-static const GumQjsFuncDef k_host_ext_funcs[] = {
+static const GumQuickFuncDef k_host_ext_funcs[] = {
     { "markVoid",    host_mark_void,    0 },
     { "boolNot",     host_bool_not,     1 },
     { "intUint",     host_int_uint,     2 },
@@ -207,10 +207,10 @@ int main(void) {
     GMainContext *ctx = g_main_context_new();
     GError *err = NULL;
     InteropState st = { 0 };
-    GumQjsVm *vm = gum_qjs_vm_new_for_context(ctx, &err);
+    GumQuickVm *vm = gum_quick_vm_new_for_context(ctx, &err);
     g_assert_no_error(err);
-    gum_qjs_vm_set_error_handler(vm, on_js_error, &st, NULL);
-    gum_qjs_vm_register_module(vm, "HostExt", k_host_ext_funcs, &st, NULL);
+    gum_quick_vm_set_error_handler(vm, on_js_error, &st, NULL);
+    gum_quick_vm_register_module(vm, "HostExt", k_host_ext_funcs, &st, NULL);
 
     char src[8192];
     snprintf(src, sizeof(src),
@@ -301,10 +301,10 @@ int main(void) {
         tcp_cli, tcp_cli, tcp_cli, tcp_port,
         unix_fd, unix_fd, unix_path);
 
-    g_assert_true(gum_qjs_vm_exec(vm, src, "host_interop.js", &err));
+    g_assert_true(gum_quick_vm_exec(vm, src, "host_interop.js", &err));
     g_assert_no_error(err);
 
-    gum_qjs_vm_run(vm, TRUE);
+    gum_quick_vm_run(vm, TRUE);
     g_assert_true(st.done);
 
     g_assert_cmpstr(st.result, ==, "HOST_INTEROP_ALL_OK");
@@ -325,16 +325,16 @@ int main(void) {
     g_assert_cmpstr(dgram, ==, "READY=1\nSTATUS=gqjs-ok");
 
     /* Verify per-VM module isolation: a second VM must NOT see HostExt */
-    GumQjsVm *vm2 = gum_qjs_vm_new_for_context(ctx, &err);
+    GumQuickVm *vm2 = gum_quick_vm_new_for_context(ctx, &err);
     g_assert_no_error(err);
-    GVariant *iso = gum_qjs_vm_eval(vm2, "typeof HostExt === 'undefined'", "iso.js", &err);
+    GVariant *iso = gum_quick_vm_eval(vm2, "typeof HostExt === 'undefined'", "iso.js", &err);
     g_assert_no_error(err);
     g_assert_nonnull(iso);
     g_assert_true(g_variant_get_boolean(iso));
     g_variant_unref(iso);
-    gum_qjs_vm_close(vm2);
+    gum_quick_vm_close(vm2);
 
-    gum_qjs_vm_close(vm);
+    gum_quick_vm_close(vm);
     g_main_context_unref(ctx);
     g_free(st.result);
     g_free(st.last_error);

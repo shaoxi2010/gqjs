@@ -7,7 +7,7 @@
 
 #include "gumquickglib.h"
 
-#include "gumqjsvm-priv.h"
+#include "gumquickvm-priv.h"
 #include "gumquickmacros.h"
 
 #include <errno.h>
@@ -197,7 +197,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_sd_notify)
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_args)
 {
-  gchar ** argv = _gum_qjs_vm_dup_args (core->vm);
+  gchar ** argv = _gum_quick_vm_dup_args (core->vm);
   JSValue arr = _gum_quick_strv_to_js_array (ctx,
       (const gchar * const *) argv, -1);
   g_strfreev (argv);
@@ -206,7 +206,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_get_args)
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_script_path)
 {
-  gchar * path = _gum_qjs_vm_dup_script_path (core->vm);
+  gchar * path = _gum_quick_vm_dup_script_path (core->vm);
   JSValue res = (path != NULL) ? JS_NewString (ctx, path) : JS_NULL;
   g_free (path);
   return res;
@@ -219,7 +219,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_exit)
 
   if (args->count == 0 || JS_IsUndefined (args->elements[0]))
   {
-    code = gum_qjs_vm_get_exit_code (core->vm, NULL);
+    code = gum_quick_vm_get_exit_code (core->vm, NULL);
   }
   else
   {
@@ -228,7 +228,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_exit)
   }
 
   /* Host-safe exit: never calls libc exit(); stops only this VM cleanly. */
-  _gum_qjs_vm_request_exit (core->vm, code);
+  _gum_quick_vm_request_exit (core->vm, code);
 
   err = JS_NewError (ctx);
   JS_DefinePropertyValueStr (ctx, err, "message",
@@ -243,13 +243,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_set_exit_code)
   gint code;
   if (!_gum_quick_args_parse (args, "i", &code))
     return JS_EXCEPTION;
-  _gum_qjs_vm_set_exit_code (core->vm, code);
+  _gum_quick_vm_set_exit_code (core->vm, code);
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_exit_code)
 {
-  return JS_NewInt32 (ctx, gum_qjs_vm_get_exit_code (core->vm, NULL));
+  return JS_NewInt32 (ctx, gum_quick_vm_get_exit_code (core->vm, NULL));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_is_tty)

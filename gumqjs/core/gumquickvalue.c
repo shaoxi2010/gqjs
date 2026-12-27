@@ -519,7 +519,7 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
         }
         else
         {
-          variant = gum_qjs_js_to_variant (ctx, arg, &err);
+          variant = gum_quick_js_to_variant (ctx, arg, &err);
           if (err != NULL)
           {
             _gum_quick_throw_error (ctx, &err);

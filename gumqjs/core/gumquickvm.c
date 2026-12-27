@@ -5,9 +5,9 @@
  * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
  */
 
-#include "gumqjsvm.h"
+#include "gumquickvm.h"
 
-#include "gumqjsvm-priv.h"
+#include "gumquickvm-priv.h"
 #include "gumquickchecksum.h"
 #include "gumquickcore.h"
 #include "gumquickdbus.h"
@@ -35,11 +35,11 @@ gum_error_quark (void)
   return g_quark_from_static_string ("gum-error-quark");
 }
 
-typedef struct _GumQjsUserDataBox GumQjsUserDataBox;
-typedef struct _GumQjsHostEntry GumQjsHostEntry;
-typedef struct _GumQjsBindingEntry GumQjsBindingEntry;
-typedef struct _GumQjsAsyncCallBox GumQjsAsyncCallBox;
-typedef struct _GumQjsAsyncCallDispatch GumQjsAsyncCallDispatch;
+typedef struct _GumQuickUserDataBox GumQuickUserDataBox;
+typedef struct _GumQuickHostEntry GumQuickHostEntry;
+typedef struct _GumQuickBindingEntry GumQuickBindingEntry;
+typedef struct _GumQuickAsyncCallBox GumQuickAsyncCallBox;
+typedef struct _GumQuickAsyncCallDispatch GumQuickAsyncCallDispatch;
 typedef struct _GumLogHandlerBox GumLogHandlerBox;
 typedef struct _GumErrorHandlerBox GumErrorHandlerBox;
 typedef struct _GumLogDispatch GumLogDispatch;
@@ -58,7 +58,7 @@ enum
 struct _GumLogHandlerBox
 {
   gint ref_count;
-  GumQjsLogHandler handler;
+  GumQuickLogHandler handler;
   gpointer data;
   GDestroyNotify destroy;
 };
@@ -66,21 +66,21 @@ struct _GumLogHandlerBox
 struct _GumErrorHandlerBox
 {
   gint ref_count;
-  GumQjsErrorHandler handler;
+  GumQuickErrorHandler handler;
   gpointer data;
   GDestroyNotify destroy;
 };
 
 struct _GumLogDispatch
 {
-  GumQjsVm * vm;
-  GumQjsLogLevel level;
+  GumQuickVm * vm;
+  GumQuickLogLevel level;
   gchar * text;
 };
 
 struct _GumErrorDispatch
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   gchar * message;
   gchar * stack;
   gchar * file_name;
@@ -88,7 +88,7 @@ struct _GumErrorDispatch
   gint column_number;
 };
 
-struct _GumQjsVm
+struct _GumQuickVm
 {
   GObject parent;
 
@@ -125,7 +125,7 @@ struct _GumQjsVm
   gint unloaded;                  /* atomic: JS context destroyed */
   gint closing;                   /* atomic: teardown started */
   gint closed;                    /* atomic: teardown complete */
-  gint quit_requested;            /* atomic flag for gum_qjs_vm_run / quit */
+  gint quit_requested;            /* atomic flag for gum_quick_vm_run / quit */
   gint interrupt_state;           /* atomic: low 2 bits = kind, bit 2 = executing */
 
   GMutex unload_mutex;
@@ -156,37 +156,37 @@ struct _GumQjsVm
   JSClassID host_ctor_class;
 };
 
-struct _GumQjsUserDataBox
+struct _GumQuickUserDataBox
 {
   gpointer data;
   GDestroyNotify destroy;
 };
 
-struct _GumQjsHostEntry
+struct _GumQuickHostEntry
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   gchar * name;
-  GumQjsFunc func;
+  GumQuickFunc func;
   gint length;
   gpointer user_data;
 };
 
-struct _GumQjsBindingEntry
+struct _GumQuickBindingEntry
 {
-  GumQjsBindingDef def;
+  GumQuickBindingDef def;
   gpointer user_data;
   gboolean flushed;
   gboolean disposed;
 };
 
-struct _GumQjsCallback
+struct _GumQuickCallback
 {
   gint ref_count;
   GWeakRef vm_ref;
   JSValue func;
 };
 
-struct _GumQjsPromise
+struct _GumQuickPromise
 {
   gint ref_count;
   GWeakRef vm_ref;
@@ -194,67 +194,67 @@ struct _GumQjsPromise
   JSValue reject_fn;
 };
 
-struct _GumQjsAsyncCallBox
+struct _GumQuickAsyncCallBox
 {
   GWeakRef vm_ref;
   GMainContext * reply_context;
   gboolean dispatch_reply_async;
-  GumQjsAsyncCallReady callback;
+  GumQuickAsyncCallReady callback;
   gpointer user_data;
   GDestroyNotify destroy;
 };
 
-struct _GumQjsAsyncCallDispatch
+struct _GumQuickAsyncCallDispatch
 {
-  GumQjsAsyncCallReady callback;
+  GumQuickAsyncCallReady callback;
   GVariant * result;
   GError * error;
   gpointer user_data;
   GDestroyNotify destroy;
 };
 
-G_DEFINE_TYPE (GumQjsVm, gum_qjs_vm, G_TYPE_OBJECT)
+G_DEFINE_TYPE (GumQuickVm, gum_quick_vm, G_TYPE_OBJECT)
 
-static void gum_qjs_vm_dispose (GObject * object);
-static void gum_qjs_vm_finalize (GObject * object);
-static void gum_qjs_vm_flush_host_state (GumQjsVm * self);
-static void gum_qjs_vm_dispose_host_bindings (GumQjsVm * self);
-static void gum_qjs_vm_destroy_js_context (GumQjsVm * self);
-static void gum_qjs_vm_do_start_unload (GumQjsVm * self, gpointer unused);
-static void gum_qjs_vm_try_unload (GumQjsVm * self);
-static void gum_qjs_vm_close_internal (GumQjsVm * self);
-static void gum_qjs_vm_emit_log (GumQjsLogLevel level, const gchar * text,
+static void gum_quick_vm_dispose (GObject * object);
+static void gum_quick_vm_finalize (GObject * object);
+static void gum_quick_vm_flush_host_state (GumQuickVm * self);
+static void gum_quick_vm_dispose_host_bindings (GumQuickVm * self);
+static void gum_quick_vm_destroy_js_context (GumQuickVm * self);
+static void gum_quick_vm_do_start_unload (GumQuickVm * self, gpointer unused);
+static void gum_quick_vm_try_unload (GumQuickVm * self);
+static void gum_quick_vm_close_internal (GumQuickVm * self);
+static void gum_quick_vm_emit_log (GumQuickLogLevel level, const gchar * text,
     gpointer user_data);
-static void gum_qjs_vm_emit_error (const GumQjsErrorInfo * info,
+static void gum_quick_vm_emit_error (const GumQuickErrorInfo * info,
     gpointer user_data);
-static int gum_qjs_vm_interrupt_handler (JSRuntime * runtime, void * opaque);
+static int gum_quick_vm_interrupt_handler (JSRuntime * runtime, void * opaque);
 
-static void gum_qjs_user_data_box_free (GumQjsUserDataBox * box);
-static void gum_qjs_host_entry_free (GumQjsHostEntry * entry);
-static void gum_qjs_binding_entry_free (GumQjsBindingEntry * entry);
+static void gum_quick_user_data_box_free (GumQuickUserDataBox * box);
+static void gum_quick_host_entry_free (GumQuickHostEntry * entry);
+static void gum_quick_binding_entry_free (GumQuickBindingEntry * entry);
 
-static void gum_qjs_async_call_box_finalize (JSRuntime * rt, JSValue val);
-static const JSClassDef gum_qjs_async_call_box_def =
+static void gum_quick_async_call_box_finalize (JSRuntime * rt, JSValue val);
+static const JSClassDef gum_quick_async_call_box_def =
 {
-  .class_name = "GumQjsAsyncCallBox",
-  .finalizer = gum_qjs_async_call_box_finalize,
+  .class_name = "GumQuickAsyncCallBox",
+  .finalizer = gum_quick_async_call_box_finalize,
 };
 
-static void gum_qjs_host_entry_finalize (JSRuntime * rt, JSValue val);
-static const JSClassDef gum_qjs_host_entry_box_def =
+static void gum_quick_host_entry_finalize (JSRuntime * rt, JSValue val);
+static const JSClassDef gum_quick_host_entry_box_def =
 {
-  .class_name = "GumQjsHostEntryBox",
-  .finalizer = gum_qjs_host_entry_finalize,
+  .class_name = "GumQuickHostEntryBox",
+  .finalizer = gum_quick_host_entry_finalize,
 };
 
-static JSValue gum_qjs_vm_host_ctor_call (JSContext * ctx,
+static JSValue gum_quick_vm_host_ctor_call (JSContext * ctx,
     JSValueConst func_obj, JSValueConst this_val, int argc,
     JSValueConst * argv, int flags);
-static const JSClassDef gum_qjs_host_ctor_def =
+static const JSClassDef gum_quick_host_ctor_def =
 {
-  .class_name = "GumQjsHostCtor",
-  .finalizer = gum_qjs_host_entry_finalize,
-  .call = gum_qjs_vm_host_ctor_call,
+  .class_name = "GumQuickHostCtor",
+  .finalizer = gum_quick_host_entry_finalize,
+  .call = gum_quick_vm_host_ctor_call,
 };
 
 typedef struct
@@ -263,15 +263,15 @@ typedef struct
   JSValue reject_fn;
 } GumAbandonedPromiseEntry;
 
-static void gum_qjs_drain_deferred_op (GumQjsVm * vm, gpointer data);
+static void gum_quick_drain_deferred_op (GumQuickVm * vm, gpointer data);
 
 /* ── Thread-affinity & cross-thread dispatch onto VM's bound GMainContext ── */
 
-typedef void (* GumVmOpFunc) (GumQjsVm * vm, gpointer data);
+typedef void (* GumVmOpFunc) (GumQuickVm * vm, gpointer data);
 
 typedef struct
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   GMainContext * js_ctx;
   GumVmOpFunc func;
   gpointer data;
@@ -281,7 +281,7 @@ typedef struct
 typedef struct
 {
   gint ref_count;
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   GMainContext * js_ctx;
   GSource * source;
   GumVmOpFunc func;
@@ -294,16 +294,16 @@ typedef struct
 
 typedef struct
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   GMainContext * js_context;
   GMainLoop * js_loop;
 } GumBgLoopStartData;
 
 static gpointer
-gum_qjs_vm_run_bg_loop (gpointer user_data)
+gum_quick_vm_run_bg_loop (gpointer user_data)
 {
   GumBgLoopStartData * d = user_data;
-  GumQjsVm * self = d->vm;
+  GumQuickVm * self = d->vm;
   GMainContext * ctx = d->js_context;
   GMainLoop * loop = d->js_loop;
 
@@ -323,14 +323,14 @@ gum_qjs_vm_run_bg_loop (gpointer user_data)
 }
 
 static gboolean
-gum_qjs_vm_quit_bg_loop (GMainLoop * loop)
+gum_quick_vm_quit_bg_loop (GMainLoop * loop)
 {
   g_main_loop_quit (loop);
   return G_SOURCE_REMOVE;
 }
 
 static void
-gum_qjs_vm_start_bg_thread (GumQjsVm * self)
+gum_quick_vm_start_bg_thread (GumQuickVm * self)
 {
   if (!self->threaded || g_atomic_pointer_get (&self->js_thread) != NULL)
     return;
@@ -344,13 +344,13 @@ gum_qjs_vm_start_bg_thread (GumQjsVm * self)
     d->js_context = g_main_context_ref (self->js_context);
     d->js_loop = g_main_loop_ref (self->js_loop);
     g_atomic_pointer_set (&self->js_thread,
-        g_thread_new ("gum-js-loop", gum_qjs_vm_run_bg_loop, d));
+        g_thread_new ("gum-js-loop", gum_quick_vm_run_bg_loop, d));
   }
   g_mutex_unlock (&self->thread_mutex);
 }
 
 static void
-gum_qjs_vm_stop_bg_thread (GumQjsVm * self)
+gum_quick_vm_stop_bg_thread (GumQuickVm * self)
 {
   GThread * js_thread;
   GMainLoop * loop;
@@ -376,7 +376,7 @@ gum_qjs_vm_stop_bg_thread (GumQjsVm * self)
   {
     GSource * src = g_idle_source_new ();
     g_source_set_priority (src, G_PRIORITY_LOW);
-    g_source_set_callback (src, (GSourceFunc) gum_qjs_vm_quit_bg_loop,
+    g_source_set_callback (src, (GSourceFunc) gum_quick_vm_quit_bg_loop,
         g_main_loop_ref (loop), (GDestroyNotify) g_main_loop_unref);
     g_source_attach (src, self->js_context);
     g_source_unref (src);
@@ -388,7 +388,7 @@ gum_qjs_vm_stop_bg_thread (GumQjsVm * self)
 }
 
 static gboolean
-gum_qjs_vm_is_live (GumQjsVm * self)
+gum_quick_vm_is_live (GumQuickVm * self)
 {
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
     return FALSE;
@@ -399,7 +399,7 @@ gum_qjs_vm_is_live (GumQjsVm * self)
 }
 
 static gboolean
-gum_qjs_vm_is_on_js_thread (GumQjsVm * self)
+gum_quick_vm_is_on_js_thread (GumQuickVm * self)
 {
   if (g_atomic_int_get (&self->closed))
     return FALSE;
@@ -414,15 +414,15 @@ gum_qjs_vm_is_on_js_thread (GumQjsVm * self)
 }
 
 static gboolean
-gum_qjs_vm_is_live_in_scope (GumQjsVm * self)
+gum_quick_vm_is_live_in_scope (GumQuickVm * self)
 {
-  if (!gum_qjs_vm_is_live (self) || !gum_qjs_vm_is_on_js_thread (self))
+  if (!gum_quick_vm_is_live (self) || !gum_quick_vm_is_on_js_thread (self))
     return FALSE;
   return self->core.current_scope != NULL && self->ctx != NULL;
 }
 
 static gboolean
-gum_qjs_vm_run_async_job (GumVmAsyncJob * job)
+gum_quick_vm_run_async_job (GumVmAsyncJob * job)
 {
   g_main_context_push_thread_default (job->js_ctx);
   job->func (job->vm, job->data);
@@ -432,7 +432,7 @@ gum_qjs_vm_run_async_job (GumVmAsyncJob * job)
 }
 
 static void
-gum_qjs_vm_async_job_free (GumVmAsyncJob * job)
+gum_quick_vm_async_job_free (GumVmAsyncJob * job)
 {
   if (job->destroy != NULL)
     job->destroy (job->data);
@@ -442,7 +442,7 @@ gum_qjs_vm_async_job_free (GumVmAsyncJob * job)
 }
 
 static void
-gum_qjs_vm_post_job_ex (GumQjsVm * self,
+gum_quick_vm_post_job_ex (GumQuickVm * self,
                         GumVmOpFunc func,
                         gpointer data,
                         GDestroyNotify destroy,
@@ -470,8 +470,8 @@ gum_qjs_vm_post_job_ex (GumQjsVm * self,
   job->destroy = destroy;
 
   src = g_idle_source_new ();
-  g_source_set_callback (src, (GSourceFunc) gum_qjs_vm_run_async_job, job,
-      (GDestroyNotify) gum_qjs_vm_async_job_free);
+  g_source_set_callback (src, (GSourceFunc) gum_quick_vm_run_async_job, job,
+      (GDestroyNotify) gum_quick_vm_async_job_free);
   g_source_attach (src, js_ctx);
   g_mutex_unlock (&self->state_mutex);
 
@@ -479,20 +479,20 @@ gum_qjs_vm_post_job_ex (GumQjsVm * self,
   g_main_context_wakeup (self->js_context);
 
   if (self->threaded && (allow_during_closing || !g_atomic_int_get (&self->closing)))
-    gum_qjs_vm_start_bg_thread (self);
+    gum_quick_vm_start_bg_thread (self);
 }
 
 static void
-gum_qjs_vm_post_job (GumQjsVm * self,
+gum_quick_vm_post_job (GumQuickVm * self,
                      GumVmOpFunc func,
                      gpointer data,
                      GDestroyNotify destroy)
 {
-  gum_qjs_vm_post_job_ex (self, func, data, destroy, FALSE);
+  gum_quick_vm_post_job_ex (self, func, data, destroy, FALSE);
 }
 
 static void
-gum_qjs_vm_sync_job_unref (GumVmSyncJob * job)
+gum_quick_vm_sync_job_unref (GumVmSyncJob * job)
 {
   if (!g_atomic_int_dec_and_test (&job->ref_count))
     return;
@@ -504,7 +504,7 @@ gum_qjs_vm_sync_job_unref (GumVmSyncJob * job)
 }
 
 static void
-gum_qjs_vm_sync_job_source_destroy (GumVmSyncJob * job)
+gum_quick_vm_sync_job_source_destroy (GumVmSyncJob * job)
 {
   g_mutex_lock (&job->vm->state_mutex);
   if (job->source != NULL)
@@ -522,11 +522,11 @@ gum_qjs_vm_sync_job_source_destroy (GumVmSyncJob * job)
     g_cond_signal (&job->cond);
   }
   g_mutex_unlock (&job->mutex);
-  gum_qjs_vm_sync_job_unref (job);
+  gum_quick_vm_sync_job_unref (job);
 }
 
 static gboolean
-gum_qjs_vm_run_sync_job (GumVmSyncJob * job)
+gum_quick_vm_run_sync_job (GumVmSyncJob * job)
 {
   g_main_context_push_thread_default (job->js_ctx);
   job->func (job->vm, job->data);
@@ -542,7 +542,7 @@ gum_qjs_vm_run_sync_job (GumVmSyncJob * job)
 }
 
 static gboolean
-gum_qjs_vm_run_sync (GumQjsVm * self,
+gum_quick_vm_run_sync (GumQuickVm * self,
                      GumVmOpFunc func,
                      gpointer data)
 {
@@ -556,7 +556,7 @@ gum_qjs_vm_run_sync (GumQjsVm * self,
 
   js_ctx = g_main_context_ref (self->js_context);
 
-  if (gum_qjs_vm_is_on_js_thread (self))
+  if (gum_quick_vm_is_on_js_thread (self))
   {
     g_main_context_push_thread_default (js_ctx);
     func (self, data);
@@ -585,8 +585,8 @@ gum_qjs_vm_run_sync (GumQjsVm * self,
 
   src = g_idle_source_new ();
   job->source = src;
-  g_source_set_callback (src, (GSourceFunc) gum_qjs_vm_run_sync_job, job,
-      (GDestroyNotify) gum_qjs_vm_sync_job_source_destroy);
+  g_source_set_callback (src, (GSourceFunc) gum_quick_vm_run_sync_job, job,
+      (GDestroyNotify) gum_quick_vm_sync_job_source_destroy);
   g_ptr_array_add (self->pending_sync_sources, g_source_ref (src));
   g_source_attach (src, js_ctx);
   g_mutex_unlock (&self->state_mutex);
@@ -595,7 +595,7 @@ gum_qjs_vm_run_sync (GumQjsVm * self,
   g_main_context_wakeup (self->js_context);
 
   if (self->threaded && !g_atomic_int_get (&self->closing))
-    gum_qjs_vm_start_bg_thread (self);
+    gum_quick_vm_start_bg_thread (self);
 
   g_mutex_lock (&job->mutex);
   while (!job->done)
@@ -603,14 +603,14 @@ gum_qjs_vm_run_sync (GumQjsVm * self,
   executed = job->executed;
   g_mutex_unlock (&job->mutex);
 
-  gum_qjs_vm_sync_job_unref (job);
+  gum_quick_vm_sync_job_unref (job);
   return executed;
 }
 
 /* ── Internal exception formatting & path traversal ──────────────────────── */
 
 static void
-gum_qjs_set_error_from_exception (JSContext * ctx,
+gum_quick_set_error_from_exception (JSContext * ctx,
                                   JSValueConst exception,
                                   GError ** error)
 {
@@ -654,7 +654,7 @@ gum_qjs_set_error_from_exception (JSContext * ctx,
 }
 
 static gboolean
-gum_qjs_resolve_path (JSContext * ctx,
+gum_quick_resolve_path (JSContext * ctx,
                       const gchar * path,
                       JSValue * out_parent,
                       JSValue * out_value,
@@ -705,7 +705,7 @@ gum_qjs_resolve_path (JSContext * ctx,
     if (JS_IsException (next))
     {
       JSValue exc = JS_GetException (ctx);
-      gum_qjs_set_error_from_exception (ctx, exc, error);
+      gum_quick_set_error_from_exception (ctx, exc, error);
       JS_FreeValue (ctx, exc);
       JS_FreeValue (ctx, parent);
       JS_FreeValue (ctx, cur);
@@ -733,7 +733,7 @@ gum_qjs_resolve_path (JSContext * ctx,
 }
 
 static JSValue *
-gum_qjs_unpack_call_args (JSContext * ctx,
+gum_quick_unpack_call_args (JSContext * ctx,
                           GVariant * args,
                           int * out_argc)
 {
@@ -750,7 +750,7 @@ gum_qjs_unpack_call_args (JSContext * ctx,
     for (gsize i = 0; i < n; i++)
     {
       GVariant * child = g_variant_get_child_value (args, i);
-      argv[i] = gum_qjs_variant_to_js (ctx, child);
+      argv[i] = gum_quick_variant_to_js (ctx, child);
       g_variant_unref (child);
     }
     *out_argc = (int) n;
@@ -758,13 +758,13 @@ gum_qjs_unpack_call_args (JSContext * ctx,
   }
 
   JSValue * argv = g_new (JSValue, 1);
-  argv[0] = gum_qjs_variant_to_js (ctx, args);
+  argv[0] = gum_quick_variant_to_js (ctx, args);
   *out_argc = 1;
   return argv;
 }
 
 static void
-gum_qjs_free_call_args (JSContext * ctx,
+gum_quick_free_call_args (JSContext * ctx,
                         JSValue * argv,
                         int argc)
 {
@@ -773,19 +773,19 @@ gum_qjs_free_call_args (JSContext * ctx,
   g_free (argv);
 }
 
-/* ── GumQjsVm GObject lifecycle ──────────────────────────────────────────── */
+/* ── GumQuickVm GObject lifecycle ──────────────────────────────────────────── */
 
 static void
-gum_qjs_vm_class_init (GumQjsVmClass * klass)
+gum_quick_vm_class_init (GumQuickVmClass * klass)
 {
   GObjectClass * object_class = G_OBJECT_CLASS (klass);
 
-  object_class->dispose = gum_qjs_vm_dispose;
-  object_class->finalize = gum_qjs_vm_finalize;
+  object_class->dispose = gum_quick_vm_dispose;
+  object_class->finalize = gum_quick_vm_finalize;
 }
 
 static void
-gum_qjs_vm_init (GumQjsVm * self)
+gum_quick_vm_init (GumQuickVm * self)
 {
   g_mutex_init (&self->thread_mutex);
   g_rec_mutex_init (&self->scope_mutex);
@@ -795,9 +795,9 @@ gum_qjs_vm_init (GumQjsVm * self)
   g_mutex_init (&self->process_mutex);
   g_mutex_init (&self->state_mutex);
   self->user_data_boxes = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) gum_qjs_user_data_box_free);
+      (GDestroyNotify) gum_quick_user_data_box_free);
   self->bindings = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) gum_qjs_binding_entry_free);
+      (GDestroyNotify) gum_quick_binding_entry_free);
   self->callbacks = g_hash_table_new (NULL, NULL);
   self->promises = g_hash_table_new (NULL, NULL);
   self->deferred_free_vals = g_array_new (FALSE, FALSE, sizeof (JSValue));
@@ -844,9 +844,9 @@ gum_error_handler_box_unref (GumErrorHandlerBox * box)
 }
 
 static gboolean
-gum_qjs_vm_do_emit_log (GumLogDispatch * d)
+gum_quick_vm_do_emit_log (GumLogDispatch * d)
 {
-  GumQjsVm * self = d->vm;
+  GumQuickVm * self = d->vm;
   GumLogHandlerBox * box;
 
   g_mutex_lock (&self->handler_mutex);
@@ -862,7 +862,7 @@ gum_qjs_vm_do_emit_log (GumLogDispatch * d)
 }
 
 static void
-gum_qjs_log_dispatch_free (GumLogDispatch * d)
+gum_quick_log_dispatch_free (GumLogDispatch * d)
 {
   g_free (d->text);
   g_object_unref (d->vm);
@@ -870,11 +870,11 @@ gum_qjs_log_dispatch_free (GumLogDispatch * d)
 }
 
 static void
-gum_qjs_vm_emit_log (GumQjsLogLevel level,
+gum_quick_vm_emit_log (GumQuickLogLevel level,
                      const gchar * text,
                      gpointer user_data)
 {
-  GumQjsVm * self = user_data;
+  GumQuickVm * self = user_data;
 
   if (!self->threaded)
   {
@@ -906,17 +906,17 @@ gum_qjs_vm_emit_log (GumQjsLogLevel level,
   d->text = g_strdup (text);
 
   GSource * source = g_idle_source_new ();
-  g_source_set_callback (source, (GSourceFunc) gum_qjs_vm_do_emit_log,
-      d, (GDestroyNotify) gum_qjs_log_dispatch_free);
+  g_source_set_callback (source, (GSourceFunc) gum_quick_vm_do_emit_log,
+      d, (GDestroyNotify) gum_quick_log_dispatch_free);
   g_source_attach (source, target_ctx);
   g_source_unref (source);
   g_main_context_unref (target_ctx);
 }
 
 static gboolean
-gum_qjs_vm_do_emit_error (GumErrorDispatch * d)
+gum_quick_vm_do_emit_error (GumErrorDispatch * d)
 {
-  GumQjsVm * self = d->vm;
+  GumQuickVm * self = d->vm;
   GumErrorHandlerBox * box;
 
   g_mutex_lock (&self->handler_mutex);
@@ -925,7 +925,7 @@ gum_qjs_vm_do_emit_error (GumErrorDispatch * d)
 
   if (box != NULL)
   {
-    GumQjsErrorInfo info = {
+    GumQuickErrorInfo info = {
       .message = d->message,
       .stack = d->stack,
       .file_name = d->file_name,
@@ -939,7 +939,7 @@ gum_qjs_vm_do_emit_error (GumErrorDispatch * d)
 }
 
 static void
-gum_qjs_error_dispatch_free (GumErrorDispatch * d)
+gum_quick_error_dispatch_free (GumErrorDispatch * d)
 {
   g_free (d->message);
   g_free (d->stack);
@@ -949,10 +949,10 @@ gum_qjs_error_dispatch_free (GumErrorDispatch * d)
 }
 
 static void
-gum_qjs_vm_emit_error (const GumQjsErrorInfo * info,
+gum_quick_vm_emit_error (const GumQuickErrorInfo * info,
                        gpointer user_data)
 {
-  GumQjsVm * self = user_data;
+  GumQuickVm * self = user_data;
 
   if (!self->threaded)
   {
@@ -987,15 +987,15 @@ gum_qjs_vm_emit_error (const GumQjsErrorInfo * info,
   d->column_number = info->column_number;
 
   GSource * source = g_idle_source_new ();
-  g_source_set_callback (source, (GSourceFunc) gum_qjs_vm_do_emit_error,
-      d, (GDestroyNotify) gum_qjs_error_dispatch_free);
+  g_source_set_callback (source, (GSourceFunc) gum_quick_vm_do_emit_error,
+      d, (GDestroyNotify) gum_quick_error_dispatch_free);
   g_source_attach (source, target_ctx);
   g_source_unref (source);
   g_main_context_unref (target_ctx);
 }
 
 static void
-gum_qjs_vm_set_interrupt_forever (GumQjsVm * self)
+gum_quick_vm_set_interrupt_forever (GumQuickVm * self)
 {
   gint old_val, new_val;
 
@@ -1009,10 +1009,10 @@ gum_qjs_vm_set_interrupt_forever (GumQjsVm * self)
 }
 
 static int
-gum_qjs_vm_interrupt_handler (JSRuntime * runtime,
+gum_quick_vm_interrupt_handler (JSRuntime * runtime,
                               void * opaque)
 {
-  GumQjsVm * self = opaque;
+  GumQuickVm * self = opaque;
   gint old_val;
 
   (void) runtime;
@@ -1035,7 +1035,7 @@ gum_qjs_vm_interrupt_handler (JSRuntime * runtime,
 }
 
 void
-_gum_qjs_vm_on_scope_entered (GumQjsVm * self)
+_gum_quick_vm_on_scope_entered (GumQuickVm * self)
 {
   gint old_val, new_val;
 
@@ -1049,7 +1049,7 @@ _gum_qjs_vm_on_scope_entered (GumQjsVm * self)
 }
 
 void
-_gum_qjs_vm_on_scope_left (GumQjsVm * self)
+_gum_quick_vm_on_scope_left (GumQuickVm * self)
 {
   gint old_val, new_val;
 
@@ -1065,7 +1065,7 @@ _gum_qjs_vm_on_scope_left (GumQjsVm * self)
 }
 
 static void
-gum_qjs_vm_flush_host_state (GumQjsVm * self)
+gum_quick_vm_flush_host_state (GumQuickVm * self)
 {
   JSContext * ctx = self->ctx;
   GumQuickCore * core = &self->core;
@@ -1078,13 +1078,13 @@ gum_qjs_vm_flush_host_state (GumQjsVm * self)
   /* Phase 2 (flush): cancel pending work on all external bindings in reverse order. */
   for (gint i = (gint) self->bindings->len - 1; i >= 0; i--)
   {
-    void (* flush_fn) (GumQjsVm *, JSContext *, gpointer) = NULL;
+    void (* flush_fn) (GumQuickVm *, JSContext *, gpointer) = NULL;
     gpointer ud = NULL;
 
     g_mutex_lock (&self->state_mutex);
     if ((guint) i < self->bindings->len)
     {
-      GumQjsBindingEntry * b = g_ptr_array_index (self->bindings, (guint) i);
+      GumQuickBindingEntry * b = g_ptr_array_index (self->bindings, (guint) i);
       if (!b->flushed)
       {
         b->flushed = TRUE;
@@ -1110,7 +1110,7 @@ gum_qjs_vm_flush_host_state (GumQjsVm * self)
     g_hash_table_iter_init (&iter, self->callbacks);
     while (g_hash_table_iter_next (&iter, &key, NULL))
     {
-      GumQjsCallback * cb = key;
+      GumQuickCallback * cb = key;
       JSValue fn = cb->func;
       cb->func = JS_UNDEFINED;
       if (!JS_IsUndefined (fn))
@@ -1135,7 +1135,7 @@ gum_qjs_vm_flush_host_state (GumQjsVm * self)
     g_hash_table_iter_init (&iter, self->promises);
     while (g_hash_table_iter_next (&iter, &key, NULL))
     {
-      GumQjsPromise * p = key;
+      GumQuickPromise * p = key;
       JSValue rf = p->resolve_fn;
       JSValue jf = p->reject_fn;
       p->resolve_fn = JS_UNDEFINED;
@@ -1176,20 +1176,20 @@ gum_qjs_vm_flush_host_state (GumQjsVm * self)
 }
 
 static void
-gum_qjs_vm_dispose_host_bindings (GumQjsVm * self)
+gum_quick_vm_dispose_host_bindings (GumQuickVm * self)
 {
   JSContext * ctx = self->ctx;
 
   /* Phase 3 (dispose): runs right before JS_FreeContext(). */
   for (gint i = (gint) self->bindings->len - 1; i >= 0; i--)
   {
-    void (* dispose_fn) (GumQjsVm *, JSContext *, gpointer) = NULL;
+    void (* dispose_fn) (GumQuickVm *, JSContext *, gpointer) = NULL;
     gpointer ud = NULL;
 
     g_mutex_lock (&self->state_mutex);
     if ((guint) i < self->bindings->len)
     {
-      GumQjsBindingEntry * b = g_ptr_array_index (self->bindings, (guint) i);
+      GumQuickBindingEntry * b = g_ptr_array_index (self->bindings, (guint) i);
       if (!b->disposed)
       {
         b->disposed = TRUE;
@@ -1205,7 +1205,7 @@ gum_qjs_vm_dispose_host_bindings (GumQjsVm * self)
 }
 
 static void
-gum_qjs_vm_destroy_js_context (GumQjsVm * self)
+gum_quick_vm_destroy_js_context (GumQuickVm * self)
 {
   GumQuickCore * core = &self->core;
 
@@ -1217,8 +1217,8 @@ gum_qjs_vm_destroy_js_context (GumQjsVm * self)
 
     _gum_quick_scope_enter (&scope, core);
 
-    gum_qjs_vm_flush_host_state (self);
-    gum_qjs_vm_dispose_host_bindings (self);
+    gum_quick_vm_flush_host_state (self);
+    gum_quick_vm_dispose_host_bindings (self);
 
     _gum_quick_dbus_dispose (&self->dbus);
     _gum_quick_subprocess_dispose (&self->subprocess);
@@ -1273,7 +1273,7 @@ gum_qjs_vm_destroy_js_context (GumQjsVm * self)
 }
 
 static void
-gum_qjs_vm_try_unload (GumQjsVm * self)
+gum_quick_vm_try_unload (GumQuickVm * self)
 {
   GumQuickScope scope;
   gboolean success;
@@ -1293,7 +1293,7 @@ gum_qjs_vm_try_unload (GumQjsVm * self)
 
   _gum_quick_scope_enter (&scope, &self->core);
 
-  gum_qjs_vm_flush_host_state (self);
+  gum_quick_vm_flush_host_state (self);
 
   _gum_quick_dbus_flush (&self->dbus);
   _gum_quick_subprocess_flush (&self->subprocess);
@@ -1303,14 +1303,14 @@ gum_qjs_vm_try_unload (GumQjsVm * self)
   _gum_quick_socket_flush (&self->socket);
   _gum_quick_stream_flush (&self->stream);
   success = _gum_quick_core_flush (&self->core,
-      (GumQuickFlushNotify) gum_qjs_vm_try_unload,
+      (GumQuickFlushNotify) gum_quick_vm_try_unload,
       g_object_ref (self), g_object_unref);
 
   _gum_quick_scope_leave (&scope);
 
   if (success)
   {
-    gum_qjs_vm_destroy_js_context (self);
+    gum_quick_vm_destroy_js_context (self);
 
     g_mutex_lock (&self->unload_mutex);
     g_atomic_int_set (&self->loaded, FALSE);
@@ -1321,7 +1321,7 @@ gum_qjs_vm_try_unload (GumQjsVm * self)
 }
 
 static void
-gum_qjs_vm_do_start_unload (GumQjsVm * self,
+gum_quick_vm_do_start_unload (GumQuickVm * self,
                             gpointer unused)
 {
   (void) unused;
@@ -1330,11 +1330,11 @@ gum_qjs_vm_do_start_unload (GumQjsVm * self,
     return;
 
   g_atomic_int_set (&self->interrupt_state, GUM_INTERRUPT_NONE);
-  gum_qjs_vm_try_unload (self);
+  gum_quick_vm_try_unload (self);
 }
 
 static void
-gum_qjs_vm_close_internal (GumQjsVm * self)
+gum_quick_vm_close_internal (GumQuickVm * self)
 {
   GMainContext * js_ctx;
   gboolean on_js;
@@ -1343,27 +1343,27 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
   GPtrArray * user_data_to_free;
 
   /* Leave self->closed FALSE during unload so a concurrent owner-thread
-   * gum_qjs_vm_run() keeps pumping js_context until teardown completes. */
+   * gum_quick_vm_run() keeps pumping js_context until teardown completes. */
   if (!g_atomic_int_compare_and_exchange (&self->closing, FALSE, TRUE))
     return;
 
   js_ctx = (self->js_context != NULL)
       ? g_main_context_ref (self->js_context) : NULL;
-  on_js = gum_qjs_vm_is_on_js_thread (self);
+  on_js = gum_quick_vm_is_on_js_thread (self);
 
   if (g_atomic_int_get (&self->loaded) || g_atomic_int_get (&self->unloading))
   {
     if (on_js && js_ctx != NULL)
     {
       g_main_context_push_thread_default (js_ctx);
-      gum_qjs_vm_do_start_unload (self, NULL);
+      gum_quick_vm_do_start_unload (self, NULL);
       while (!g_atomic_int_get (&self->unloaded))
         g_main_context_iteration (js_ctx, TRUE);
       g_main_context_pop_thread_default (js_ctx);
     }
     else if (js_ctx != NULL)
     {
-      gum_qjs_vm_post_job_ex (self, gum_qjs_vm_do_start_unload, NULL, NULL,
+      gum_quick_vm_post_job_ex (self, gum_quick_vm_do_start_unload, NULL, NULL,
           TRUE);
       g_mutex_lock (&self->unload_mutex);
       while (!g_atomic_int_get (&self->unloaded))
@@ -1413,7 +1413,7 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
     g_ptr_array_unref (sync_sources_to_cancel);
   }
 
-  gum_qjs_vm_stop_bg_thread (self);
+  gum_quick_vm_stop_bg_thread (self);
 
   if (on_js && !self->threaded && js_ctx != NULL)
   {
@@ -1429,10 +1429,10 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
   g_mutex_lock (&self->state_mutex);
   bindings_to_free = self->bindings;
   self->bindings = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) gum_qjs_binding_entry_free);
+      (GDestroyNotify) gum_quick_binding_entry_free);
   user_data_to_free = self->user_data_boxes;
   self->user_data_boxes = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) gum_qjs_user_data_box_free);
+      (GDestroyNotify) gum_quick_user_data_box_free);
   g_mutex_unlock (&self->state_mutex);
 
   /* Phase 4 (finalize): run binding finalizers & module destructors after JSRuntime teardown. */
@@ -1443,25 +1443,25 @@ gum_qjs_vm_close_internal (GumQjsVm * self)
 }
 
 static void
-gum_qjs_vm_dispose (GObject * object)
+gum_quick_vm_dispose (GObject * object)
 {
-  GumQjsVm * self = GUM_QJS_VM (object);
+  GumQuickVm * self = GUM_QUICK_VM (object);
   GMainContext * creator_ctx;
 
-  gum_qjs_vm_close_internal (self);
+  gum_quick_vm_close_internal (self);
 
   g_mutex_lock (&self->state_mutex);
   creator_ctx = g_steal_pointer (&self->creator_context);
   g_mutex_unlock (&self->state_mutex);
   g_clear_pointer (&creator_ctx, g_main_context_unref);
 
-  G_OBJECT_CLASS (gum_qjs_vm_parent_class)->dispose (object);
+  G_OBJECT_CLASS (gum_quick_vm_parent_class)->dispose (object);
 }
 
 static void
-gum_qjs_vm_finalize (GObject * object)
+gum_quick_vm_finalize (GObject * object)
 {
-  GumQjsVm * self = GUM_QJS_VM (object);
+  GumQuickVm * self = GUM_QUICK_VM (object);
 
   g_clear_pointer (&self->deferred_free_vals, g_array_unref);
   g_clear_pointer (&self->deferred_abandoned_promises, g_array_unref);
@@ -1481,7 +1481,7 @@ gum_qjs_vm_finalize (GObject * object)
   g_rec_mutex_clear (&self->scope_mutex);
   g_mutex_clear (&self->thread_mutex);
 
-  G_OBJECT_CLASS (gum_qjs_vm_parent_class)->finalize (object);
+  G_OBJECT_CLASS (gum_quick_vm_parent_class)->finalize (object);
 }
 
 typedef struct
@@ -1491,7 +1491,7 @@ typedef struct
 } GumInitContextOp;
 
 static void
-gum_qjs_vm_do_init_context (GumQjsVm * self,
+gum_quick_vm_do_init_context (GumQuickVm * self,
                             gpointer data)
 {
   GumInitContextOp * op = data;
@@ -1518,7 +1518,7 @@ gum_qjs_vm_do_init_context (GumQjsVm * self,
   global_obj = JS_GetGlobalObject (ctx);
 
   _gum_quick_core_init (core, self, ctx, global_obj, &self->scope_mutex,
-      program, gum_qjs_vm_emit_log, gum_qjs_vm_emit_error, self,
+      program, gum_quick_vm_emit_log, gum_quick_vm_emit_error, self,
       self->js_context);
 
   core->current_scope = &init_scope;
@@ -1539,13 +1539,13 @@ gum_qjs_vm_do_init_context (GumQjsVm * self,
   _gum_quick_core_store_module_data (core, "vm", self);
 
   JS_NewClassID (rt, &self->async_call_box_class);
-  JS_NewClass (rt, self->async_call_box_class, &gum_qjs_async_call_box_def);
+  JS_NewClass (rt, self->async_call_box_class, &gum_quick_async_call_box_def);
 
   JS_NewClassID (rt, &self->host_entry_box_class);
-  JS_NewClass (rt, self->host_entry_box_class, &gum_qjs_host_entry_box_def);
+  JS_NewClass (rt, self->host_entry_box_class, &gum_quick_host_entry_box_def);
 
   JS_NewClassID (rt, &self->host_ctor_class);
-  JS_NewClass (rt, self->host_ctor_class, &gum_qjs_host_ctor_def);
+  JS_NewClass (rt, self->host_ctor_class, &gum_quick_host_ctor_def);
   func_ctor = JS_GetPropertyStr (ctx, global_obj, "Function");
   func_proto = JS_GetPropertyStr (ctx, func_ctor, "prototype");
   if (JS_IsObject (func_proto))
@@ -1557,7 +1557,7 @@ gum_qjs_vm_do_init_context (GumQjsVm * self,
 
   core->current_scope = NULL;
 
-  JS_SetInterruptHandler (rt, gum_qjs_vm_interrupt_handler, self);
+  JS_SetInterruptHandler (rt, gum_quick_vm_interrupt_handler, self);
 
   _gum_quick_scope_enter (&scope, core);
   op->ok = gum_es_program_load_runtime (program, ctx, &op->error);
@@ -1569,20 +1569,20 @@ gum_qjs_vm_do_init_context (GumQjsVm * self,
   }
   else
   {
-    gum_qjs_vm_destroy_js_context (self);
+    gum_quick_vm_destroy_js_context (self);
     g_atomic_int_set (&self->unloaded, TRUE);
   }
 }
 
-static GumQjsVm *
-gum_qjs_vm_new_internal (GMainContext * js_context,
+static GumQuickVm *
+gum_quick_vm_new_internal (GMainContext * js_context,
                          gboolean threaded,
                          GError ** error)
 {
-  GumQjsVm * self;
+  GumQuickVm * self;
   GumInitContextOp init_op = { 0 };
 
-  self = g_object_new (GUM_TYPE_QJS_VM, NULL);
+  self = g_object_new (GUM_TYPE_QUICK_VM, NULL);
   self->threaded = threaded;
   self->creator_context = g_main_context_ref_thread_default ();
   g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
@@ -1592,14 +1592,14 @@ gum_qjs_vm_new_internal (GMainContext * js_context,
   else
     self->js_context = g_main_context_ref (js_context);
 
-  if (!gum_qjs_vm_run_sync (self, gum_qjs_vm_do_init_context, &init_op) ||
+  if (!gum_quick_vm_run_sync (self, gum_quick_vm_do_init_context, &init_op) ||
       !init_op.ok)
   {
     if (init_op.error != NULL)
       g_propagate_error (error, init_op.error);
     else
       g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
-          "Failed to initialize GumQjsVm");
+          "Failed to initialize GumQuickVm");
     g_object_unref (self);
     return NULL;
   }
@@ -1607,35 +1607,35 @@ gum_qjs_vm_new_internal (GMainContext * js_context,
   return self;
 }
 
-GumQjsVm *
-gum_qjs_vm_new (GError ** error)
+GumQuickVm *
+gum_quick_vm_new (GError ** error)
 {
-  return gum_qjs_vm_new_internal (NULL, FALSE, error);
+  return gum_quick_vm_new_internal (NULL, FALSE, error);
 }
 
-GumQjsVm *
-gum_qjs_vm_new_for_context (GMainContext * js_context,
+GumQuickVm *
+gum_quick_vm_new_for_context (GMainContext * js_context,
                             GError ** error)
 {
   if (js_context == NULL)
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-        "js_context must not be NULL; use gum_qjs_vm_new() for a private "
-        "context or gum_qjs_vm_new_for_default_context() explicitly");
+        "js_context must not be NULL; use gum_quick_vm_new() for a private "
+        "context or gum_quick_vm_new_for_default_context() explicitly");
     return NULL;
   }
 
-  return gum_qjs_vm_new_internal (js_context, FALSE, error);
+  return gum_quick_vm_new_internal (js_context, FALSE, error);
 }
 
-GumQjsVm *
-gum_qjs_vm_new_for_default_context (GError ** error)
+GumQuickVm *
+gum_quick_vm_new_for_default_context (GError ** error)
 {
-  return gum_qjs_vm_new_internal (g_main_context_default (), FALSE, error);
+  return gum_quick_vm_new_internal (g_main_context_default (), FALSE, error);
 }
 
-GumQjsVm *
-gum_qjs_vm_new_for_loop (GMainLoop * loop,
+GumQuickVm *
+gum_quick_vm_new_for_loop (GMainLoop * loop,
                          GError ** error)
 {
   if (loop == NULL)
@@ -1645,62 +1645,62 @@ gum_qjs_vm_new_for_loop (GMainLoop * loop,
     return NULL;
   }
 
-  return gum_qjs_vm_new_internal (g_main_loop_get_context (loop), FALSE, error);
+  return gum_quick_vm_new_internal (g_main_loop_get_context (loop), FALSE, error);
 }
 
-GumQjsVm *
-gum_qjs_vm_new_threaded (GError ** error)
+GumQuickVm *
+gum_quick_vm_new_threaded (GError ** error)
 {
-  return gum_qjs_vm_new_internal (NULL, TRUE, error);
+  return gum_quick_vm_new_internal (NULL, TRUE, error);
 }
 
 void
-gum_qjs_vm_close (GumQjsVm * self)
+gum_quick_vm_close (GumQuickVm * self)
 {
   if (self == NULL)
     return;
 
-  gum_qjs_vm_close_internal (self);
+  gum_quick_vm_close_internal (self);
   g_object_unref (self);
 }
 
 GMainContext *
-gum_qjs_vm_get_context (GumQjsVm * self)
+gum_quick_vm_get_context (GumQuickVm * self)
 {
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), NULL);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
   return g_atomic_int_get (&self->closed) ? NULL : self->js_context;
 }
 
 gboolean
-gum_qjs_vm_is_threaded (GumQjsVm * self)
+gum_quick_vm_is_threaded (GumQuickVm * self)
 {
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
   return self->threaded;
 }
 
 gboolean
-gum_qjs_vm_is_owner_thread (GumQjsVm * self)
+gum_quick_vm_is_owner_thread (GumQuickVm * self)
 {
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
   if (g_atomic_int_get (&self->closed) || self->js_context == NULL)
     return FALSE;
-  return gum_qjs_vm_is_on_js_thread (self);
+  return gum_quick_vm_is_on_js_thread (self);
 }
 
 void
-gum_qjs_vm_bind_current_thread (GumQjsVm * self)
+gum_quick_vm_bind_current_thread (GumQuickVm * self)
 {
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (!self->threaded)
     g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
 }
 
 gboolean
-gum_qjs_vm_has_pending_activity (GumQjsVm * self)
+gum_quick_vm_has_pending_activity (GumQuickVm * self)
 {
   gboolean active = FALSE;
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
   if (g_atomic_int_get (&self->closed))
     return FALSE;
 
@@ -1735,7 +1735,7 @@ gum_qjs_vm_has_pending_activity (GumQjsVm * self)
   {
     for (guint i = 0; i < self->bindings->len; i++)
     {
-      GumQjsBindingEntry * b = g_ptr_array_index (self->bindings, i);
+      GumQuickBindingEntry * b = g_ptr_array_index (self->bindings, i);
       if (!b->flushed && !b->disposed &&
           b->def.has_pending_activity != NULL &&
           b->def.has_pending_activity (b->user_data))
@@ -1751,13 +1751,13 @@ gum_qjs_vm_has_pending_activity (GumQjsVm * self)
 }
 
 gboolean
-gum_qjs_vm_pump (GumQjsVm * self,
+gum_quick_vm_pump (GumQuickVm * self,
                  gboolean may_block)
 {
   GMainContext * ctx = NULL;
   gboolean dispatched;
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
 
   g_mutex_lock (&self->state_mutex);
   if (!g_atomic_int_get (&self->closed))
@@ -1782,13 +1782,13 @@ gum_qjs_vm_pump (GumQjsVm * self,
 }
 
 void
-gum_qjs_vm_run (GumQjsVm * self,
+gum_quick_vm_run (GumQuickVm * self,
                 gboolean exit_when_idle)
 {
   GMainContext * ctx;
   gboolean exited_by_quit = FALSE;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closed) || self->js_context == NULL ||
       self->threaded)
     return;
@@ -1806,12 +1806,12 @@ gum_qjs_vm_run (GumQjsVm * self,
       continue;
     }
     if (g_atomic_int_get (&self->quit_requested) ||
-        _gum_qjs_vm_is_exit_requested (self))
+        _gum_quick_vm_is_exit_requested (self))
     {
       exited_by_quit = TRUE;
       break;
     }
-    gboolean active = gum_qjs_vm_has_pending_activity (self);
+    gboolean active = gum_quick_vm_has_pending_activity (self);
     if (exit_when_idle && !active && !g_main_context_pending (ctx))
       break;
     g_main_context_iteration (ctx, exit_when_idle ? active : TRUE);
@@ -1826,11 +1826,11 @@ gum_qjs_vm_run (GumQjsVm * self,
 }
 
 void
-gum_qjs_vm_quit (GumQjsVm * self)
+gum_quick_vm_quit (GumQuickVm * self)
 {
   GMainContext * ctx;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   /* Ref ctx BEFORE setting quit_requested so worker closing VM cannot UAF self. */
   ctx = (self->js_context != NULL) ? g_main_context_ref (self->js_context) : NULL;
   g_atomic_int_set (&self->quit_requested, TRUE);
@@ -1842,11 +1842,11 @@ gum_qjs_vm_quit (GumQjsVm * self)
 }
 
 void
-gum_qjs_vm_interrupt (GumQjsVm * self)
+gum_quick_vm_interrupt (GumQuickVm * self)
 {
   gint old_val, new_val;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
     return;
 
@@ -1864,27 +1864,27 @@ gum_qjs_vm_interrupt (GumQjsVm * self)
 }
 
 void
-gum_qjs_vm_terminate (GumQjsVm * self)
+gum_quick_vm_terminate (GumQuickVm * self)
 {
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
     return;
 
-  gum_qjs_vm_set_interrupt_forever (self);
+  gum_quick_vm_set_interrupt_forever (self);
   if (g_atomic_int_get (&self->loaded))
-    gum_qjs_vm_post_job_ex (self, gum_qjs_vm_do_start_unload, NULL, NULL, TRUE);
+    gum_quick_vm_post_job_ex (self, gum_quick_vm_do_start_unload, NULL, NULL, TRUE);
 }
 
 void
-gum_qjs_vm_set_log_handler (GumQjsVm * self,
-                            GumQjsLogHandler handler,
+gum_quick_vm_set_log_handler (GumQuickVm * self,
+                            GumQuickLogHandler handler,
                             gpointer user_data,
                             GDestroyNotify destroy)
 {
   GumLogHandlerBox * next = NULL;
   GumLogHandlerBox * prev;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
   {
     if (destroy != NULL)
@@ -1914,15 +1914,15 @@ gum_qjs_vm_set_log_handler (GumQjsVm * self,
 }
 
 void
-gum_qjs_vm_set_error_handler (GumQjsVm * self,
-                              GumQjsErrorHandler handler,
+gum_quick_vm_set_error_handler (GumQuickVm * self,
+                              GumQuickErrorHandler handler,
                               gpointer user_data,
                               GDestroyNotify destroy)
 {
   GumErrorHandlerBox * next = NULL;
   GumErrorHandlerBox * prev;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
   {
     if (destroy != NULL)
@@ -1952,13 +1952,13 @@ gum_qjs_vm_set_error_handler (GumQjsVm * self,
 }
 
 void
-gum_qjs_vm_set_args (GumQjsVm * self,
+gum_quick_vm_set_args (GumQuickVm * self,
                      gint argc,
                      const gchar * const * argv)
 {
   gchar ** copy = NULL;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
     return;
 
@@ -1983,7 +1983,7 @@ gum_qjs_vm_set_args (GumQjsVm * self,
 }
 
 gchar **
-_gum_qjs_vm_dup_args (GumQjsVm * self)
+_gum_quick_vm_dup_args (GumQuickVm * self)
 {
   gchar ** copy;
 
@@ -1994,12 +1994,12 @@ _gum_qjs_vm_dup_args (GumQjsVm * self)
 }
 
 void
-gum_qjs_vm_set_script_path (GumQjsVm * self,
+gum_quick_vm_set_script_path (GumQuickVm * self,
                             const gchar * path)
 {
   gchar * copy;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
     return;
 
@@ -2011,7 +2011,7 @@ gum_qjs_vm_set_script_path (GumQjsVm * self,
 }
 
 gchar *
-_gum_qjs_vm_dup_script_path (GumQjsVm * self)
+_gum_quick_vm_dup_script_path (GumQuickVm * self)
 {
   gchar * copy;
 
@@ -2022,33 +2022,33 @@ _gum_qjs_vm_dup_script_path (GumQjsVm * self)
 }
 
 void
-_gum_qjs_vm_set_exit_code (GumQjsVm * self,
+_gum_quick_vm_set_exit_code (GumQuickVm * self,
                            gint code)
 {
   g_atomic_int_set (&self->exit_code, code);
 }
 
 void
-_gum_qjs_vm_request_exit (GumQjsVm * self,
+_gum_quick_vm_request_exit (GumQuickVm * self,
                           gint code)
 {
   g_atomic_int_set (&self->exit_code, code);
   g_atomic_int_set (&self->exit_requested, TRUE);
-  gum_qjs_vm_set_interrupt_forever (self);
-  gum_qjs_vm_quit (self);
+  gum_quick_vm_set_interrupt_forever (self);
+  gum_quick_vm_quit (self);
 }
 
 gboolean
-_gum_qjs_vm_is_exit_requested (GumQjsVm * self)
+_gum_quick_vm_is_exit_requested (GumQuickVm * self)
 {
   return g_atomic_int_get (&self->exit_requested);
 }
 
 gint
-gum_qjs_vm_get_exit_code (GumQjsVm * self,
+gum_quick_vm_get_exit_code (GumQuickVm * self,
                           gboolean * out_has_exited)
 {
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), 0);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), 0);
   if (out_has_exited != NULL)
     *out_has_exited = g_atomic_int_get (&self->exit_requested);
   return g_atomic_int_get (&self->exit_code);
@@ -2057,7 +2057,7 @@ gum_qjs_vm_get_exit_code (GumQjsVm * self,
 /* ── Unified Host Function, Module & Binding Registration ────────────────── */
 
 static void
-gum_qjs_user_data_box_free (GumQjsUserDataBox * box)
+gum_quick_user_data_box_free (GumQuickUserDataBox * box)
 {
   if (box->destroy != NULL)
     box->destroy (box->data);
@@ -2065,14 +2065,14 @@ gum_qjs_user_data_box_free (GumQjsUserDataBox * box)
 }
 
 static void
-gum_qjs_host_entry_free (GumQjsHostEntry * entry)
+gum_quick_host_entry_free (GumQuickHostEntry * entry)
 {
   g_free (entry->name);
   g_free (entry);
 }
 
 static void
-gum_qjs_binding_entry_free (GumQjsBindingEntry * entry)
+gum_quick_binding_entry_free (GumQuickBindingEntry * entry)
 {
   if (entry->def.finalize != NULL)
     entry->def.finalize (entry->user_data);
@@ -2080,7 +2080,7 @@ gum_qjs_binding_entry_free (GumQjsBindingEntry * entry)
 }
 
 static JSValue
-gum_qjs_vm_invoke_entry (GumQjsHostEntry * entry,
+gum_quick_vm_invoke_entry (GumQuickHostEntry * entry,
                          JSContext * ctx,
                          JSValueConst this_val,
                          int argc,
@@ -2088,7 +2088,7 @@ gum_qjs_vm_invoke_entry (GumQjsHostEntry * entry,
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
   GumQuickArgs qargs;
-  GumQjsCall call;
+  GumQuickCall call;
   JSValue result;
 
   _gum_quick_args_init (&qargs, ctx, argc, argv, core);
@@ -2107,17 +2107,17 @@ gum_qjs_vm_invoke_entry (GumQjsHostEntry * entry,
 }
 
 static void
-gum_qjs_host_entry_finalize (JSRuntime * rt,
+gum_quick_host_entry_finalize (JSRuntime * rt,
                              JSValue val)
 {
-  GumQjsHostEntry * entry = JS_GetOpaque (val, JS_GetClassID (val));
+  GumQuickHostEntry * entry = JS_GetOpaque (val, JS_GetClassID (val));
   (void) rt;
   if (entry != NULL)
-    gum_qjs_host_entry_free (entry);
+    gum_quick_host_entry_free (entry);
 }
 
 static JSValue
-gum_qjs_vm_trampoline (JSContext * ctx,
+gum_quick_vm_trampoline (JSContext * ctx,
                        JSValueConst this_val,
                        int argc,
                        JSValueConst * argv,
@@ -2125,8 +2125,8 @@ gum_qjs_vm_trampoline (JSContext * ctx,
                        JSValue * func_data)
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
-  GumQjsVm * vm;
-  GumQjsHostEntry * entry;
+  GumQuickVm * vm;
+  GumQuickHostEntry * entry;
 
   (void) magic;
 
@@ -2137,11 +2137,11 @@ gum_qjs_vm_trampoline (JSContext * ctx,
   entry = JS_GetOpaque (func_data[0], vm->host_entry_box_class);
   if (entry == NULL)
     return _gum_quick_throw_literal (ctx, "host function is no longer active");
-  return gum_qjs_vm_invoke_entry (entry, ctx, this_val, argc, argv);
+  return gum_quick_vm_invoke_entry (entry, ctx, this_val, argc, argv);
 }
 
 static JSValue
-gum_qjs_vm_host_ctor_call (JSContext * ctx,
+gum_quick_vm_host_ctor_call (JSContext * ctx,
                            JSValueConst func_obj,
                            JSValueConst this_val,
                            int argc,
@@ -2149,8 +2149,8 @@ gum_qjs_vm_host_ctor_call (JSContext * ctx,
                            int flags)
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
-  GumQjsVm * vm = _gum_quick_core_load_module_data (core, "vm");
-  GumQjsHostEntry * entry;
+  GumQuickVm * vm = _gum_quick_core_load_module_data (core, "vm");
+  GumQuickHostEntry * entry;
 
   if (vm == NULL)
     return _gum_quick_throw_literal (ctx, "VM is no longer active");
@@ -2165,19 +2165,19 @@ gum_qjs_vm_host_ctor_call (JSContext * ctx,
         entry->name);
   }
 
-  return gum_qjs_vm_invoke_entry (entry, ctx, this_val, argc, argv);
+  return gum_quick_vm_invoke_entry (entry, ctx, this_val, argc, argv);
 }
 
 typedef struct
 {
   const gchar * module_name;
-  const GumQjsFuncDef * funcs;
+  const GumQuickFuncDef * funcs;
   gpointer user_data;
   GDestroyNotify destroy;
 } GumRegisterModuleOp;
 
 static JSValue
-gum_qjs_get_or_create_target_obj (JSContext * ctx,
+gum_quick_get_or_create_target_obj (JSContext * ctx,
                                   const gchar * module_name)
 {
   JSValue global_obj = JS_GetGlobalObject (ctx);
@@ -2199,21 +2199,21 @@ gum_qjs_get_or_create_target_obj (JSContext * ctx,
 }
 
 static JSValue
-gum_qjs_vm_make_func_val (GumQjsVm * self,
+gum_quick_vm_make_func_val (GumQuickVm * self,
                           JSContext * ctx,
                           const gchar * name,
-                          GumQjsFunc func,
+                          GumQuickFunc func,
                           gint length,
                           gpointer user_data)
 {
-  GumQjsHostEntry * e;
+  GumQuickHostEntry * e;
   JSValue box, wrapper;
 
   box = JS_NewObjectClass (ctx, self->host_entry_box_class);
   if (JS_IsException (box))
     return JS_EXCEPTION;
 
-  e = g_new0 (GumQjsHostEntry, 1);
+  e = g_new0 (GumQuickHostEntry, 1);
   e->vm = self;
   e->name = g_strdup (name);
   e->func = func;
@@ -2221,7 +2221,7 @@ gum_qjs_vm_make_func_val (GumQjsVm * self,
   e->user_data = user_data;
   JS_SetOpaque (box, e);
 
-  wrapper = JS_NewCFunctionData (ctx, gum_qjs_vm_trampoline, e->length,
+  wrapper = JS_NewCFunctionData (ctx, gum_quick_vm_trampoline, e->length,
       0, 1, &box);
   JS_FreeValue (ctx, box);
 
@@ -2229,16 +2229,16 @@ gum_qjs_vm_make_func_val (GumQjsVm * self,
 }
 
 static void
-gum_qjs_vm_define_funcs_locked (GumQjsVm * self,
+gum_quick_vm_define_funcs_locked (GumQuickVm * self,
                                 JSContext * ctx,
                                 JSValue target,
-                                const GumQjsFuncDef * funcs,
+                                const GumQuickFuncDef * funcs,
                                 gpointer user_data,
                                 GDestroyNotify destroy)
 {
   if (destroy != NULL)
   {
-    GumQjsUserDataBox * box = g_new (GumQjsUserDataBox, 1);
+    GumQuickUserDataBox * box = g_new (GumQuickUserDataBox, 1);
     box->data = user_data;
     box->destroy = destroy;
     g_mutex_lock (&self->state_mutex);
@@ -2246,9 +2246,9 @@ gum_qjs_vm_define_funcs_locked (GumQjsVm * self,
     g_mutex_unlock (&self->state_mutex);
   }
 
-  for (const GumQjsFuncDef * f = funcs; f->name != NULL; f++)
+  for (const GumQuickFuncDef * f = funcs; f->name != NULL; f++)
   {
-    JSValue wrapper = gum_qjs_vm_make_func_val (self, ctx, f->name, f->func,
+    JSValue wrapper = gum_quick_vm_make_func_val (self, ctx, f->name, f->func,
         f->length, user_data);
     if (!JS_IsException (wrapper))
       JS_DefinePropertyValueStr (ctx, target, f->name, wrapper, JS_PROP_C_W_E);
@@ -2256,7 +2256,7 @@ gum_qjs_vm_define_funcs_locked (GumQjsVm * self,
 }
 
 static void
-gum_qjs_vm_do_register_module (GumQjsVm * self,
+gum_quick_vm_do_register_module (GumQuickVm * self,
                                gpointer data)
 {
   GumRegisterModuleOp * op = data;
@@ -2265,7 +2265,7 @@ gum_qjs_vm_do_register_module (GumQjsVm * self,
   JSContext * ctx;
   JSValue target;
 
-  if (!gum_qjs_vm_is_live (self))
+  if (!gum_quick_vm_is_live (self))
   {
     if (op->destroy != NULL)
       op->destroy (op->user_data);
@@ -2276,8 +2276,8 @@ gum_qjs_vm_do_register_module (GumQjsVm * self,
   _gum_quick_scope_enter (&scope, core);
   ctx = core->ctx;
 
-  target = gum_qjs_get_or_create_target_obj (ctx, op->module_name);
-  gum_qjs_vm_define_funcs_locked (self, ctx, target, op->funcs, op->user_data,
+  target = gum_quick_get_or_create_target_obj (ctx, op->module_name);
+  gum_quick_vm_define_funcs_locked (self, ctx, target, op->funcs, op->user_data,
       op->destroy);
   JS_FreeValue (ctx, target);
 
@@ -2285,9 +2285,9 @@ gum_qjs_vm_do_register_module (GumQjsVm * self,
 }
 
 void
-gum_qjs_vm_register_module (GumQjsVm * self,
+gum_quick_vm_register_module (GumQuickVm * self,
                             const gchar * module_name,
-                            const GumQjsFuncDef * funcs,
+                            const GumQuickFuncDef * funcs,
                             gpointer user_data,
                             GDestroyNotify destroy)
 {
@@ -2298,13 +2298,13 @@ gum_qjs_vm_register_module (GumQjsVm * self,
     .destroy = destroy,
   };
 
-  if (!GUM_IS_QJS_VM (self) || funcs == NULL || !gum_qjs_vm_is_live (self))
+  if (!GUM_IS_QUICK_VM (self) || funcs == NULL || !gum_quick_vm_is_live (self))
   {
     if (destroy != NULL)
       destroy (user_data);
     return;
   }
-  if (!gum_qjs_vm_run_sync (self, gum_qjs_vm_do_register_module, &op) &&
+  if (!gum_quick_vm_run_sync (self, gum_quick_vm_do_register_module, &op) &&
       destroy != NULL)
   {
     destroy (user_data);
@@ -2312,30 +2312,30 @@ gum_qjs_vm_register_module (GumQjsVm * self,
 }
 
 void
-gum_qjs_vm_register_func (GumQjsVm * self,
+gum_quick_vm_register_func (GumQuickVm * self,
                           const gchar * name,
-                          GumQjsFunc func,
+                          GumQuickFunc func,
                           gint length,
                           gpointer user_data,
                           GDestroyNotify destroy)
 {
-  GumQjsFuncDef defs[2] = {
+  GumQuickFuncDef defs[2] = {
     { name, func, length },
     { NULL, NULL, 0 },
   };
-  gum_qjs_vm_register_module (self, NULL, defs, user_data, destroy);
+  gum_quick_vm_register_module (self, NULL, defs, user_data, destroy);
 }
 
 typedef struct
 {
-  const GumQjsBindingDef * def;
+  const GumQuickBindingDef * def;
   gpointer user_data;
   gboolean ok;
   GError * error;
 } GumRegisterBindingOp;
 
 static void
-gum_qjs_vm_do_register_binding (GumQjsVm * self,
+gum_quick_vm_do_register_binding (GumQuickVm * self,
                                 gpointer data)
 {
   GumRegisterBindingOp * op = data;
@@ -2344,7 +2344,7 @@ gum_qjs_vm_do_register_binding (GumQjsVm * self,
   JSContext * ctx;
   JSValue global_obj;
 
-  if (!gum_qjs_vm_is_live (self))
+  if (!gum_quick_vm_is_live (self))
   {
     g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
         "VM is closed");
@@ -2364,7 +2364,7 @@ gum_qjs_vm_do_register_binding (GumQjsVm * self,
 
   if (op->ok)
   {
-    GumQjsBindingEntry * entry = g_new0 (GumQjsBindingEntry, 1);
+    GumQuickBindingEntry * entry = g_new0 (GumQuickBindingEntry, 1);
     entry->def = *op->def;
     entry->user_data = op->user_data;
 
@@ -2377,21 +2377,21 @@ gum_qjs_vm_do_register_binding (GumQjsVm * self,
 }
 
 gboolean
-gum_qjs_vm_register_binding (GumQjsVm * self,
-                             const GumQjsBindingDef * def,
+gum_quick_vm_register_binding (GumQuickVm * self,
+                             const GumQuickBindingDef * def,
                              gpointer user_data,
                              GError ** error)
 {
   GumRegisterBindingOp op = { .def = def, .user_data = user_data };
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) && def != NULL, FALSE);
-  if (!gum_qjs_vm_is_live (self))
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && def != NULL, FALSE);
+  if (!gum_quick_vm_is_live (self))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
     return FALSE;
   }
 
-  if (!gum_qjs_vm_run_sync (self, gum_qjs_vm_do_register_binding, &op))
+  if (!gum_quick_vm_run_sync (self, gum_quick_vm_do_register_binding, &op))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
     return FALSE;
@@ -2402,20 +2402,20 @@ gum_qjs_vm_register_binding (GumQjsVm * self,
 }
 
 void
-gum_qjs_vm_create_class (GumQjsVm * self,
+gum_quick_vm_create_class (GumQuickVm * self,
                          const JSClassDef * def,
                          JSClassID * out_class_id,
                          JSValue * out_proto)
 {
   GumQuickCore * core;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self) && gum_qjs_vm_is_live_in_scope (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self) && gum_quick_vm_is_live_in_scope (self));
   core = &self->core;
   _gum_quick_create_class (core->ctx, def, core, out_class_id, out_proto);
 }
 
 void
-gum_qjs_vm_create_subclass (GumQjsVm * self,
+gum_quick_vm_create_subclass (GumQuickVm * self,
                             const JSClassDef * def,
                             JSClassID parent_class,
                             JSValue parent_proto,
@@ -2424,48 +2424,48 @@ gum_qjs_vm_create_subclass (GumQjsVm * self,
 {
   GumQuickCore * core;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self) && gum_qjs_vm_is_live_in_scope (self));
+  g_return_if_fail (GUM_IS_QUICK_VM (self) && gum_quick_vm_is_live_in_scope (self));
   core = &self->core;
   _gum_quick_create_subclass (core->ctx, def, parent_class, parent_proto,
       core, out_class_id, out_proto);
 }
 
 void
-gum_qjs_vm_define_funcs (GumQjsVm * self,
+gum_quick_vm_define_funcs (GumQuickVm * self,
                          JSValue target,
-                         const GumQjsFuncDef * funcs,
+                         const GumQuickFuncDef * funcs,
                          gpointer user_data,
                          GDestroyNotify destroy)
 {
   GumQuickCore * core;
 
-  if (!GUM_IS_QJS_VM (self) || funcs == NULL ||
-      !gum_qjs_vm_is_live_in_scope (self))
+  if (!GUM_IS_QUICK_VM (self) || funcs == NULL ||
+      !gum_quick_vm_is_live_in_scope (self))
   {
     if (destroy != NULL)
       destroy (user_data);
     return;
   }
   core = &self->core;
-  gum_qjs_vm_define_funcs_locked (self, core->ctx, target, funcs, user_data,
+  gum_quick_vm_define_funcs_locked (self, core->ctx, target, funcs, user_data,
       destroy);
 }
 
 JSValue
-gum_qjs_vm_new_constructor (GumQjsVm * self,
+gum_quick_vm_new_constructor (GumQuickVm * self,
                             const gchar * name,
-                            GumQjsFunc ctor,
+                            GumQuickFunc ctor,
                             gint length,
                             JSValue proto,
                             gpointer user_data)
 {
   GumQuickCore * core;
   JSContext * ctx;
-  GumQjsHostEntry * e;
+  GumQuickHostEntry * e;
   JSValue fn;
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) &&
-      gum_qjs_vm_is_live_in_scope (self) && name != NULL && ctor != NULL,
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) &&
+      gum_quick_vm_is_live_in_scope (self) && name != NULL && ctor != NULL,
       JS_EXCEPTION);
   core = &self->core;
   ctx = core->ctx;
@@ -2474,7 +2474,7 @@ gum_qjs_vm_new_constructor (GumQjsVm * self,
   if (JS_IsException (fn))
     return fn;
 
-  e = g_new0 (GumQjsHostEntry, 1);
+  e = g_new0 (GumQuickHostEntry, 1);
   e->vm = self;
   e->name = g_strdup (name);
   e->func = ctor;
@@ -2492,7 +2492,7 @@ gum_qjs_vm_new_constructor (GumQjsVm * self,
 }
 
 JSValue
-gum_qjs_call_new_instance (GumQjsCall * call,
+gum_quick_call_new_instance (GumQuickCall * call,
                            JSClassID class_id)
 {
   JSContext * ctx;
@@ -2518,15 +2518,15 @@ gum_qjs_call_new_instance (GumQjsCall * call,
 }
 
 gboolean
-gum_qjs_vm_unwrap (GumQjsVm * self,
+gum_quick_vm_unwrap (GumQuickVm * self,
                    JSValueConst val,
                    JSClassID class_id,
                    gpointer * out_instance)
 {
   GumQuickCore * core;
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) &&
-      gum_qjs_vm_is_live_in_scope (self), FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) &&
+      gum_quick_vm_is_live_in_scope (self), FALSE);
   core = &self->core;
   return _gum_quick_unwrap (core->ctx, (JSValue) val, class_id, core,
       out_instance);
@@ -2545,7 +2545,7 @@ typedef struct
 } GumEvalOp;
 
 static gboolean
-gum_qjs_check_module_eval_result (GumQuickCore * core,
+gum_quick_check_module_eval_result (GumQuickCore * core,
                                   JSContext * ctx,
                                   JSValue val,
                                   GError ** error)
@@ -2556,9 +2556,9 @@ gum_qjs_check_module_eval_result (GumQuickCore * core,
   if (JS_IsException (val))
   {
     JSValue exc = JS_GetException (ctx);
-    gboolean clean_exit = _gum_qjs_vm_is_exit_requested (core->vm);
+    gboolean clean_exit = _gum_quick_vm_is_exit_requested (core->vm);
     if (!clean_exit)
-      gum_qjs_set_error_from_exception (ctx, exc, error);
+      gum_quick_set_error_from_exception (ctx, exc, error);
     JS_FreeValue (ctx, exc);
     return clean_exit;
   }
@@ -2567,9 +2567,9 @@ gum_qjs_check_module_eval_result (GumQuickCore * core,
   if (JS_HasException (ctx))
   {
     JSValue exc = JS_GetException (ctx);
-    gboolean clean_exit = _gum_qjs_vm_is_exit_requested (core->vm);
+    gboolean clean_exit = _gum_quick_vm_is_exit_requested (core->vm);
     if (!clean_exit)
-      gum_qjs_set_error_from_exception (ctx, exc, error);
+      gum_quick_set_error_from_exception (ctx, exc, error);
     JS_FreeValue (ctx, exc);
     JS_FreeValue (ctx, val);
     return clean_exit;
@@ -2589,9 +2589,9 @@ gum_qjs_check_module_eval_result (GumQuickCore * core,
     {
       JSContext * err_ctx = (pctx != NULL) ? pctx : ctx;
       JSValue exc = JS_GetException (err_ctx);
-      gboolean clean_exit = _gum_qjs_vm_is_exit_requested (core->vm);
+      gboolean clean_exit = _gum_quick_vm_is_exit_requested (core->vm);
       if (!clean_exit)
-        gum_qjs_set_error_from_exception (err_ctx, exc, error);
+        gum_quick_set_error_from_exception (err_ctx, exc, error);
       JS_FreeValue (err_ctx, exc);
       JS_FreeValue (ctx, val);
       return clean_exit;
@@ -2600,10 +2600,10 @@ gum_qjs_check_module_eval_result (GumQuickCore * core,
 
   if (JS_PromiseState (ctx, val) == JS_PROMISE_REJECTED)
   {
-    gboolean clean_exit = _gum_qjs_vm_is_exit_requested (core->vm);
+    gboolean clean_exit = _gum_quick_vm_is_exit_requested (core->vm);
     JSValue reason = JS_PromiseResult (ctx, val);
     if (!clean_exit)
-      gum_qjs_set_error_from_exception (ctx, reason, error);
+      gum_quick_set_error_from_exception (ctx, reason, error);
     JS_FreeValue (ctx, reason);
 
     if (core->unhandled_rejections != NULL)
@@ -2627,7 +2627,7 @@ gum_qjs_check_module_eval_result (GumQuickCore * core,
 }
 
 static gboolean
-gum_qjs_word_allows_regex (const gchar * start,
+gum_quick_word_allows_regex (const gchar * start,
                            gsize len)
 {
   static const gchar * const k_words[] = {
@@ -2643,7 +2643,7 @@ gum_qjs_word_allows_regex (const gchar * start,
 }
 
 static const gchar *
-gum_qjs_skip_regex_literal (const gchar * p)
+gum_quick_skip_regex_literal (const gchar * p)
 {
   gboolean in_class = FALSE;
 
@@ -2672,7 +2672,7 @@ gum_qjs_skip_regex_literal (const gchar * p)
 }
 
 static const gchar *
-gum_qjs_skip_template_literal (const gchar * p)
+gum_quick_skip_template_literal (const gchar * p)
 {
   p++; /* skip opening '`' */
   while (*p != '\0')
@@ -2714,7 +2714,7 @@ gum_qjs_skip_template_literal (const gchar * p)
         }
         else if (*p == '`')
         {
-          p = gum_qjs_skip_template_literal (p);
+          p = gum_quick_skip_template_literal (p);
         }
         else
         {
@@ -2733,7 +2733,7 @@ gum_qjs_skip_template_literal (const gchar * p)
 }
 
 static gboolean
-gum_qjs_source_is_module (const gchar * source,
+gum_quick_source_is_module (const gchar * source,
                           const gchar * filename)
 {
   const gchar * p = source;
@@ -2788,7 +2788,7 @@ gum_qjs_source_is_module (const gchar * source,
     }
     if (ch == '/' && allow_regex)
     {
-      p = gum_qjs_skip_regex_literal (p);
+      p = gum_quick_skip_regex_literal (p);
       stmt_start = FALSE;
       allow_regex = FALSE;
       after_dot = FALSE;
@@ -2814,7 +2814,7 @@ gum_qjs_source_is_module (const gchar * source,
     }
     if (ch == '`')
     {
-      p = gum_qjs_skip_template_literal (p);
+      p = gum_quick_skip_template_literal (p);
       stmt_start = FALSE;
       allow_regex = FALSE;
       after_dot = FALSE;
@@ -2885,7 +2885,7 @@ gum_qjs_source_is_module (const gchar * source,
       p++;
       while (g_ascii_isalnum (*p) || *p == '_' || *p == '$')
         p++;
-      allow_regex = gum_qjs_word_allows_regex (word_start,
+      allow_regex = gum_quick_word_allows_regex (word_start,
           (gsize) (p - word_start));
       after_dot = FALSE;
     }
@@ -2910,7 +2910,7 @@ gum_qjs_source_is_module (const gchar * source,
 }
 
 static void
-gum_qjs_vm_do_eval (GumQjsVm * self,
+gum_quick_vm_do_eval (GumQuickVm * self,
                     gpointer data)
 {
   GumEvalOp * op = data;
@@ -2922,7 +2922,7 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
   const gchar * src;
   gsize len;
 
-  if (!gum_qjs_vm_is_live (self))
+  if (!gum_quick_vm_is_live (self))
   {
     g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
         "VM is closed");
@@ -2970,12 +2970,12 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
       JSValue ep = g_array_index (pkg->entrypoints, JSValue, i);
       JSValue res = JS_EvalFunction (ctx, ep);
       g_array_index (pkg->entrypoints, JSValue, i) = JS_UNDEFINED;
-      if (!gum_qjs_check_module_eval_result (core, ctx, res, &op->error))
+      if (!gum_quick_check_module_eval_result (core, ctx, res, &op->error))
       {
         op->ok = FALSE;
         break;
       }
-      if (_gum_qjs_vm_is_exit_requested (self))
+      if (_gum_quick_vm_is_exit_requested (self))
         break;
     }
     /* Remaining unevaluated entrypoints are freed by gum_es_program_free(). */
@@ -2984,28 +2984,28 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
     return;
   }
 
-  stripped = _gum_qjs_strip_shebang (op->source);
+  stripped = _gum_quick_strip_shebang (op->source);
   src = (stripped != NULL) ? stripped : op->source;
   len = strlen (src);
 
-  if (!op->want_result && gum_qjs_source_is_module (src, op->filename))
+  if (!op->want_result && gum_quick_source_is_module (src, op->filename))
   {
     JSValue compiled = JS_Eval (ctx, src, len, fname,
         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
     if (JS_IsException (compiled))
     {
       JSValue exc = JS_GetException (ctx);
-      gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+      gum_quick_set_error_from_exception (ctx, exc, &op->error);
       JS_FreeValue (ctx, exc);
       op->ok = FALSE;
     }
     else
     {
       JSModuleDef * mod = JS_VALUE_GET_PTR (compiled);
-      _gum_qjs_populate_import_meta (ctx, mod, fname);
+      _gum_quick_populate_import_meta (ctx, mod, fname);
 
       JSValue res = JS_EvalFunction (ctx, compiled);
-      op->ok = gum_qjs_check_module_eval_result (core, ctx, res, &op->error);
+      op->ok = gum_quick_check_module_eval_result (core, ctx, res, &op->error);
     }
   }
   else
@@ -3015,13 +3015,13 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
     if (JS_IsException (res))
     {
       JSValue exc = JS_GetException (ctx);
-      if (_gum_qjs_vm_is_exit_requested (self))
+      if (_gum_quick_vm_is_exit_requested (self))
       {
         op->ok = TRUE;
       }
       else
       {
-        gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+        gum_quick_set_error_from_exception (ctx, exc, &op->error);
         op->ok = FALSE;
       }
       JS_FreeValue (ctx, exc);
@@ -3031,7 +3031,7 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
       op->ok = TRUE;
       if (op->want_result)
       {
-        op->result = gum_qjs_js_to_variant (ctx, res, &op->error);
+        op->result = gum_quick_js_to_variant (ctx, res, &op->error);
         if (op->error != NULL)
           op->ok = FALSE;
       }
@@ -3044,16 +3044,16 @@ gum_qjs_vm_do_eval (GumQjsVm * self,
 }
 
 gboolean
-gum_qjs_vm_exec (GumQjsVm * self,
+gum_quick_vm_exec (GumQuickVm * self,
                  const gchar * source,
                  const gchar * filename,
                  GError ** error)
 {
   GumEvalOp op = { .source = source, .filename = filename, .want_result = FALSE };
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) && source != NULL, FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && source != NULL, FALSE);
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed) ||
-      !gum_qjs_vm_run_sync (self, gum_qjs_vm_do_eval, &op))
+      !gum_quick_vm_run_sync (self, gum_quick_vm_do_eval, &op))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
     return FALSE;
@@ -3065,16 +3065,16 @@ gum_qjs_vm_exec (GumQjsVm * self,
 }
 
 GVariant *
-gum_qjs_vm_eval (GumQjsVm * self,
+gum_quick_vm_eval (GumQuickVm * self,
                  const gchar * source,
                  const gchar * filename,
                  GError ** error)
 {
   GumEvalOp op = { .source = source, .filename = filename, .want_result = TRUE };
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) && source != NULL, NULL);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && source != NULL, NULL);
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed) ||
-      !gum_qjs_vm_run_sync (self, gum_qjs_vm_do_eval, &op))
+      !gum_quick_vm_run_sync (self, gum_quick_vm_do_eval, &op))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
     return NULL;
@@ -3090,14 +3090,14 @@ gum_qjs_vm_eval (GumQjsVm * self,
 }
 
 GBytes *
-gum_qjs_vm_compile (GumQjsVm * self,
+gum_quick_vm_compile (GumQuickVm * self,
                     const gchar * source,
                     const gchar * filename,
                     GError ** error)
 {
   const gchar * fname = (filename != NULL) ? filename : "<compile>";
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) && source != NULL, NULL);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && source != NULL, NULL);
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
@@ -3116,7 +3116,7 @@ typedef struct
 } GumLoadBytesOp;
 
 static void
-gum_qjs_vm_do_load_bytes (GumQjsVm * self,
+gum_quick_vm_do_load_bytes (GumQuickVm * self,
                           gpointer data)
 {
   GumLoadBytesOp * op = data;
@@ -3127,7 +3127,7 @@ gum_qjs_vm_do_load_bytes (GumQjsVm * self,
   gconstpointer raw = g_bytes_get_data (op->bytecode, &size);
   JSValue val;
 
-  if (!gum_qjs_vm_is_live (self))
+  if (!gum_quick_vm_is_live (self))
   {
     g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
         "VM is closed");
@@ -3143,7 +3143,7 @@ gum_qjs_vm_do_load_bytes (GumQjsVm * self,
   if (JS_IsException (val))
   {
     JSValue exc = JS_GetException (ctx);
-    gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+    gum_quick_set_error_from_exception (ctx, exc, &op->error);
     JS_FreeValue (ctx, exc);
     op->ok = FALSE;
   }
@@ -3154,7 +3154,7 @@ gum_qjs_vm_do_load_bytes (GumQjsVm * self,
     {
       /* JS_ResolveModule() already frees @val on failure via js_free_modules(). */
       JSValue exc = JS_GetException (ctx);
-      gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+      gum_quick_set_error_from_exception (ctx, exc, &op->error);
       JS_FreeValue (ctx, exc);
       op->ok = FALSE;
     }
@@ -3163,18 +3163,18 @@ gum_qjs_vm_do_load_bytes (GumQjsVm * self,
       JSValue res = JS_EvalFunction (ctx, val);
       if (is_mod)
       {
-        op->ok = gum_qjs_check_module_eval_result (core, ctx, res, &op->error);
+        op->ok = gum_quick_check_module_eval_result (core, ctx, res, &op->error);
       }
       else if (JS_IsException (res))
       {
         JSValue exc = JS_GetException (ctx);
-        if (_gum_qjs_vm_is_exit_requested (self))
+        if (_gum_quick_vm_is_exit_requested (self))
         {
           op->ok = TRUE;
         }
         else
         {
-          gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+          gum_quick_set_error_from_exception (ctx, exc, &op->error);
           op->ok = FALSE;
         }
         JS_FreeValue (ctx, exc);
@@ -3191,15 +3191,15 @@ gum_qjs_vm_do_load_bytes (GumQjsVm * self,
 }
 
 gboolean
-gum_qjs_vm_load_bytes (GumQjsVm * self,
+gum_quick_vm_load_bytes (GumQuickVm * self,
                        GBytes * bytecode,
                        GError ** error)
 {
   GumLoadBytesOp op = { .bytecode = bytecode };
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) && bytecode != NULL, FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && bytecode != NULL, FALSE);
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed) ||
-      !gum_qjs_vm_run_sync (self, gum_qjs_vm_do_load_bytes, &op))
+      !gum_quick_vm_run_sync (self, gum_quick_vm_do_load_bytes, &op))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
     return FALSE;
@@ -3211,7 +3211,7 @@ gum_qjs_vm_load_bytes (GumQjsVm * self,
 }
 
 gboolean
-gum_qjs_vm_dofile (GumQjsVm * self,
+gum_quick_vm_dofile (GumQuickVm * self,
                    const gchar * path,
                    GError ** error)
 {
@@ -3221,7 +3221,7 @@ gum_qjs_vm_dofile (GumQjsVm * self,
   gchar * abs_path;
   gboolean ok;
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) && path != NULL, FALSE);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && path != NULL, FALSE);
 
   if (!g_file_get_contents (path, &contents, &len, error))
     return FALSE;
@@ -3231,17 +3231,17 @@ gum_qjs_vm_dofile (GumQjsVm * self,
       ? g_strdup (resolved)
       : g_canonicalize_filename (path, NULL);
   free (resolved);
-  gum_qjs_vm_set_script_path (self, abs_path);
+  gum_quick_vm_set_script_path (self, abs_path);
 
   if (g_str_has_suffix (path, ".qjs") || g_str_has_suffix (path, ".qjsc"))
   {
     GBytes * b = g_bytes_new_take (contents, len);
-    ok = gum_qjs_vm_load_bytes (self, b, error);
+    ok = gum_quick_vm_load_bytes (self, b, error);
     g_bytes_unref (b);
   }
   else
   {
-    ok = gum_qjs_vm_exec (self, contents, abs_path, error);
+    ok = gum_quick_vm_exec (self, contents, abs_path, error);
     g_free (contents);
   }
 
@@ -3254,7 +3254,7 @@ gum_qjs_vm_dofile (GumQjsVm * self,
 typedef struct
 {
   const gchar * func_path;
-  GumQjsCallback * cb_handle;
+  GumQuickCallback * cb_handle;
   GVariant * args;
   gboolean ok;
   GVariant * result;
@@ -3262,7 +3262,7 @@ typedef struct
 } GumCallOp;
 
 static void
-gum_qjs_vm_do_call (GumQjsVm * self,
+gum_quick_vm_do_call (GumQuickVm * self,
                     gpointer data)
 {
   GumCallOp * op = data;
@@ -3275,7 +3275,7 @@ gum_qjs_vm_do_call (GumQjsVm * self,
   int argc = 0;
   JSValue res;
 
-  if (!gum_qjs_vm_is_live (self))
+  if (!gum_quick_vm_is_live (self))
   {
     g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
         "VM is closed");
@@ -3307,7 +3307,7 @@ gum_qjs_vm_do_call (GumQjsVm * self,
     JSValue parent = JS_UNDEFINED;
     gboolean had_parent = FALSE;
 
-    if (!gum_qjs_resolve_path (ctx, op->func_path, &parent, &fn, &had_parent,
+    if (!gum_quick_resolve_path (ctx, op->func_path, &parent, &fn, &had_parent,
         &op->error))
     {
       _gum_quick_scope_leave (&scope);
@@ -3330,29 +3330,29 @@ gum_qjs_vm_do_call (GumQjsVm * self,
       JS_FreeValue (ctx, parent);
   }
 
-  argv = gum_qjs_unpack_call_args (ctx, op->args, &argc);
+  argv = gum_quick_unpack_call_args (ctx, op->args, &argc);
   res = JS_Call (ctx, fn, this_val, argc, argv);
-  gum_qjs_free_call_args (ctx, argv, argc);
+  gum_quick_free_call_args (ctx, argv, argc);
   JS_FreeValue (ctx, fn);
   JS_FreeValue (ctx, this_val);
 
   if (JS_IsException (res))
   {
     JSValue exc = JS_GetException (ctx);
-    if (_gum_qjs_vm_is_exit_requested (self))
+    if (_gum_quick_vm_is_exit_requested (self))
     {
       op->ok = TRUE;
     }
     else
     {
-      gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+      gum_quick_set_error_from_exception (ctx, exc, &op->error);
       op->ok = FALSE;
     }
     JS_FreeValue (ctx, exc);
   }
   else
   {
-    op->result = gum_qjs_js_to_variant (ctx, res, &op->error);
+    op->result = gum_quick_js_to_variant (ctx, res, &op->error);
     op->ok = (op->error == NULL);
     JS_FreeValue (ctx, res);
   }
@@ -3361,7 +3361,7 @@ gum_qjs_vm_do_call (GumQjsVm * self,
 }
 
 GVariant *
-gum_qjs_vm_call (GumQjsVm * self,
+gum_quick_vm_call (GumQuickVm * self,
                  const gchar * func_path,
                  GVariant * args,
                  GError ** error)
@@ -3371,7 +3371,7 @@ gum_qjs_vm_call (GumQjsVm * self,
   if (args != NULL)
     g_variant_ref_sink (args);
 
-  if (!GUM_IS_QJS_VM (self) || g_atomic_int_get (&self->closing) ||
+  if (!GUM_IS_QUICK_VM (self) || g_atomic_int_get (&self->closing) ||
       g_atomic_int_get (&self->closed))
   {
     g_clear_pointer (&args, g_variant_unref);
@@ -3380,7 +3380,7 @@ gum_qjs_vm_call (GumQjsVm * self,
   }
 
   op.args = args;
-  if (!gum_qjs_vm_run_sync (self, gum_qjs_vm_do_call, &op))
+  if (!gum_quick_vm_run_sync (self, gum_quick_vm_do_call, &op))
   {
     g_clear_pointer (&args, g_variant_unref);
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
@@ -3398,7 +3398,7 @@ gum_qjs_vm_call (GumQjsVm * self,
 }
 
 GVariant *
-gum_qjs_vm_call_va (GumQjsVm * self,
+gum_quick_vm_call_va (GumQuickVm * self,
                     const gchar * func_path,
                     GError ** error,
                     const gchar * format,
@@ -3414,21 +3414,21 @@ gum_qjs_vm_call_va (GumQjsVm * self,
     va_end (ap);
   }
 
-  return gum_qjs_vm_call (self, func_path, args, error);
+  return gum_quick_vm_call (self, func_path, args, error);
 }
 
 static void
-gum_qjs_async_call_dispatch_free (GumQjsAsyncCallDispatch * d)
+gum_quick_async_call_dispatch_free (GumQuickAsyncCallDispatch * d)
 {
   if (d->destroy != NULL)
     d->destroy (d->user_data);
   g_clear_pointer (&d->result, g_variant_unref);
   g_clear_error (&d->error);
-  g_slice_free (GumQjsAsyncCallDispatch, d);
+  g_slice_free (GumQuickAsyncCallDispatch, d);
 }
 
 static gboolean
-gum_qjs_async_call_dispatch_run (GumQjsAsyncCallDispatch * d)
+gum_quick_async_call_dispatch_run (GumQuickAsyncCallDispatch * d)
 {
   if (d->callback != NULL)
     d->callback (d->result, d->error, d->user_data);
@@ -3436,11 +3436,11 @@ gum_qjs_async_call_dispatch_run (GumQjsAsyncCallDispatch * d)
 }
 
 static void
-gum_qjs_deliver_async_call (GumQjsAsyncCallBox * box,
+gum_quick_deliver_async_call (GumQuickAsyncCallBox * box,
                             GVariant * result,
                             GError * error)
 {
-  GumQjsAsyncCallReady cb = box->callback;
+  GumQuickAsyncCallReady cb = box->callback;
   gpointer ud = box->user_data;
   GDestroyNotify destroy = box->destroy;
   GMainContext * reply_ctx = g_steal_pointer (&box->reply_context);
@@ -3462,7 +3462,7 @@ gum_qjs_deliver_async_call (GumQjsAsyncCallBox * box,
     return;
   }
 
-  GumQjsAsyncCallDispatch * d = g_slice_new (GumQjsAsyncCallDispatch);
+  GumQuickAsyncCallDispatch * d = g_slice_new (GumQuickAsyncCallDispatch);
   d->callback = cb;
   d->result = result;
   d->error = error;
@@ -3470,8 +3470,8 @@ gum_qjs_deliver_async_call (GumQjsAsyncCallBox * box,
   d->destroy = destroy;
 
   GSource * src = g_idle_source_new ();
-  g_source_set_callback (src, (GSourceFunc) gum_qjs_async_call_dispatch_run,
-      d, (GDestroyNotify) gum_qjs_async_call_dispatch_free);
+  g_source_set_callback (src, (GSourceFunc) gum_quick_async_call_dispatch_run,
+      d, (GDestroyNotify) gum_quick_async_call_dispatch_free);
   g_source_attach (src, reply_ctx);
   g_source_unref (src);
   g_main_context_wakeup (reply_ctx);
@@ -3479,10 +3479,10 @@ gum_qjs_deliver_async_call (GumQjsAsyncCallBox * box,
 }
 
 static void
-gum_qjs_async_call_box_finalize (JSRuntime * rt,
+gum_quick_async_call_box_finalize (JSRuntime * rt,
                                  JSValue val)
 {
-  GumQjsAsyncCallBox * box = JS_GetOpaque (val, JS_GetClassID (val));
+  GumQuickAsyncCallBox * box = JS_GetOpaque (val, JS_GetClassID (val));
   (void) rt;
   if (box == NULL)
     return;
@@ -3491,12 +3491,12 @@ gum_qjs_async_call_box_finalize (JSRuntime * rt,
   {
     if (box->dispatch_reply_async && box->reply_context != NULL)
     {
-      GumQjsAsyncCallDispatch * d = g_slice_new0 (GumQjsAsyncCallDispatch);
+      GumQuickAsyncCallDispatch * d = g_slice_new0 (GumQuickAsyncCallDispatch);
       d->user_data = box->user_data;
       d->destroy = box->destroy;
       GSource * src = g_idle_source_new ();
-      g_source_set_callback (src, (GSourceFunc) gum_qjs_async_call_dispatch_run,
-          d, (GDestroyNotify) gum_qjs_async_call_dispatch_free);
+      g_source_set_callback (src, (GSourceFunc) gum_quick_async_call_dispatch_run,
+          d, (GDestroyNotify) gum_quick_async_call_dispatch_free);
       g_source_attach (src, box->reply_context);
       g_source_unref (src);
       g_main_context_wakeup (box->reply_context);
@@ -3512,14 +3512,14 @@ gum_qjs_async_call_box_finalize (JSRuntime * rt,
 }
 
 static JSValue
-gum_qjs_async_call_on_settled (JSContext * ctx,
+gum_quick_async_call_on_settled (JSContext * ctx,
                                JSValueConst this_val,
                                int argc,
                                JSValueConst * argv,
                                int magic,
                                JSValue * func_data)
 {
-  GumQjsAsyncCallBox * box =
+  GumQuickAsyncCallBox * box =
       JS_GetOpaque (func_data[0], JS_GetClassID (func_data[0]));
   (void) this_val;
 
@@ -3530,18 +3530,18 @@ gum_qjs_async_call_on_settled (JSContext * ctx,
   {
     GError * err = NULL;
     GVariant * res = (argc > 0)
-        ? gum_qjs_js_to_variant (ctx, argv[0], &err) : NULL;
-    gum_qjs_deliver_async_call (box, res, err);
+        ? gum_quick_js_to_variant (ctx, argv[0], &err) : NULL;
+    gum_quick_deliver_async_call (box, res, err);
   }
   else
   {
     GError * err = NULL;
     if (argc > 0)
-      gum_qjs_set_error_from_exception (ctx, argv[0], &err);
+      gum_quick_set_error_from_exception (ctx, argv[0], &err);
     else
       g_set_error_literal (&err, GUM_ERROR, GUM_ERROR_FAILED,
           "Promise rejected");
-    gum_qjs_deliver_async_call (box, NULL, err);
+    gum_quick_deliver_async_call (box, NULL, err);
   }
 
   return JS_UNDEFINED;
@@ -3550,20 +3550,20 @@ gum_qjs_async_call_on_settled (JSContext * ctx,
 typedef struct
 {
   gchar * func_path;
-  GumQjsCallback * cb_handle;
+  GumQuickCallback * cb_handle;
   GVariant * args;
   GMainContext * reply_context;
   gboolean dispatch_reply_async;
-  GumQjsAsyncCallReady callback;
+  GumQuickAsyncCallReady callback;
   gpointer user_data;
   GDestroyNotify destroy;
 } GumAsyncCallJob;
 
 static void
-gum_qjs_async_call_job_free (GumAsyncCallJob * job)
+gum_quick_async_call_job_free (GumAsyncCallJob * job)
 {
   g_free (job->func_path);
-  g_clear_pointer (&job->cb_handle, gum_qjs_callback_unref);
+  g_clear_pointer (&job->cb_handle, gum_quick_callback_unref);
   g_clear_pointer (&job->args, g_variant_unref);
   g_clear_pointer (&job->reply_context, g_main_context_unref);
   if (job->destroy != NULL)
@@ -3572,11 +3572,11 @@ gum_qjs_async_call_job_free (GumAsyncCallJob * job)
 }
 
 static void
-gum_qjs_vm_do_call_async_job (GumQjsVm * self,
+gum_quick_vm_do_call_async_job (GumQuickVm * self,
                               gpointer data)
 {
   GumAsyncCallJob * job = data;
-  GumQjsAsyncCallBox * box;
+  GumQuickAsyncCallBox * box;
   GumQuickCore * core;
   GumQuickScope scope;
   JSContext * ctx;
@@ -3587,7 +3587,7 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
   JSValue res;
   GError * err = NULL;
 
-  box = g_new0 (GumQjsAsyncCallBox, 1);
+  box = g_new0 (GumQuickAsyncCallBox, 1);
   g_weak_ref_init (&box->vm_ref, self);
   box->reply_context = g_steal_pointer (&job->reply_context);
   box->dispatch_reply_async = job->dispatch_reply_async;
@@ -3596,10 +3596,10 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
   box->destroy = job->destroy;
   job->destroy = NULL;
 
-  if (!gum_qjs_vm_is_live (self))
+  if (!gum_quick_vm_is_live (self))
   {
     g_set_error_literal (&err, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
-    gum_qjs_deliver_async_call (box, NULL, err);
+    gum_quick_deliver_async_call (box, NULL, err);
     g_weak_ref_clear (&box->vm_ref);
     g_free (box);
     return;
@@ -3621,7 +3621,7 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
       g_set_error_literal (&err, GUM_ERROR, GUM_ERROR_FAILED,
           "JS callback is no longer valid");
       _gum_quick_scope_leave (&scope);
-      gum_qjs_deliver_async_call (box, NULL, err);
+      gum_quick_deliver_async_call (box, NULL, err);
       g_weak_ref_clear (&box->vm_ref);
       g_free (box);
       return;
@@ -3632,11 +3632,11 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
     JSValue parent = JS_UNDEFINED;
     gboolean had_parent = FALSE;
 
-    if (!gum_qjs_resolve_path (ctx, job->func_path, &parent, &fn, &had_parent,
+    if (!gum_quick_resolve_path (ctx, job->func_path, &parent, &fn, &had_parent,
         &err))
     {
       _gum_quick_scope_leave (&scope);
-      gum_qjs_deliver_async_call (box, NULL, err);
+      gum_quick_deliver_async_call (box, NULL, err);
       g_weak_ref_clear (&box->vm_ref);
       g_free (box);
       return;
@@ -3649,7 +3649,7 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
       JS_FreeValue (ctx, fn);
       JS_FreeValue (ctx, parent);
       _gum_quick_scope_leave (&scope);
-      gum_qjs_deliver_async_call (box, NULL, err);
+      gum_quick_deliver_async_call (box, NULL, err);
       g_weak_ref_clear (&box->vm_ref);
       g_free (box);
       return;
@@ -3661,20 +3661,20 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
       JS_FreeValue (ctx, parent);
   }
 
-  argv = gum_qjs_unpack_call_args (ctx, job->args, &argc);
+  argv = gum_quick_unpack_call_args (ctx, job->args, &argc);
   res = JS_Call (ctx, fn, this_val, argc, argv);
-  gum_qjs_free_call_args (ctx, argv, argc);
+  gum_quick_free_call_args (ctx, argv, argc);
   JS_FreeValue (ctx, fn);
   JS_FreeValue (ctx, this_val);
 
   if (JS_IsException (res))
   {
     JSValue exc = JS_GetException (ctx);
-    if (!_gum_qjs_vm_is_exit_requested (self))
-      gum_qjs_set_error_from_exception (ctx, exc, &err);
+    if (!_gum_quick_vm_is_exit_requested (self))
+      gum_quick_set_error_from_exception (ctx, exc, &err);
     JS_FreeValue (ctx, exc);
     _gum_quick_scope_leave (&scope);
-    gum_qjs_deliver_async_call (box, NULL, err);
+    gum_quick_deliver_async_call (box, NULL, err);
     g_weak_ref_clear (&box->vm_ref);
     g_free (box);
     return;
@@ -3689,19 +3689,19 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
       JS_SetOpaque (box_obj, box);
 
       JSValue handlers[2];
-      handlers[0] = JS_NewCFunctionData (ctx, gum_qjs_async_call_on_settled,
+      handlers[0] = JS_NewCFunctionData (ctx, gum_quick_async_call_on_settled,
           1, 0, 1, &box_obj);
-      handlers[1] = JS_NewCFunctionData (ctx, gum_qjs_async_call_on_settled,
+      handlers[1] = JS_NewCFunctionData (ctx, gum_quick_async_call_on_settled,
           1, 1, 1, &box_obj);
 
       JSValue chained = JS_Call (ctx, then_fn, res, 2, handlers);
       if (JS_IsException (chained))
       {
         JSValue exc = JS_GetException (ctx);
-        gum_qjs_set_error_from_exception (ctx, exc, &err);
+        gum_quick_set_error_from_exception (ctx, exc, &err);
         JS_FreeValue (ctx, exc);
         if (box->callback != NULL || box->destroy != NULL)
-          gum_qjs_deliver_async_call (box, NULL, err);
+          gum_quick_deliver_async_call (box, NULL, err);
         else
           g_clear_error (&err);
       }
@@ -3724,21 +3724,21 @@ gum_qjs_vm_do_call_async_job (GumQjsVm * self,
       JS_FreeValue (ctx, then_fn);
   }
 
-  GVariant * out = gum_qjs_js_to_variant (ctx, res, &err);
+  GVariant * out = gum_quick_js_to_variant (ctx, res, &err);
   JS_FreeValue (ctx, res);
   _gum_quick_scope_leave (&scope);
 
-  gum_qjs_deliver_async_call (box, out, err);
+  gum_quick_deliver_async_call (box, out, err);
   g_weak_ref_clear (&box->vm_ref);
   g_free (box);
 }
 
 static void
-gum_qjs_vm_call_async_internal (GumQjsVm * self,
+gum_quick_vm_call_async_internal (GumQuickVm * self,
                                 const gchar * func_path,
-                                GumQjsCallback * cb_handle,
+                                GumQuickCallback * cb_handle,
                                 GVariant * args,
-                                GumQjsAsyncCallReady callback,
+                                GumQuickAsyncCallReady callback,
                                 gpointer user_data,
                                 GDestroyNotify destroy)
 {
@@ -3747,7 +3747,7 @@ gum_qjs_vm_call_async_internal (GumQjsVm * self,
   if (args != NULL)
     g_variant_ref_sink (args);
 
-  if (!GUM_IS_QJS_VM (self) || g_atomic_int_get (&self->closing) ||
+  if (!GUM_IS_QUICK_VM (self) || g_atomic_int_get (&self->closing) ||
       g_atomic_int_get (&self->closed) || self->js_context == NULL)
   {
     GError * err = g_error_new_literal (GUM_ERROR, GUM_ERROR_FAILED,
@@ -3761,11 +3761,11 @@ gum_qjs_vm_call_async_internal (GumQjsVm * self,
     return;
   }
 
-  on_js_thread = gum_qjs_vm_is_on_js_thread (self);
+  on_js_thread = gum_quick_vm_is_on_js_thread (self);
 
   GumAsyncCallJob * job = g_new0 (GumAsyncCallJob, 1);
   job->func_path = g_strdup (func_path);
-  job->cb_handle = (cb_handle != NULL) ? gum_qjs_callback_ref (cb_handle) : NULL;
+  job->cb_handle = (cb_handle != NULL) ? gum_quick_callback_ref (cb_handle) : NULL;
   job->args = args;
   job->reply_context = g_main_context_ref_thread_default ();
   job->dispatch_reply_async = !on_js_thread;
@@ -3777,27 +3777,27 @@ gum_qjs_vm_call_async_internal (GumQjsVm * self,
   {
     GMainContext * js_ctx = g_main_context_ref (self->js_context);
     g_main_context_push_thread_default (js_ctx);
-    gum_qjs_vm_do_call_async_job (self, job);
+    gum_quick_vm_do_call_async_job (self, job);
     g_main_context_pop_thread_default (js_ctx);
     g_main_context_unref (js_ctx);
-    gum_qjs_async_call_job_free (job);
+    gum_quick_async_call_job_free (job);
   }
   else
   {
-    gum_qjs_vm_post_job (self, gum_qjs_vm_do_call_async_job, job,
-        (GDestroyNotify) gum_qjs_async_call_job_free);
+    gum_quick_vm_post_job (self, gum_quick_vm_do_call_async_job, job,
+        (GDestroyNotify) gum_quick_async_call_job_free);
   }
 }
 
 void
-gum_qjs_vm_call_async (GumQjsVm * self,
+gum_quick_vm_call_async (GumQuickVm * self,
                        const gchar * func_path,
                        GVariant * args,
-                       GumQjsAsyncCallReady callback,
+                       GumQuickAsyncCallReady callback,
                        gpointer user_data,
                        GDestroyNotify destroy)
 {
-  gum_qjs_vm_call_async_internal (self, func_path, NULL, args, callback,
+  gum_quick_vm_call_async_internal (self, func_path, NULL, args, callback,
       user_data, destroy);
 }
 
@@ -3812,7 +3812,7 @@ typedef struct
 } GumGlobalOp;
 
 static void
-gum_qjs_vm_do_global (GumQjsVm * self,
+gum_quick_vm_do_global (GumQuickVm * self,
                       gpointer data)
 {
   GumGlobalOp * op = data;
@@ -3820,7 +3820,7 @@ gum_qjs_vm_do_global (GumQjsVm * self,
   GumQuickScope scope;
   JSContext * ctx;
 
-  if (!gum_qjs_vm_is_live (self))
+  if (!gum_quick_vm_is_live (self))
   {
     g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
         "VM is closed");
@@ -3867,7 +3867,7 @@ gum_qjs_vm_do_global (GumQjsVm * self,
       if (JS_IsException (next))
       {
         JSValue exc = JS_GetException (ctx);
-        gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+        gum_quick_set_error_from_exception (ctx, exc, &op->error);
         JS_FreeValue (ctx, exc);
         JS_FreeValue (ctx, cur);
         g_strfreev (parts);
@@ -3882,7 +3882,7 @@ gum_qjs_vm_do_global (GumQjsVm * self,
             JS_DupValue (ctx, next), JS_PROP_C_W_E) < 0)
         {
           JSValue exc = JS_GetException (ctx);
-          gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+          gum_quick_set_error_from_exception (ctx, exc, &op->error);
           JS_FreeValue (ctx, exc);
           JS_FreeValue (ctx, next);
           JS_FreeValue (ctx, cur);
@@ -3895,11 +3895,11 @@ gum_qjs_vm_do_global (GumQjsVm * self,
       cur = next;
     }
 
-    JSValue jv = gum_qjs_variant_to_js (ctx, op->value);
+    JSValue jv = gum_quick_variant_to_js (ctx, op->value);
     if (JS_SetPropertyStr (ctx, cur, parts[count - 1], jv) < 0)
     {
       JSValue exc = JS_GetException (ctx);
-      gum_qjs_set_error_from_exception (ctx, exc, &op->error);
+      gum_quick_set_error_from_exception (ctx, exc, &op->error);
       JS_FreeValue (ctx, exc);
       op->ok = FALSE;
     }
@@ -3914,9 +3914,9 @@ gum_qjs_vm_do_global (GumQjsVm * self,
   else
   {
     JSValue val = JS_UNDEFINED;
-    if (gum_qjs_resolve_path (ctx, op->path, NULL, &val, NULL, &op->error))
+    if (gum_quick_resolve_path (ctx, op->path, NULL, &val, NULL, &op->error))
     {
-      op->out = gum_qjs_js_to_variant (ctx, val, &op->error);
+      op->out = gum_quick_js_to_variant (ctx, val, &op->error);
       op->ok = (op->error == NULL);
       JS_FreeValue (ctx, val);
     }
@@ -3926,7 +3926,7 @@ gum_qjs_vm_do_global (GumQjsVm * self,
 }
 
 gboolean
-gum_qjs_vm_set_global (GumQjsVm * self,
+gum_quick_vm_set_global (GumQuickVm * self,
                        const gchar * path,
                        GVariant * value,
                        GError ** error)
@@ -3936,7 +3936,7 @@ gum_qjs_vm_set_global (GumQjsVm * self,
   if (value != NULL)
     g_variant_ref_sink (value);
 
-  if (!GUM_IS_QJS_VM (self) || g_atomic_int_get (&self->closing) ||
+  if (!GUM_IS_QUICK_VM (self) || g_atomic_int_get (&self->closing) ||
       g_atomic_int_get (&self->closed))
   {
     g_clear_pointer (&value, g_variant_unref);
@@ -3945,7 +3945,7 @@ gum_qjs_vm_set_global (GumQjsVm * self,
   }
 
   op.value = value;
-  if (!gum_qjs_vm_run_sync (self, gum_qjs_vm_do_global, &op))
+  if (!gum_quick_vm_run_sync (self, gum_quick_vm_do_global, &op))
   {
     g_clear_pointer (&value, g_variant_unref);
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
@@ -3959,15 +3959,15 @@ gum_qjs_vm_set_global (GumQjsVm * self,
 }
 
 GVariant *
-gum_qjs_vm_get_global (GumQjsVm * self,
+gum_quick_vm_get_global (GumQuickVm * self,
                        const gchar * path,
                        GError ** error)
 {
   GumGlobalOp op = { .path = path, .is_set = FALSE };
 
-  if (!GUM_IS_QJS_VM (self) || g_atomic_int_get (&self->closing) ||
+  if (!GUM_IS_QUICK_VM (self) || g_atomic_int_get (&self->closing) ||
       g_atomic_int_get (&self->closed) ||
-      !gum_qjs_vm_run_sync (self, gum_qjs_vm_do_global, &op))
+      !gum_quick_vm_run_sync (self, gum_quick_vm_do_global, &op))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
     return NULL;
@@ -3985,7 +3985,7 @@ gum_qjs_vm_get_global (GumQjsVm * self,
 /* ── Unified GumJS Call Primitives (backed by gumquickvalue.c) ───────────── */
 
 gboolean
-gum_qjs_call_parse_args (GumQjsCall * call,
+gum_quick_call_parse_args (GumQuickCall * call,
                          const gchar * format,
                          ...)
 {
@@ -4002,7 +4002,7 @@ gum_qjs_call_parse_args (GumQjsCall * call,
 }
 
 GBytes *
-gum_qjs_call_steal_bytes (GumQjsCall * call,
+gum_quick_call_steal_bytes (GumQuickCall * call,
                           GBytes * bytes)
 {
   g_return_val_if_fail (call != NULL && call->_args != NULL, bytes);
@@ -4010,24 +4010,24 @@ gum_qjs_call_steal_bytes (GumQjsCall * call,
 }
 
 GVariant *
-gum_qjs_call_steal_variant (GumQjsCall * call,
+gum_quick_call_steal_variant (GumQuickCall * call,
                             GVariant * variant)
 {
   g_return_val_if_fail (call != NULL && call->_args != NULL, variant);
   return _gum_quick_args_steal_variant ((GumQuickArgs *) call->_args, variant);
 }
 
-GumQjsCallback *
-gum_qjs_call_dup_callback (GumQjsCall * call,
+GumQuickCallback *
+gum_quick_call_dup_callback (GumQuickCall * call,
                            JSValueConst func)
 {
-  GumQjsCallback * cb;
+  GumQuickCallback * cb;
 
   g_return_val_if_fail (call != NULL && call->vm != NULL, NULL);
-  if (!gum_qjs_vm_is_live (call->vm) || !JS_IsFunction (call->ctx, func))
+  if (!gum_quick_vm_is_live (call->vm) || !JS_IsFunction (call->ctx, func))
     return NULL;
 
-  cb = g_new0 (GumQjsCallback, 1);
+  cb = g_new0 (GumQuickCallback, 1);
   cb->ref_count = 1;
   g_weak_ref_init (&cb->vm_ref, call->vm);
   cb->func = JS_DupValue (call->ctx, func);
@@ -4040,20 +4040,20 @@ gum_qjs_call_dup_callback (GumQjsCall * call,
 }
 
 JSValue
-gum_qjs_call_new_promise (GumQjsCall * call,
-                          GumQjsPromise ** out_promise)
+gum_quick_call_new_promise (GumQuickCall * call,
+                          GumQuickPromise ** out_promise)
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   GumQuickCore * core;
   JSValue funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
   JSValue js_promise;
-  GumQjsPromise * p;
+  GumQuickPromise * p;
 
   g_return_val_if_fail (call != NULL && call->vm != NULL && out_promise != NULL,
       JS_EXCEPTION);
 
   vm = call->vm;
-  if (!gum_qjs_vm_is_live (vm))
+  if (!gum_quick_vm_is_live (vm))
   {
     *out_promise = NULL;
     return _gum_quick_throw_literal (call->ctx, "VM is unloading");
@@ -4067,7 +4067,7 @@ gum_qjs_call_new_promise (GumQjsCall * call,
     return JS_EXCEPTION;
   }
 
-  p = g_new0 (GumQjsPromise, 1);
+  p = g_new0 (GumQuickPromise, 1);
   p->ref_count = 1;
   g_weak_ref_init (&p->vm_ref, vm);
   p->resolve_fn = funcs[0];
@@ -4084,7 +4084,7 @@ gum_qjs_call_new_promise (GumQjsCall * call,
 }
 
 JSValue
-gum_qjs_call_throw (GumQjsCall * call,
+gum_quick_call_throw (GumQuickCall * call,
                     const gchar * format,
                     ...)
 {
@@ -4104,7 +4104,7 @@ gum_qjs_call_throw (GumQjsCall * call,
 }
 
 JSValue
-gum_qjs_call_throw_error (GumQjsCall * call,
+gum_quick_call_throw_error (GumQuickCall * call,
                           GError ** error)
 {
   g_return_val_if_fail (call != NULL && call->ctx != NULL, JS_EXCEPTION);
@@ -4112,7 +4112,7 @@ gum_qjs_call_throw_error (GumQjsCall * call,
 }
 
 JSValue
-gum_qjs_bytes_to_js (JSContext * ctx,
+gum_quick_bytes_to_js (JSContext * ctx,
                      GBytes * bytes)
 {
   gsize len = 0;
@@ -4126,16 +4126,16 @@ gum_qjs_bytes_to_js (JSContext * ctx,
 }
 
 JSValue
-gum_qjs_bytes_take_to_js (JSContext * ctx,
+gum_quick_bytes_take_to_js (JSContext * ctx,
                           GBytes * bytes)
 {
-  JSValue res = gum_qjs_bytes_to_js (ctx, bytes);
+  JSValue res = gum_quick_bytes_to_js (ctx, bytes);
   g_clear_pointer (&bytes, g_bytes_unref);
   return res;
 }
 
 JSValue
-gum_qjs_string_take_to_js (JSContext * ctx,
+gum_quick_string_take_to_js (JSContext * ctx,
                            gchar * str)
 {
   JSValue res = (str != NULL) ? JS_NewString (ctx, str) : JS_NULL;
@@ -4143,10 +4143,10 @@ gum_qjs_string_take_to_js (JSContext * ctx,
   return res;
 }
 
-/* ── GumQjsCallback (lifecycle-safe JS function ref) ─────────────────────── */
+/* ── GumQuickCallback (lifecycle-safe JS function ref) ─────────────────────── */
 
 static void
-gum_qjs_drain_deferred_op (GumQjsVm * vm,
+gum_quick_drain_deferred_op (GumQuickVm * vm,
                            gpointer data)
 {
   GArray * vals_to_free = NULL;
@@ -4184,7 +4184,7 @@ gum_qjs_drain_deferred_op (GumQjsVm * vm,
     }
     if (abandoned_to_free != NULL)
     {
-      gboolean live = gum_qjs_vm_is_live (vm);
+      gboolean live = gum_quick_vm_is_live (vm);
       for (guint i = 0; i < abandoned_to_free->len; i++)
       {
         GumAbandonedPromiseEntry * e = &g_array_index (abandoned_to_free,
@@ -4209,8 +4209,8 @@ gum_qjs_drain_deferred_op (GumQjsVm * vm,
   g_clear_pointer (&abandoned_to_free, g_array_unref);
 }
 
-GumQjsCallback *
-gum_qjs_callback_ref (GumQjsCallback * self)
+GumQuickCallback *
+gum_quick_callback_ref (GumQuickCallback * self)
 {
   g_return_val_if_fail (self != NULL, NULL);
   g_atomic_int_inc (&self->ref_count);
@@ -4218,7 +4218,7 @@ gum_qjs_callback_ref (GumQjsCallback * self)
 }
 
 void
-gum_qjs_callback_unref (GumQjsCallback * self)
+gum_quick_callback_unref (GumQuickCallback * self)
 {
   if (self == NULL)
     return;
@@ -4226,7 +4226,7 @@ gum_qjs_callback_unref (GumQjsCallback * self)
   if (!g_atomic_int_dec_and_test (&self->ref_count))
     return;
 
-  GumQjsVm * vm = g_weak_ref_get (&self->vm_ref);
+  GumQuickVm * vm = g_weak_ref_get (&self->vm_ref);
   if (vm != NULL)
   {
     gboolean need_drain = FALSE;
@@ -4246,10 +4246,10 @@ gum_qjs_callback_unref (GumQjsCallback * self)
 
     if (need_drain)
     {
-      if (gum_qjs_vm_is_on_js_thread (vm))
-        gum_qjs_drain_deferred_op (vm, NULL);
+      if (gum_quick_vm_is_on_js_thread (vm))
+        gum_quick_drain_deferred_op (vm, NULL);
       else
-        gum_qjs_vm_post_job (vm, gum_qjs_drain_deferred_op, NULL, NULL);
+        gum_quick_vm_post_job (vm, gum_quick_drain_deferred_op, NULL, NULL);
     }
 
     g_object_unref (vm);
@@ -4260,9 +4260,9 @@ gum_qjs_callback_unref (GumQjsCallback * self)
 }
 
 gboolean
-gum_qjs_callback_is_valid (GumQjsCallback * self)
+gum_quick_callback_is_valid (GumQuickCallback * self)
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   gboolean valid = FALSE;
 
   if (self == NULL)
@@ -4281,11 +4281,11 @@ gum_qjs_callback_is_valid (GumQjsCallback * self)
 }
 
 GVariant *
-gum_qjs_callback_call (GumQjsCallback * self,
+gum_quick_callback_call (GumQuickCallback * self,
                        GVariant * args,
                        GError ** error)
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
   GumCallOp op = { .cb_handle = self };
 
   if (args != NULL)
@@ -4311,7 +4311,7 @@ gum_qjs_callback_call (GumQjsCallback * self,
   }
 
   op.args = args;
-  if (!gum_qjs_vm_run_sync (vm, gum_qjs_vm_do_call, &op))
+  if (!gum_quick_vm_run_sync (vm, gum_quick_vm_do_call, &op))
   {
     g_object_unref (vm);
     g_clear_pointer (&args, g_variant_unref);
@@ -4332,7 +4332,7 @@ gum_qjs_callback_call (GumQjsCallback * self,
 }
 
 GVariant *
-gum_qjs_callback_call_va (GumQjsCallback * self,
+gum_quick_callback_call_va (GumQuickCallback * self,
                           GError ** error,
                           const gchar * format,
                           ...)
@@ -4347,28 +4347,28 @@ gum_qjs_callback_call_va (GumQjsCallback * self,
     va_end (ap);
   }
 
-  return gum_qjs_callback_call (self, args, error);
+  return gum_quick_callback_call (self, args, error);
 }
 
 void
-gum_qjs_callback_call_async (GumQjsCallback * self,
+gum_quick_callback_call_async (GumQuickCallback * self,
                              GVariant * args,
-                             GumQjsAsyncCallReady callback,
+                             GumQuickAsyncCallReady callback,
                              gpointer user_data,
                              GDestroyNotify destroy)
 {
-  GumQjsVm * vm = (self != NULL) ? g_weak_ref_get (&self->vm_ref) : NULL;
+  GumQuickVm * vm = (self != NULL) ? g_weak_ref_get (&self->vm_ref) : NULL;
 
-  gum_qjs_vm_call_async_internal (vm, NULL, self, args, callback, user_data,
+  gum_quick_vm_call_async_internal (vm, NULL, self, args, callback, user_data,
       destroy);
   g_clear_object (&vm);
 }
 
-/* ── GumQjsPromise (thread-safe async host Promise) ──────────────────────── */
+/* ── GumQuickPromise (thread-safe async host Promise) ──────────────────────── */
 
 typedef struct
 {
-  GumQjsPromise * promise;
+  GumQuickPromise * promise;
   gboolean is_resolve;
   GVariant * value;
   GBytes * bytes;
@@ -4376,21 +4376,21 @@ typedef struct
 } GumPromiseSettleJob;
 
 static void
-gum_qjs_promise_settle_job_free (GumPromiseSettleJob * job)
+gum_quick_promise_settle_job_free (GumPromiseSettleJob * job)
 {
   g_clear_pointer (&job->value, g_variant_unref);
   g_clear_pointer (&job->bytes, g_bytes_unref);
   g_free (job->error_message);
-  gum_qjs_promise_unref (job->promise);
+  gum_quick_promise_unref (job->promise);
   g_free (job);
 }
 
 static void
-gum_qjs_promise_do_settle (GumQjsVm * vm,
+gum_quick_promise_do_settle (GumQuickVm * vm,
                            gpointer data)
 {
   GumPromiseSettleJob * job = data;
-  GumQjsPromise * p = job->promise;
+  GumQuickPromise * p = job->promise;
   GumQuickCore * core;
   GumQuickScope scope;
   JSContext * ctx;
@@ -4398,7 +4398,7 @@ gum_qjs_promise_do_settle (GumQjsVm * vm,
   JSValue reject_fn = JS_UNDEFINED;
   gboolean active;
 
-  if (!gum_qjs_vm_is_live (vm))
+  if (!gum_quick_vm_is_live (vm))
     return;
 
   core = &vm->core;
@@ -4423,9 +4423,9 @@ gum_qjs_promise_do_settle (GumQjsVm * vm,
     if (job->is_resolve)
     {
       if (job->bytes != NULL)
-        arg = gum_qjs_bytes_to_js (ctx, job->bytes);
+        arg = gum_quick_bytes_to_js (ctx, job->bytes);
       else if (job->value != NULL)
-        arg = gum_qjs_variant_to_js (ctx, job->value);
+        arg = gum_quick_variant_to_js (ctx, job->value);
       else
         arg = JS_UNDEFINED;
 
@@ -4449,13 +4449,13 @@ gum_qjs_promise_do_settle (GumQjsVm * vm,
 }
 
 static void
-gum_qjs_promise_schedule_settle (GumQjsPromise * self,
+gum_quick_promise_schedule_settle (GumQuickPromise * self,
                                  gboolean is_resolve,
                                  GVariant * value,
                                  GBytes * bytes,
                                  const gchar * error_message)
 {
-  GumQjsVm * vm;
+  GumQuickVm * vm;
 
   if (value != NULL)
     g_variant_ref_sink (value);
@@ -4475,32 +4475,32 @@ gum_qjs_promise_schedule_settle (GumQjsPromise * self,
   }
 
   GumPromiseSettleJob * job = g_new0 (GumPromiseSettleJob, 1);
-  job->promise = gum_qjs_promise_ref (self);
+  job->promise = gum_quick_promise_ref (self);
   job->is_resolve = is_resolve;
   job->value = value;
   job->bytes = (bytes != NULL) ? g_bytes_ref (bytes) : NULL;
   job->error_message = g_strdup (error_message);
 
-  if (gum_qjs_vm_is_on_js_thread (vm))
+  if (gum_quick_vm_is_on_js_thread (vm))
   {
     GMainContext * js_ctx = g_main_context_ref (vm->js_context);
     g_main_context_push_thread_default (js_ctx);
-    gum_qjs_promise_do_settle (vm, job);
+    gum_quick_promise_do_settle (vm, job);
     g_main_context_pop_thread_default (js_ctx);
     g_main_context_unref (js_ctx);
-    gum_qjs_promise_settle_job_free (job);
+    gum_quick_promise_settle_job_free (job);
   }
   else
   {
-    gum_qjs_vm_post_job (vm, gum_qjs_promise_do_settle, job,
-        (GDestroyNotify) gum_qjs_promise_settle_job_free);
+    gum_quick_vm_post_job (vm, gum_quick_promise_do_settle, job,
+        (GDestroyNotify) gum_quick_promise_settle_job_free);
   }
 
   g_object_unref (vm);
 }
 
-GumQjsPromise *
-gum_qjs_promise_ref (GumQjsPromise * self)
+GumQuickPromise *
+gum_quick_promise_ref (GumQuickPromise * self)
 {
   g_return_val_if_fail (self != NULL, NULL);
   g_atomic_int_inc (&self->ref_count);
@@ -4508,7 +4508,7 @@ gum_qjs_promise_ref (GumQjsPromise * self)
 }
 
 void
-gum_qjs_promise_unref (GumQjsPromise * self)
+gum_quick_promise_unref (GumQuickPromise * self)
 {
   if (self == NULL)
     return;
@@ -4516,7 +4516,7 @@ gum_qjs_promise_unref (GumQjsPromise * self)
   if (!g_atomic_int_dec_and_test (&self->ref_count))
     return;
 
-  GumQjsVm * vm = g_weak_ref_get (&self->vm_ref);
+  GumQuickVm * vm = g_weak_ref_get (&self->vm_ref);
   if (vm != NULL)
   {
     gboolean need_drain = FALSE;
@@ -4537,10 +4537,10 @@ gum_qjs_promise_unref (GumQjsPromise * self)
 
     if (need_drain)
     {
-      if (gum_qjs_vm_is_on_js_thread (vm))
-        gum_qjs_drain_deferred_op (vm, NULL);
+      if (gum_quick_vm_is_on_js_thread (vm))
+        gum_quick_drain_deferred_op (vm, NULL);
       else
-        gum_qjs_vm_post_job (vm, gum_qjs_drain_deferred_op, NULL, NULL);
+        gum_quick_vm_post_job (vm, gum_quick_drain_deferred_op, NULL, NULL);
     }
 
     g_object_unref (vm);
@@ -4551,73 +4551,73 @@ gum_qjs_promise_unref (GumQjsPromise * self)
 }
 
 void
-gum_qjs_promise_resolve (GumQjsPromise * self,
+gum_quick_promise_resolve (GumQuickPromise * self,
                          GVariant * value)
 {
-  gum_qjs_promise_schedule_settle (self, TRUE, value, NULL, NULL);
+  gum_quick_promise_schedule_settle (self, TRUE, value, NULL, NULL);
 }
 
 void
-gum_qjs_promise_resolve_bytes (GumQjsPromise * self,
+gum_quick_promise_resolve_bytes (GumQuickPromise * self,
                                GBytes * value)
 {
-  gum_qjs_promise_schedule_settle (self, TRUE, NULL, value, NULL);
+  gum_quick_promise_schedule_settle (self, TRUE, NULL, value, NULL);
 }
 
 void
-gum_qjs_promise_reject (GumQjsPromise * self,
+gum_quick_promise_reject (GumQuickPromise * self,
                         const GError * error)
 {
-  gum_qjs_promise_schedule_settle (self, FALSE, NULL, NULL,
+  gum_quick_promise_schedule_settle (self, FALSE, NULL, NULL,
       (error != NULL && error->message != NULL)
           ? error->message : "operation failed");
 }
 
 void
-gum_qjs_promise_reject_literal (GumQjsPromise * self,
+gum_quick_promise_reject_literal (GumQuickPromise * self,
                                 const gchar * message)
 {
-  gum_qjs_promise_schedule_settle (self, FALSE, NULL, NULL, message);
+  gum_quick_promise_schedule_settle (self, FALSE, NULL, NULL, message);
 }
 
 /* ── Direct QuickJS Context & Scope Access ───────────────────────────────── */
 
 JSContext *
-gum_qjs_vm_get_js_context (GumQjsVm * self)
+gum_quick_vm_get_js_context (GumQuickVm * self)
 {
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), NULL);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
   if (g_atomic_int_get (&self->unloaded) || g_atomic_int_get (&self->closed))
     return NULL;
   return self->ctx;
 }
 
 JSRuntime *
-gum_qjs_vm_get_js_runtime (GumQjsVm * self)
+gum_quick_vm_get_js_runtime (GumQuickVm * self)
 {
-  g_return_val_if_fail (GUM_IS_QJS_VM (self), NULL);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
   if (g_atomic_int_get (&self->unloaded) || g_atomic_int_get (&self->closed))
     return NULL;
   return self->rt;
 }
 
 gpointer
-gum_qjs_vm_enter_scope (GumQjsVm * self)
+gum_quick_vm_enter_scope (GumQuickVm * self)
 {
   GumQuickScope * scope;
 
-  g_return_val_if_fail (GUM_IS_QJS_VM (self) && gum_qjs_vm_is_live (self), NULL);
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && gum_quick_vm_is_live (self), NULL);
   scope = g_new0 (GumQuickScope, 1);
   _gum_quick_scope_enter (scope, &self->core);
   return scope;
 }
 
 void
-gum_qjs_vm_leave_scope (GumQjsVm * self,
+gum_quick_vm_leave_scope (GumQuickVm * self,
                         gpointer scope_handle)
 {
   GumQuickScope * scope = (GumQuickScope *) scope_handle;
 
-  g_return_if_fail (GUM_IS_QJS_VM (self) && scope != NULL);
+  g_return_if_fail (GUM_IS_QUICK_VM (self) && scope != NULL);
   _gum_quick_scope_leave (scope);
   g_free (scope);
 }

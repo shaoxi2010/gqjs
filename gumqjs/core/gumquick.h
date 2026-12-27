@@ -4,9 +4,9 @@
  * Licence: wxWindows Library Licence, Version 3.1
  */
 
-#ifndef __GUMQJS_H__
-#define __GUMQJS_H__
+#ifndef __GUM_QUICK_H__
+#define __GUM_QUICK_H__
 
-#include "gumqjsvm.h"
+#include "gumquickvm.h"
 
 #endif
