@@ -83,6 +83,8 @@ function buildOptionTables(optSpec, includeVersion) {
     if (entry.short) {
       if (entry.short.length !== 1)
         throw new CliError(`short option for '--${name}' must be a single character`);
+      if (byShort.has(entry.short))
+        throw new CliError(`duplicate short option '-${entry.short}'`);
       byShort.set(entry.short, entry);
     }
   }
@@ -255,6 +257,11 @@ function initDefaults(values, byLong) {
 }
 
 function parse(spec = {}, argvInput = undefined) {
+  if (spec === null || spec === undefined)
+    spec = {};
+  if (typeof spec !== 'object')
+    throw new TypeError('Cli.parse spec must be an object');
+
   const prog = spec.name || defaultProgramName();
   const exitOnHelp = spec.exitOnHelp !== false;
   const exitOnError = spec.exitOnError !== false;
@@ -273,6 +280,30 @@ function parse(spec = {}, argvInput = undefined) {
   const seen = new Set();
   const rawPositionals = [];
   const rest = [];
+  let preRestCount = 0;
+  let seenNonOptionPositional = false;
+
+  const handleBuiltin = opt => {
+    if (opt.builtin === 'help') {
+      const helpText = formatHelp(spec, activeCommand);
+      if (exitOnHelp) {
+        console.log(helpText);
+        if ('Process' in globalThis)
+          Process.exit(0);
+      }
+      return { command: activeCommand, values, positionals: [], namedPositionals: {}, rest: [], help: true, helpText };
+    }
+    if (opt.builtin === 'version') {
+      const verText = `${prog} ${spec.version}`;
+      if (exitOnHelp) {
+        console.log(verText);
+        if ('Process' in globalThis)
+          Process.exit(0);
+      }
+      return { command: activeCommand, values, positionals: [], namedPositionals: {}, rest: [], version: true, helpText: formatHelp(spec, activeCommand) };
+    }
+    return null;
+  };
 
   try {
     let i = 0;
@@ -315,26 +346,14 @@ function parse(spec = {}, argvInput = undefined) {
           if (strict)
             throw new CliError(`unknown option '--${key}'`);
           rawPositionals.push(tok);
+          preRestCount++;
           i++;
           continue;
         }
 
-        if (opt.builtin === 'help') {
-          const helpText = formatHelp(spec, activeCommand);
-          if (exitOnHelp) {
-            console.log(helpText);
-            Process.exit(0);
-          }
-          return { command: activeCommand, values, positionals: [], namedPositionals: {}, rest: [], help: true, helpText };
-        }
-        if (opt.builtin === 'version') {
-          const verText = `${prog} ${spec.version}`;
-          if (exitOnHelp) {
-            console.log(verText);
-            Process.exit(0);
-          }
-          return { command: activeCommand, values, positionals: [], namedPositionals: {}, rest: [], version: true, helpText: formatHelp(spec, activeCommand) };
-        }
+        const builtinResult = handleBuiltin(opt);
+        if (builtinResult !== null)
+          return builtinResult;
 
         if (opt.type === 'count') {
           if (inlineVal !== null)
@@ -360,11 +379,13 @@ function parse(spec = {}, argvInput = undefined) {
         continue;
       }
 
-      /* Short option(s): -v, -vp, -p 8080, -p8080, -p=8080 */
+      /* Short option(s): -v, -v=false, -vp, -p 8080, -p8080, -p=8080 */
       if (tok.startsWith('-') && tok.length > 1) {
         const firstChar = tok[1];
         if (!tables.byShort.has(firstChar) && isNegativeNumberLiteral(tok)) {
           rawPositionals.push(tok);
+          preRestCount++;
+          seenNonOptionPositional = true;
           i++;
           continue;
         }
@@ -377,27 +398,20 @@ function parse(spec = {}, argvInput = undefined) {
             if (strict)
               throw new CliError(`unknown option '-${ch}'`);
             rawPositionals.push(j === 1 ? tok : '-' + tok.slice(j));
+            preRestCount++;
             break;
           }
 
-          if (opt.builtin === 'help') {
-            const helpText = formatHelp(spec, activeCommand);
-            if (exitOnHelp) {
-              console.log(helpText);
-              Process.exit(0);
-            }
-            return { command: activeCommand, values, positionals: [], namedPositionals: {}, rest: [], help: true, helpText };
-          }
-          if (opt.builtin === 'version') {
-            const verText = `${prog} ${spec.version}`;
-            if (exitOnHelp) {
-              console.log(verText);
-              Process.exit(0);
-            }
-            return { command: activeCommand, values, positionals: [], namedPositionals: {}, rest: [], version: true, helpText: formatHelp(spec, activeCommand) };
-          }
+          const builtinResult = handleBuiltin(opt);
+          if (builtinResult !== null)
+            return builtinResult;
 
           if (opt.type === 'boolean') {
+            if (j + 1 < tok.length && tok[j + 1] === '=') {
+              const coerced = coerceValue(tok.slice(j + 2), 'boolean', `-${ch}`, opt.choices);
+              assignOption(values, seen, opt, coerced);
+              break;
+            }
             assignOption(values, seen, opt, true);
             j++;
           } else if (opt.type === 'count') {
@@ -422,7 +436,7 @@ function parse(spec = {}, argvInput = undefined) {
       }
 
       /* Subcommand dispatch before positionals */
-      if (hasCommands && activeCommand === null && rawPositionals.length === 0) {
+      if (hasCommands && activeCommand === null && !seenNonOptionPositional) {
         const resolved = aliasToName.get(tok);
         if (resolved !== undefined) {
           activeCommand = resolved;
@@ -439,6 +453,8 @@ function parse(spec = {}, argvInput = undefined) {
       }
 
       rawPositionals.push(tok);
+      preRestCount++;
+      seenNonOptionPositional = true;
       i++;
     }
 
@@ -475,9 +491,14 @@ function parse(spec = {}, argvInput = undefined) {
             collected.push(v);
             coercedPositionals.push(v);
           }
-          if (pdef.required && collected.length === 0)
-            throw new CliError(`missing required argument '<${pdef.name}>'`);
-          namedPositionals[pdef.name] = collected;
+          if (collected.length === 0 && pdef.default !== undefined) {
+            namedPositionals[pdef.name] = Array.isArray(pdef.default)
+              ? pdef.default.slice() : pdef.default;
+          } else {
+            if (pdef.required && collected.length === 0)
+              throw new CliError(`missing required argument '<${pdef.name}>'`);
+            namedPositionals[pdef.name] = collected;
+          }
         } else if (idx < rawPositionals.length) {
           const v = coerceValue(rawPositionals[idx++], ptype, `<${pdef.name}>`, pdef.choices);
           coercedPositionals.push(v);
@@ -489,9 +510,12 @@ function parse(spec = {}, argvInput = undefined) {
         }
       }
 
-      if (idx < rawPositionals.length) {
+      if (idx < preRestCount) {
         if (strict)
           throw new CliError(`unexpected argument '${rawPositionals[idx]}'`);
+        while (idx < rawPositionals.length)
+          coercedPositionals.push(rawPositionals[idx++]);
+      } else if (!strict && idx < rawPositionals.length) {
         while (idx < rawPositionals.length)
           coercedPositionals.push(rawPositionals[idx++]);
       }
@@ -510,7 +534,8 @@ function parse(spec = {}, argvInput = undefined) {
       const cmdHint = activeCommand ? `${prog} ${activeCommand}` : prog;
       console.error(`${prog}: ${err.message}`);
       console.error(`Try '${cmdHint} --help' for more information.`);
-      Process.exit(err.exitCode);
+      if ('Process' in globalThis)
+        Process.exit(err.exitCode);
     }
     throw err;
   }

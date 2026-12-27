@@ -1,6 +1,19 @@
 import { AbortController, AbortSignal, createTimeoutError } from './abort.js';
 import { Console } from './console.js';
 
+const MAX_TIMER_DELAY = 2147483647;
+const _setTimeoutFn = _setTimeout;
+const _setIntervalFn = _setInterval;
+const _clearTimeoutFn = clearTimeout;
+const _createCancellableFn = _createCancellable;
+
+function normalizeTimerDelay(delay) {
+  const d = Number(delay);
+  if (!Number.isFinite(d) || d <= 0)
+    return 0;
+  return Math.min(Math.trunc(d), MAX_TIMER_DELAY);
+}
+
 function normalizeCancelOptions(options) {
   if (options === undefined || options === null)
     return { signal: undefined, timeout: undefined };
@@ -18,7 +31,7 @@ function normalizeCancelOptions(options) {
     const ms = Number(timeout);
     if (!Number.isFinite(ms) || ms < 0)
       throw new RangeError('options.timeout must be a non-negative finite number');
-    normalizedTimeout = Math.trunc(ms);
+    normalizedTimeout = Math.min(Math.trunc(ms), MAX_TIMER_DELAY);
   }
 
   return {
@@ -48,7 +61,7 @@ function promisifyCancelable(fn, target, options, propName, ...args) {
 
     const cleanup = () => {
       if (timerId !== 0) {
-        clearTimeout(timerId);
+        _clearTimeoutFn(timerId);
         timerId = 0;
       }
       if (signal !== undefined && onAbort !== null) {
@@ -57,44 +70,46 @@ function promisifyCancelable(fn, target, options, propName, ...args) {
       }
     };
 
-    if (signal !== undefined || timeout !== undefined) {
-      cancelHandle = _createCancellable();
-      const triggerCancel = reason => {
-        if (aborted)
-          return;
-        aborted = true;
-        abortReason = reason;
-        cancelHandle.cancel();
+    try {
+      if (signal !== undefined || timeout !== undefined) {
+        cancelHandle = _createCancellableFn();
+        const triggerCancel = reason => {
+          if (aborted)
+            return;
+          aborted = true;
+          abortReason = reason;
+          cancelHandle.cancel();
+        };
+
+        if (signal !== undefined) {
+          onAbort = () => triggerCancel(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (timeout !== undefined) {
+          timerId = _setTimeoutFn(() => {
+            timerId = 0;
+            triggerCancel(createTimeoutError());
+          }, timeout, true);
+        }
+      }
+
+      const done = (error, value) => {
+        cleanup();
+        if (error === null) {
+          resolve(value);
+        } else if (aborted) {
+          if (propName !== null && abortReason !== null && typeof abortReason === 'object') {
+            try { abortReason[propName] = value; } catch {}
+          }
+          reject(abortReason);
+        } else {
+          if (propName !== null) {
+            try { error[propName] = value; } catch {}
+          }
+          reject(error);
+        }
       };
 
-      if (signal !== undefined) {
-        onAbort = () => triggerCancel(signal.reason);
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-      if (timeout !== undefined) {
-        timerId = _setTimeout(() => {
-          timerId = 0;
-          triggerCancel(createTimeoutError());
-        }, timeout, true);
-      }
-    }
-
-    const done = (error, value) => {
-      cleanup();
-      if (error === null) {
-        resolve(value);
-      } else if (aborted) {
-        if (propName !== null && abortReason !== null && typeof abortReason === 'object')
-          abortReason[propName] = value;
-        reject(abortReason);
-      } else {
-        if (propName !== null)
-          error[propName] = value;
-        reject(error);
-      }
-    };
-
-    try {
       if (cancelHandle !== null)
         fn.call(target, ...args, done, cancelHandle);
       else
@@ -113,42 +128,64 @@ function promisify(fn, target, ...args) {
 Object.defineProperties(globalThis, {
   AbortController: {
     enumerable: true,
+    writable: true,
+    configurable: true,
     value: AbortController,
   },
   AbortSignal: {
     enumerable: true,
+    writable: true,
+    configurable: true,
     value: AbortSignal,
   },
   setTimeout: {
     enumerable: true,
+    writable: true,
+    configurable: true,
     value: function (func, delay = 0, ...args) {
-      return _setTimeout(function () {
+      if (typeof func !== 'function')
+        throw new TypeError('setTimeout callback must be a function');
+      return _setTimeoutFn(function () {
         func.apply(null, args);
-      }, delay);
+      }, normalizeTimerDelay(delay));
     }
   },
   setInterval: {
     enumerable: true,
-    value: function (func, delay, ...args) {
-      return _setInterval(function () {
+    writable: true,
+    configurable: true,
+    value: function (func, delay = 0, ...args) {
+      if (typeof func !== 'function')
+        throw new TypeError('setInterval callback must be a function');
+      return _setIntervalFn(function () {
         func.apply(null, args);
-      }, delay);
+      }, normalizeTimerDelay(delay));
     }
   },
   setImmediate: {
     enumerable: true,
+    writable: true,
+    configurable: true,
     value: function (func, ...args) {
-      return setTimeout(func, 0, ...args);
+      if (typeof func !== 'function')
+        throw new TypeError('setImmediate callback must be a function');
+      return _setTimeoutFn(function () {
+        func.apply(null, args);
+      }, 0);
     }
   },
   clearImmediate: {
     enumerable: true,
+    writable: true,
+    configurable: true,
     value: function (id) {
-      return clearTimeout(id);
+      return _clearTimeoutFn(id);
     }
   },
   sleep: {
     enumerable: true,
+    writable: true,
+    configurable: true,
     value: function (ms, options) {
       const delay = Number(ms);
       if (!Number.isFinite(delay) || delay < 0)
@@ -163,7 +200,7 @@ Object.defineProperties(globalThis, {
         let timeoutId = 0;
         const cleanup = () => {
           if (timeoutId !== 0) {
-            clearTimeout(timeoutId);
+            _clearTimeoutFn(timeoutId);
             timeoutId = 0;
           }
           if (signal !== undefined && onAbort !== null) {
@@ -172,13 +209,13 @@ Object.defineProperties(globalThis, {
           }
         };
 
-        const timerId = setTimeout(() => {
+        const timerId = _setTimeoutFn(() => {
           cleanup();
           resolve();
-        }, delay);
+        }, Math.min(Math.trunc(delay), MAX_TIMER_DELAY));
 
         const fail = reason => {
-          clearTimeout(timerId);
+          _clearTimeoutFn(timerId);
           cleanup();
           reject(reason);
         };
@@ -188,7 +225,7 @@ Object.defineProperties(globalThis, {
           signal.addEventListener('abort', onAbort, { once: true });
         }
         if (timeout !== undefined) {
-          timeoutId = _setTimeout(() => {
+          timeoutId = _setTimeoutFn(() => {
             timeoutId = 0;
             fail(createTimeoutError());
           }, timeout, true);
@@ -198,6 +235,8 @@ Object.defineProperties(globalThis, {
   },
   console: {
     enumerable: true,
+    writable: true,
+    configurable: true,
     value: new Console()
   },
 });
@@ -413,6 +452,8 @@ if ('Socket' in globalThis) {
     listen: {
       enumerable: true,
       value: function (options = {}) {
+        if (options === null || typeof options !== 'object')
+          return Promise.reject(new TypeError('options must be an object'));
         const {
           family = null,
           host = null,
@@ -429,6 +470,8 @@ if ('Socket' in globalThis) {
     connect: {
       enumerable: true,
       value: function (options = {}) {
+        if (options === null || typeof options !== 'object')
+          return Promise.reject(new TypeError('options must be an object'));
         const {
           family = null,
           host = 'localhost',
@@ -445,6 +488,8 @@ if ('Socket' in globalThis) {
     bind: {
       enumerable: true,
       value: function (options = {}) {
+        if (options === null || typeof options !== 'object')
+          return Promise.reject(new TypeError('options must be an object'));
         const {
           family = null,
           host = null,
@@ -465,11 +510,11 @@ if ('Socket' in globalThis) {
 }
 
 if ('SqliteDatabase' in globalThis) {
-  const sqliteOpenFlags = {
+  const sqliteOpenFlags = Object.assign(Object.create(null), {
     readonly: 1,
     readwrite: 2,
     create: 4,
-  };
+  });
 
   Object.defineProperties(SqliteDatabase, {
     open: {

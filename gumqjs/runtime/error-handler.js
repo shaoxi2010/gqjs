@@ -1,19 +1,39 @@
+function safeToString(value) {
+  if (typeof value === 'symbol')
+    return value.toString();
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return '<unprintable error>';
+    }
+  }
+}
+
 _setUnhandledExceptionCallback(error => {
-  const description = '' + error;
+  const description = safeToString(error);
   let stack = null;
   let fileName = null;
   let lineNumber = 0;
   let columnNumber = 0;
 
   if (error instanceof Error) {
-    if (error.stack !== undefined && error.stack !== null)
-      stack = '' + error.stack;
-    if (error.fileName !== undefined && error.fileName !== null)
-      fileName = '' + error.fileName;
-    if (typeof error.lineNumber === 'number') {
-      lineNumber = error.lineNumber | 0;
-      columnNumber = (typeof error.columnNumber === 'number') ? (error.columnNumber | 0) : 0;
-    }
+    try {
+      if (error.stack !== undefined && error.stack !== null)
+        stack = safeToString(error.stack);
+    } catch {}
+    try {
+      if (error.fileName !== undefined && error.fileName !== null)
+        fileName = safeToString(error.fileName);
+    } catch {}
+    try {
+      if (typeof error.lineNumber === 'number') {
+        lineNumber = error.lineNumber | 0;
+        columnNumber = (typeof error.columnNumber === 'number') ? (error.columnNumber | 0) : 0;
+      }
+    } catch {}
   }
 
   _emitError(description, stack, fileName, lineNumber, columnNumber);
@@ -21,6 +41,12 @@ _setUnhandledExceptionCallback(error => {
 
 Error.prepareStackTrace = (error, stack) => {
   let firstSourcePosition = null;
+  let header;
+  try {
+    header = Error.prototype.toString.call(error);
+  } catch {
+    header = safeToString(error);
+  }
 
   /* quickjs-ng passes V8-compatible CallSite[] instead of a raw string. */
   if (Array.isArray(stack)) {
@@ -38,28 +64,30 @@ Error.prepareStackTrace = (error, stack) => {
         const position = {
           source: fileName,
           line: lineNumber,
-          column: columnNumber > 0 ? columnNumber - 1 : 0
+          column: columnNumber > 0 ? columnNumber : 1
         };
 
         if (firstSourcePosition === null)
           firstSourcePosition = position;
 
-        return `    at ${fn} (${position.source}:${position.line}:${position.column + 1})`;
+        return `    at ${fn} (${position.source}:${position.line}:${position.column})`;
       }
 
       return `    at ${fn} (${fileName})`;
     });
 
     if (firstSourcePosition !== null) {
-      error.fileName = firstSourcePosition.source;
-      error.lineNumber = firstSourcePosition.line;
-      error.columnNumber = firstSourcePosition.column + 1;
+      try {
+        error.fileName = firstSourcePosition.source;
+        error.lineNumber = firstSourcePosition.line;
+        error.columnNumber = firstSourcePosition.column;
+      } catch {}
     }
 
     return frames.length > 0
-      ? error.toString() + '\n' + frames.join('\n')
-      : error.toString();
+      ? header + '\n' + frames.join('\n')
+      : header;
   }
 
-  return error.toString();
+  return header;
 };

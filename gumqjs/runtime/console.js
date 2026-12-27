@@ -93,19 +93,52 @@ export class Console {
       this.log(data);
       return;
     }
-    const rows = Array.isArray(data)
-      ? data.map((v, i) => [String(i), v])
-      : Object.entries(data);
+    let rows;
+    try {
+      if (Array.isArray(data)) {
+        const len = Math.min(data.length, MAX_FORMAT_ITEMS);
+        rows = [];
+        for (let i = 0; i < len; i++) {
+          let v;
+          try { v = data[i]; } catch { v = '[Getter threw]'; }
+          rows.push([String(i), v]);
+        }
+        if (data.length > MAX_FORMAT_ITEMS)
+          rows.push(['...', `(${data.length - MAX_FORMAT_ITEMS} more rows)`]);
+      } else {
+        const keys = Object.keys(data);
+        const shown = Math.min(keys.length, MAX_FORMAT_ITEMS);
+        rows = [];
+        for (let i = 0; i < shown; i++) {
+          const k = keys[i];
+          let v;
+          try { v = data[k]; } catch { v = '[Getter threw]'; }
+          rows.push([k, v]);
+        }
+        if (keys.length > MAX_FORMAT_ITEMS)
+          rows.push(['...', `(${keys.length - MAX_FORMAT_ITEMS} more rows)`]);
+      }
+    } catch {
+      this.log('[Uninspectable Object]');
+      return;
+    }
     if (rows.length === 0) {
       this.log('(empty table)');
       return;
     }
-    const lines = rows.slice(0, MAX_FORMAT_ITEMS).map(([k, v]) =>
-      `${k}: ${formatValue(v, 0, new Set(), false)}`
+    const lines = rows.map(([k, v]) =>
+      k === '...' ? `... ${v}` : `${k}: ${formatValue(v, 0, new Set(), false)}`
     );
-    if (rows.length > MAX_FORMAT_ITEMS)
-      lines.push(`... (${rows.length - MAX_FORMAT_ITEMS} more rows)`);
     _emitLog('info', lines.join('\n'));
+  }
+}
+
+function safeCtorName(value) {
+  try {
+    const name = value?.constructor?.name;
+    return typeof name === 'string' ? name : '';
+  } catch {
+    return '';
   }
 }
 
@@ -124,6 +157,15 @@ function formatTopLevel(value) {
   return formatValue(value, 0, new Set(), true);
 }
 
+const dateGetTime = Date.prototype.getTime;
+const dateToISOString = Date.prototype.toISOString;
+const regExpToString = RegExp.prototype.toString;
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+const mapEntries = Map.prototype.entries;
+const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, 'size')?.get;
+const setValues = Set.prototype.values;
+const setSize = Object.getOwnPropertyDescriptor(Set.prototype, 'size')?.get;
+
 function formatValue(value, depth, seen, isTopLevel) {
   if (value === undefined)
     return 'undefined';
@@ -139,84 +181,143 @@ function formatValue(value, depth, seen, isTopLevel) {
     return `${value}n`;
   if (t === 'symbol')
     return value.toString();
-  if (t === 'function')
-    return value.name ? `[Function: ${value.name}]` : '[Function (anonymous)]';
+  if (t === 'function') {
+    let fname = '';
+    try { fname = value.name || ''; } catch {}
+    return fname ? `[Function: ${fname}]` : '[Function (anonymous)]';
+  }
 
-  if (value instanceof Date)
-    return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
-  if (value instanceof RegExp)
-    return value.toString();
-  if (value instanceof Error)
-    return value.stack ? String(value.stack) : `${value.name}: ${value.message}`;
-  if (value instanceof ArrayBuffer)
-    return `ArrayBuffer { byteLength: ${value.byteLength} }`;
+  try {
+    const ms = dateGetTime.call(value);
+    return Number.isNaN(ms) ? 'Invalid Date' : dateToISOString.call(value);
+  } catch {}
+
+  try {
+    if (value instanceof RegExp)
+      return regExpToString.call(value);
+  } catch {}
+
+  try {
+    if (value instanceof Error) {
+      let stack;
+      try { stack = value.stack; } catch {}
+      if (stack)
+        return String(stack);
+      let ename = 'Error', emsg = '';
+      try { ename = String(value.name); } catch {}
+      try { emsg = String(value.message); } catch {}
+      return emsg ? `${ename}: ${emsg}` : ename;
+    }
+  } catch {}
+
+  if (arrayBufferByteLength !== undefined) {
+    try {
+      const bl = arrayBufferByteLength.call(value);
+      return `ArrayBuffer { byteLength: ${bl} }`;
+    } catch {}
+  }
 
   if (ArrayBuffer.isView(value)) {
-    const ctorName = value.constructor?.name ?? 'TypedArray';
-    if (value instanceof DataView)
-      return `DataView { byteLength: ${value.byteLength}, byteOffset: ${value.byteOffset} }`;
-    const len = value.length;
-    const shown = Math.min(len, MAX_FORMAT_ITEMS);
-    const items = new Array(shown);
-    for (let i = 0; i < shown; i++)
-      items[i] = typeof value[i] === 'bigint' ? `${value[i]}n` : String(value[i]);
-    if (len > shown)
-      items.push(`... ${len - shown} more`);
-    return `${ctorName}(${len}) [ ${items.join(', ')} ]`;
+    const ctorName = safeCtorName(value) || 'TypedArray';
+    try {
+      if (value instanceof DataView)
+        return `DataView { byteLength: ${value.byteLength}, byteOffset: ${value.byteOffset} }`;
+      const len = value.length;
+      const shown = Math.min(len, MAX_FORMAT_ITEMS);
+      const items = new Array(shown);
+      for (let i = 0; i < shown; i++)
+        items[i] = typeof value[i] === 'bigint' ? `${value[i]}n` : String(value[i]);
+      if (len > shown)
+        items.push(`... ${len - shown} more`);
+      return `${ctorName}(${len}) [ ${items.join(', ')} ]`;
+    } catch {
+      return `${ctorName} [Detached]`;
+    }
   }
 
   if (seen.has(value))
     return '[Circular]';
 
   if (depth >= MAX_FORMAT_DEPTH) {
-    if (Array.isArray(value))
-      return `[Array(${value.length})]`;
-    const name = value.constructor?.name;
+    let isArr = false;
+    try { isArr = Array.isArray(value); } catch {}
+    if (isArr) {
+      try { return `[Array(${value.length})]`; } catch { return '[Array]'; }
+    }
+    const name = safeCtorName(value);
     return name && name !== 'Object' ? `[${name}]` : '[Object]';
   }
 
   seen.add(value);
   try {
-    if (value instanceof Map) {
-      const entries = [];
-      let count = 0;
-      for (const [k, v] of value.entries()) {
-        if (count++ >= MAX_FORMAT_ITEMS) {
-          entries.push(`... ${value.size - MAX_FORMAT_ITEMS} more`);
-          break;
+    if (mapSize !== undefined) {
+      let msize;
+      let isMap = false;
+      try {
+        msize = mapSize.call(value);
+        isMap = true;
+      } catch {}
+      if (isMap) {
+        const entries = [];
+        let count = 0;
+        for (const [k, v] of mapEntries.call(value)) {
+          if (count++ >= MAX_FORMAT_ITEMS) {
+            entries.push(`... ${msize - MAX_FORMAT_ITEMS} more`);
+            break;
+          }
+          entries.push(`${formatValue(k, depth + 1, seen, false)} => ${formatValue(v, depth + 1, seen, false)}`);
         }
-        entries.push(`${formatValue(k, depth + 1, seen, false)} => ${formatValue(v, depth + 1, seen, false)}`);
+        return entries.length > 0 ? `Map(${msize}) { ${entries.join(', ')} }` : 'Map(0) {}';
       }
-      return entries.length > 0 ? `Map(${value.size}) { ${entries.join(', ')} }` : 'Map(0) {}';
     }
 
-    if (value instanceof Set) {
-      const items = [];
-      let count = 0;
-      for (const item of value.values()) {
-        if (count++ >= MAX_FORMAT_ITEMS) {
-          items.push(`... ${value.size - MAX_FORMAT_ITEMS} more`);
-          break;
+    if (setSize !== undefined) {
+      let ssize;
+      let isSet = false;
+      try {
+        ssize = setSize.call(value);
+        isSet = true;
+      } catch {}
+      if (isSet) {
+        const items = [];
+        let count = 0;
+        for (const item of setValues.call(value)) {
+          if (count++ >= MAX_FORMAT_ITEMS) {
+            items.push(`... ${ssize - MAX_FORMAT_ITEMS} more`);
+            break;
+          }
+          items.push(formatValue(item, depth + 1, seen, false));
         }
-        items.push(formatValue(item, depth + 1, seen, false));
+        return items.length > 0 ? `Set(${ssize}) { ${items.join(', ')} }` : 'Set(0) {}';
       }
-      return items.length > 0 ? `Set(${value.size}) { ${items.join(', ')} }` : 'Set(0) {}';
     }
 
-    if (Array.isArray(value)) {
-      const len = value.length;
+    let isArr = false;
+    try { isArr = Array.isArray(value); } catch {}
+    if (isArr) {
+      let len = 0;
+      try { len = value.length; } catch { return '[Uninspectable Array]'; }
       const shown = Math.min(len, MAX_FORMAT_ITEMS);
       const items = [];
       for (let i = 0; i < shown; i++) {
-        items.push((i in value) ? formatValue(value[i], depth + 1, seen, false) : '<empty>');
+        try {
+          items.push((i in value) ? formatValue(value[i], depth + 1, seen, false) : '<empty>');
+        } catch {
+          items.push('[Getter threw]');
+        }
       }
       if (len > shown)
         items.push(`... ${len - shown} more`);
       return items.length > 0 ? `[ ${items.join(', ')} ]` : '[]';
     }
 
-    const keys = Object.keys(value);
-    const ctorName = value.constructor?.name;
+    let keys;
+    try {
+      keys = Object.keys(value);
+    } catch {
+      return '[Uninspectable Object]';
+    }
+    const ctorName = safeCtorName(value);
     const prefix = (ctorName && ctorName !== 'Object') ? `${ctorName} ` : '';
     if (keys.length === 0)
       return `${prefix}{}`;
