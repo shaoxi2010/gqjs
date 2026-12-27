@@ -8,7 +8,15 @@
 
 #include "gumquickmacros.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
+#ifdef HAVE_LINUX
+#include <sys/random.h>
+#endif
+
+#define GUM_CRYPTO_MAX_GET_RANDOM_BYTES 65536
 
 typedef struct _GumChecksum GumChecksum;
 
@@ -21,6 +29,8 @@ struct _GumChecksum
 
 GUMJS_DECLARE_FUNCTION (gumjs_checksum_compute)
 GUMJS_DECLARE_FUNCTION (gumjs_crypto_random_uuid)
+GUMJS_DECLARE_FUNCTION (gumjs_crypto_random_bytes)
+GUMJS_DECLARE_FUNCTION (gumjs_crypto_get_random_values)
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_checksum_construct)
 GUMJS_DECLARE_FINALIZER (gumjs_checksum_finalize)
@@ -53,6 +63,8 @@ static const JSCFunctionListEntry gumjs_checksum_module_entries[] =
 static const JSCFunctionListEntry gumjs_crypto_entries[] =
 {
   JS_CFUNC_DEF ("randomUUID", 0, gumjs_crypto_random_uuid),
+  JS_CFUNC_DEF ("randomBytes", 1, gumjs_crypto_random_bytes),
+  JS_CFUNC_DEF ("getRandomValues", 1, gumjs_crypto_get_random_values),
   JS_CFUNC_DEF ("hash", 2, gumjs_checksum_compute),
 };
 
@@ -155,12 +167,148 @@ GUMJS_DEFINE_FUNCTION (gumjs_checksum_compute)
   return result;
 }
 
+static gboolean
+gum_fill_random_bytes (guint8 * buf,
+                       gsize len,
+                       GError ** error)
+{
+  gsize offset = 0;
+
+#ifdef HAVE_LINUX
+  while (offset < len)
+  {
+    ssize_t n = getrandom (buf + offset, len - offset, 0);
+    if (n > 0)
+    {
+      offset += (gsize) n;
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && errno == ENOSYS)
+      break;
+    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "getrandom() failed: %s", g_strerror (errno));
+    return FALSE;
+  }
+  if (offset == len)
+    return TRUE;
+#endif
+
+  {
+    int fd = open ("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+      g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+          "failed to open /dev/urandom: %s", g_strerror (errno));
+      return FALSE;
+    }
+
+    while (offset < len)
+    {
+      ssize_t n = read (fd, buf + offset, len - offset);
+      if (n > 0)
+      {
+        offset += (gsize) n;
+        continue;
+      }
+      if (n < 0 && errno == EINTR)
+        continue;
+      g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+          "failed reading /dev/urandom: %s",
+          n < 0 ? g_strerror (errno) : "unexpected EOF");
+      close (fd);
+      return FALSE;
+    }
+
+    close (fd);
+    return TRUE;
+  }
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_crypto_random_uuid)
 {
   gchar * uuid = g_uuid_string_random ();
   JSValue res = JS_NewString (ctx, uuid);
   g_free (uuid);
   return res;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_crypto_random_bytes)
+{
+  gsize size;
+  guint8 * buf;
+  GError * error = NULL;
+  JSValue res;
+
+  if (!_gum_quick_args_parse (args, "Z", &size))
+    return JS_EXCEPTION;
+
+  if (size == 0)
+    return JS_NewUint8ArrayCopy (ctx, NULL, 0);
+
+  buf = g_try_malloc (size);
+  if (buf == NULL)
+    return _gum_quick_throw_literal (ctx, "out of memory");
+
+  if (!gum_fill_random_bytes (buf, size, &error))
+  {
+    g_free (buf);
+    return _gum_quick_throw_error (ctx, &error);
+  }
+
+  res = JS_NewUint8ArrayCopy (ctx, buf, size);
+  g_free (buf);
+  return res;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_crypto_get_random_values)
+{
+  JSValueConst target;
+  int ta_type;
+  size_t byte_offset = 0, byte_length = 0, bpe = 0, ab_size = 0;
+  JSValue ab;
+  uint8_t * ptr;
+  GError * error = NULL;
+
+  if (args->count < 1)
+    return JS_ThrowTypeError (ctx, "getRandomValues requires 1 argument");
+
+  target = args->elements[0];
+  ta_type = JS_GetTypedArrayType (target);
+  if (ta_type < 0 || ta_type >= JS_TYPED_ARRAY_FLOAT16)
+    return JS_ThrowTypeError (ctx, "argument must be an integer TypedArray");
+
+  ab = JS_GetTypedArrayBuffer (ctx, target, &byte_offset, &byte_length, &bpe);
+  if (JS_IsException (ab))
+    return JS_EXCEPTION;
+
+  if (byte_length > GUM_CRYPTO_MAX_GET_RANDOM_BYTES)
+  {
+    JS_FreeValue (ctx, ab);
+    return JS_ThrowRangeError (ctx,
+        "getRandomValues() byteLength exceeds 65536 bytes");
+  }
+
+  if (byte_length > 0)
+  {
+    ptr = JS_GetArrayBuffer (ctx, &ab_size, ab);
+    if (ptr == NULL || byte_offset > ab_size ||
+        byte_length > ab_size - byte_offset)
+    {
+      JS_FreeValue (ctx, ab);
+      return JS_ThrowTypeError (ctx, "TypedArray buffer is detached");
+    }
+
+    if (!gum_fill_random_bytes (ptr + byte_offset, byte_length, &error))
+    {
+      JS_FreeValue (ctx, ab);
+      return _gum_quick_throw_error (ctx, &error);
+    }
+  }
+
+  JS_FreeValue (ctx, ab);
+  return JS_DupValue (ctx, target);
 }
 
 static gboolean

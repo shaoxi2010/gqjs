@@ -141,6 +141,34 @@
     T.ok(T.throws(() => queueMicrotask('not-a-fn')) instanceof TypeError);
   });
 
+  T.test('Crypto CSPRNG: randomBytes & getRandomValues validation', () => {
+    T.eq(Crypto.randomBytes(0).byteLength, 0);
+
+    const b1 = Crypto.randomBytes(32);
+    const b2 = Crypto.randomBytes(32);
+    T.ok(b1 instanceof Uint8Array && b1.length === 32);
+    T.ok(b1.some((v, i) => v !== b2[i]));
+
+    /* Subarray view must not clobber surrounding bytes */
+    const backing = new Uint8Array(16).fill(0xaa);
+    const sub = backing.subarray(4, 12);
+    const ret = Crypto.getRandomValues(sub);
+    T.eq(ret, sub);
+    for (let i = 0; i < 4; i++) T.eq(backing[i], 0xaa);
+    for (let i = 12; i < 16; i++) T.eq(backing[i], 0xaa);
+
+    /* Supports all integer TypedArrays */
+    Crypto.getRandomValues(new Int32Array(4));
+    Crypto.getRandomValues(new BigUint64Array(2));
+
+    /* Rejects floats, DataView, ArrayBuffer & >65536 bytes */
+    T.ok(T.throws(() => Crypto.getRandomValues(new Float32Array(4))) instanceof TypeError);
+    T.ok(T.throws(() => Crypto.getRandomValues(new Float64Array(2))) instanceof TypeError);
+    T.ok(T.throws(() => Crypto.getRandomValues(new ArrayBuffer(8))) instanceof TypeError);
+    T.ok(T.throws(() => Crypto.getRandomValues(new DataView(new ArrayBuffer(8)))) instanceof TypeError);
+    T.ok(T.throws(() => Crypto.getRandomValues(new Uint8Array(65537))) instanceof RangeError);
+  });
+
   T.test('File.replaceContents & KeyFile.save AbortSignal cancellation', async () => {
     const filePath = Path.join(workDir, 'cancel_file.txt');
     const err1 = await T.rejects(() => File.replaceContents(filePath, 'never', { signal: AbortSignal.abort('stop-file') }));
