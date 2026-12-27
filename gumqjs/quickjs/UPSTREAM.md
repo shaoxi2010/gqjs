@@ -38,5 +38,5 @@ e68614dc55e20dd92511cc294fe072a67a8afc385fdd25ea59d0454fd92672bc  quickjs-atom.h
 ## 升级说明
 
 1. 从目标 `quickjs-ng` tag 直接覆盖上述 17 个文件（如新版拆出新核心文件如 `dtoa.c`，同步更新 `meson.build`）。
-2. 检查 `quickjs.c` 中的 `BC_VERSION` 是否变化，若变化则同步更新 `gumqjs/core/gumqjsbackend.c` 中的 `GUM_QUICKJS_BYTECODE_MAGIC`。
+2. 检查 `quickjs.c` 中的 `BC_VERSION` 是否变化，若变化则同步更新 `gumqjs/core/gumquickesm.c` 中的 `GUM_QUICKJS_BYTECODE_MAGIC`。
 3. 更新本文档中的版本号、tag commit 与 SHA-256 列表，并跑通 `meson test`。
