@@ -120,10 +120,12 @@ static const GumQuickFuncDef k_channel_methods[] = {
 
 static JSValue addon_add(GumQuickCall *call, gpointer ud) {
     (void)ud;
-    gint64 a = 0, b = 0;
+    gint64 a = 0, b = 0, sum = 0;
     if (!gum_quick_call_parse_args(call, "qq", &a, &b))
         return JS_EXCEPTION;
-    return gum_quick_variant_take_to_js(call->ctx, g_variant_new_int64(a + b));
+    if (__builtin_add_overflow(a, b, &sum))
+        return gum_quick_call_throw(call, "64-bit signed integer overflow");
+    return gum_quick_variant_take_to_js(call->ctx, g_variant_new_int64(sum));
 }
 
 static JSValue addon_fnv1a(GumQuickCall *call, gpointer ud) {
@@ -213,7 +215,12 @@ static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
 
     JSValue ctor = gum_quick_vm_new_constructor(vm, "DeviceChannel",
                                                 channel_ctor, 1, proto, st);
-    JS_DefinePropertyValueStr(ctx, exports, "DeviceChannel", ctor, JS_PROP_C_W_E);
+    if (JS_IsException(ctor) ||
+        JS_DefinePropertyValueStr(ctx, exports, "DeviceChannel", ctor, JS_PROP_C_W_E) < 0) {
+        g_clear_pointer(&st->pending_sources, g_ptr_array_unref);
+        g_free(st);
+        return FALSE;
+    }
 
     *out_user_data = st;
     return TRUE;

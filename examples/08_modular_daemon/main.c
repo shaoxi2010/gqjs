@@ -90,7 +90,12 @@ static const gchar k_plugin_bootstrap_js[] =
     "  try {\n"
     "    const res = fn(...args);\n"
     "    if (res && typeof res.then === 'function') {\n"
-    "      res.then(undefined, err => HostCtl._reportFault(source, String(err?.message ?? err)));\n"
+    "      res.then(\n"
+    "        () => HostCtl._resetFaults(),\n"
+    "        err => HostCtl._reportFault(source, String(err?.message ?? err))\n"
+    "      );\n"
+    "    } else {\n"
+    "      HostCtl._resetFaults();\n"
     "    }\n"
     "  } catch (err) {\n"
     "    HostCtl._reportFault(source, String(err?.message ?? err));\n"
@@ -127,7 +132,7 @@ static const gchar k_plugin_bootstrap_js[] =
     "    setMetric: (k, v) => HostCtl.setMetric(k, v),\n"
     "    getMetrics: () => HostCtl.getMetrics(),\n"
     "    emit: (topic, payload) => HostCtl.emit(topic, payload),\n"
-    "    on: (topic, fn) => HostCtl.on(topic, fn),\n"
+    "    on: (topic, fn) => { const id = HostCtl.on(topic, fn); return () => HostCtl._off(id); },\n"
     "    setInterval(fn, ms) {\n"
     "      const id = setInterval(() => runGuarded('interval', fn, []), ms);\n"
     "      const cancel = () => { clearInterval(id); timers.delete(cancel); };\n"
@@ -175,6 +180,7 @@ typedef struct _EventSub EventSub;
 
 struct _EventSub {
     gint ref_count;
+    guint64 id;
     ServiceEntry *svc;
     gchar *topic;
     GumQuickCallback *cb;
@@ -194,9 +200,11 @@ struct _ServiceEntry {
     ServiceStatus status;
     gint revision;
     gint fault_count;
+    gint consecutive_faults;
     gint max_faults;
     guint quarantine_src_id;
     gboolean quarantine_as_failed;
+    gboolean closing;
 };
 
 struct _DaemonApp {
@@ -226,6 +234,7 @@ struct _DaemonApp {
     GHashTable *by_name; /* gchar* -> ServiceEntry* (ref) */
     GHashTable *by_file; /* gchar* -> ServiceEntry* (borrowed from by_name) */
     GPtrArray *subs;     /* EventSub* (ref) */
+    guint64 next_sub_id;
     GHashTable *metrics; /* gchar* -> GVariant* (ref) */
 
     /* Self-test coordination between worker client thread and main loop */
@@ -426,6 +435,12 @@ static gboolean on_exit_hook_timeout(gpointer ud) {
 
 static void close_service_vm(ServiceEntry *svc, gboolean run_exit_hooks) {
     DaemonApp *app = svc->app;
+
+    if (svc->closing)
+        return;
+
+    service_entry_ref(svc);
+    svc->closing = TRUE;
     cancel_source_on_ctx(app->ctx, &svc->quarantine_src_id);
     detach_service_subs(svc);
     g_ptr_array_set_size(svc->exported_paths, 0);
@@ -451,6 +466,8 @@ static void close_service_vm(ServiceEntry *svc, gboolean run_exit_hooks) {
         /* Full 4-phase teardown: unexports D-Bus objects, cancels timers & frees JSRuntime. */
         gum_quick_vm_close(vm);
     }
+    svc->closing = FALSE;
+    service_entry_unref(svc);
 }
 
 /* ── Per-VM fault supervision & quarantine ──────────────────────────────── */
@@ -504,17 +521,18 @@ static void record_service_fault(ServiceEntry *svc, const gchar *source,
     gchar *reason = g_strdup_printf("%s: %s", source,
                                     message != NULL ? message : "unknown error");
     svc->fault_count++;
+    svc->consecutive_faults++;
     g_free(svc->last_error);
     svc->last_error = reason;
 
     if (svc->app->serve_mode) {
         fprintf(stderr, "[08_modular_daemon_c] fault in '%s' (%d/%d): %s\n",
-                svc->name, svc->fault_count, svc->max_faults, reason);
+                svc->name, svc->consecutive_faults, svc->max_faults, reason);
     }
 
     if (svc->status == SVC_STARTING)
         schedule_quarantine(svc, TRUE, reason);
-    else if (svc->fault_count >= svc->max_faults)
+    else if (svc->consecutive_faults >= svc->max_faults)
         schedule_quarantine(svc, FALSE, reason);
 }
 
@@ -632,6 +650,13 @@ static JSValue host_ctl_report_fault(GumQuickCall *call, gpointer ud) {
     return JS_UNDEFINED;
 }
 
+static JSValue host_ctl_reset_faults(GumQuickCall *call, gpointer ud) {
+    (void)call;
+    ServiceEntry *svc = ud;
+    svc->consecutive_faults = 0;
+    return JS_UNDEFINED;
+}
+
 static JSValue host_ctl_set_metric(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     const gchar *key = NULL;
@@ -667,11 +692,30 @@ static JSValue host_ctl_on(GumQuickCall *call, gpointer ud) {
 
     EventSub *sub = g_new0(EventSub, 1);
     sub->ref_count = 1;
+    sub->id = ++svc->app->next_sub_id;
     sub->svc = svc;
     sub->topic = g_strdup(topic);
     sub->cb = gum_quick_call_dup_callback(call, fn);
     sub->active = TRUE;
     g_ptr_array_add(svc->app->subs, sub);
+    return JS_NewInt64(call->ctx, (int64_t)sub->id);
+}
+
+static JSValue host_ctl_off(GumQuickCall *call, gpointer ud) {
+    ServiceEntry *svc = ud;
+    DaemonApp *app = svc->app;
+    guint64 id = 0;
+    if (!gum_quick_call_parse_args(call, "Q", &id))
+        return JS_EXCEPTION;
+
+    for (gint i = (gint)app->subs->len - 1; i >= 0; i--) {
+        EventSub *sub = g_ptr_array_index(app->subs, (guint)i);
+        if (sub->id == id && sub->svc == svc) {
+            sub->active = FALSE;
+            g_ptr_array_remove_index_fast(app->subs, (guint)i);
+            break;
+        }
+    }
     return JS_UNDEFINED;
 }
 
@@ -766,9 +810,11 @@ static const GumQuickFuncDef k_host_ctl[] = {
     { "_markReady",       host_ctl_mark_ready,         0 },
     { "_markFailed",      host_ctl_mark_failed,        1 },
     { "_reportFault",     host_ctl_report_fault,       2 },
+    { "_resetFaults",     host_ctl_reset_faults,       0 },
     { "setMetric",        host_ctl_set_metric,         2 },
     { "getMetrics",       host_ctl_get_metrics,        0 },
     { "on",               host_ctl_on,                 2 },
+    { "_off",             host_ctl_off,                1 },
     { "emit",             host_ctl_emit,               2 },
     { "readHardwareTemp", host_ctl_read_hardware_temp, 0 },
     { "log",              host_ctl_log,                1 },
@@ -788,6 +834,7 @@ static gboolean start_service(ServiceEntry *svc, const gchar *new_hash,
     g_free(svc->pending_detail);
     svc->pending_detail = detail_copy;
     svc->fault_count = 0;
+    svc->consecutive_faults = 0;
     svc->max_faults = DEFAULT_MAX_FAULTS;
     svc->status = SVC_STARTING;
 
@@ -1009,6 +1056,7 @@ static GVariant *build_service_info(ServiceEntry *svc) {
     g_variant_dict_insert(&d, "status", "s", status_to_string(svc->status));
     g_variant_dict_insert(&d, "revision", "i", svc->revision);
     g_variant_dict_insert(&d, "faultCount", "i", svc->fault_count);
+    g_variant_dict_insert(&d, "consecutiveFaults", "i", svc->consecutive_faults);
     g_variant_dict_insert(&d, "maxFaults", "i", svc->max_faults);
     g_variant_dict_insert(&d, "lastError", "s", svc->last_error ? svc->last_error : "");
     g_variant_dict_insert_value(&d, "exportedPaths", build_str_array(svc->exported_paths));

@@ -1,5 +1,7 @@
 #!/usr/bin/env gqjs
 /*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ *
  * Example 08: Single-process modular D-Bus daemon with supervision & Fs.watch hot-reload
  *
  * Production-style reference for consolidating multiple small services into 1 process:

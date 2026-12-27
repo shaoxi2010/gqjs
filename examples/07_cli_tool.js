@@ -1,5 +1,7 @@
 #!/usr/bin/env gqjs
 /*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ *
  * Example 07: Standalone executable Linux CLI script (`#!/usr/bin/env gqjs`)
  *
  * Showcases gqjs's built-in scripting ergonomics (zero external dependencies):
@@ -38,7 +40,7 @@ const cli = Cli.parse({
           short: 'a',
           type: 'string',
           default: 'sha256',
-          choices: ['md5', 'sha1', 'sha256', 'sha512'],
+          choices: ['md5', 'sha1', 'sha256', 'sha384', 'sha512'],
           description: 'Hash algorithm',
         },
       },

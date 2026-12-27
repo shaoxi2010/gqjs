@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ *
  * Example 05: All-in-one Linux edge / system agent script (zero npm / zero native addons)
  *
  * Showcases gqjs's clean functional JS standard library working together:
@@ -50,7 +52,7 @@ function removeTree(dirPath) {
   }
   for (const name of entries) {
     const full = Path.join(dirPath, name);
-    if (Fs.stat(full).isDir)
+    if (Fs.stat(full, false).isDir)
       removeTree(full);
     else
       Fs.unlink(full);

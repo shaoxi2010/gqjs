@@ -1,4 +1,7 @@
-/* Shared sub-service plugin (compatible with both JS `main.js` and C `main.c`). */
+/*
+ * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
+ * Shared sub-service plugin (compatible with both JS `main.js` and C `main.c`).
+ */
 
 export const name = 'telemetry';
 
