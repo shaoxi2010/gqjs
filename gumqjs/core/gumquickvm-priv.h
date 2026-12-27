@@ -32,7 +32,6 @@ struct _GumQuickHostEntry
   GumQuickVm * vm;
   gchar * name;
   GumQuickFunc func;
-  gint length;
   gpointer user_data;
 };
 
@@ -149,6 +148,8 @@ G_GNUC_INTERNAL gboolean _gum_quick_vm_is_exit_requested (GumQuickVm * self);
 
 G_GNUC_INTERNAL void _gum_quick_eval_register_classes (JSRuntime * rt,
     GumQuickVm * self);
+G_GNUC_INTERNAL gchar * _gum_quick_canonicalize_path (const gchar * path,
+    gboolean require_existing);
 G_GNUC_INTERNAL void _gum_quick_set_error_from_exception (JSContext * ctx,
     JSValueConst exception, GError ** error);
 G_GNUC_INTERNAL GVariant * _gum_quick_vm_call_internal (GumQuickVm * self,

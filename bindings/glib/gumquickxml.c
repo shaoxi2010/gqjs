@@ -1626,125 +1626,34 @@ gum_xml_element_matches_name (JSContext * ctx,
   return TRUE;
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_xml_find)
-{
-  JSValue children_val;
-  const char * wanted_name;
-  size_t wanted_len = 0;
-  guint len = 0;
-
-  if (args->count < 2 ||
-      !gum_xml_is_plain_object (ctx, args->elements[0]) ||
-      !JS_IsString (args->elements[1]))
-  {
-    return _gum_quick_throw_literal (ctx,
-        "expected (elementObject, tagName)");
-  }
-
-  wanted_name = JS_ToCStringLen (ctx, &wanted_len, args->elements[1]);
-  if (wanted_name == NULL)
-    return JS_EXCEPTION;
-
-  children_val = JS_GetPropertyStr (ctx, args->elements[0], "children");
-  if (JS_IsException (children_val))
-  {
-    JS_FreeCString (ctx, wanted_name);
-    return JS_EXCEPTION;
-  }
-
-  if (!JS_IsArray (children_val))
-  {
-    JS_FreeValue (ctx, children_val);
-    JS_FreeCString (ctx, wanted_name);
-    return JS_NULL;
-  }
-
-  if (!_gum_quick_array_get_length (ctx, children_val, core, &len))
-  {
-    JS_FreeValue (ctx, children_val);
-    JS_FreeCString (ctx, wanted_name);
-    return JS_EXCEPTION;
-  }
-  if (len > GUM_XML_MAX_CHILDREN)
-  {
-    JS_FreeValue (ctx, children_val);
-    JS_FreeCString (ctx, wanted_name);
-    return _gum_quick_throw (ctx,
-        "element 'children' exceeds maximum length (%u)", GUM_XML_MAX_CHILDREN);
-  }
-
-  for (guint i = 0; i < len; i++)
-  {
-    JSValue child = JS_GetPropertyUint32 (ctx, children_val, i);
-    gboolean matched = FALSE;
-
-    if (JS_IsException (child))
-    {
-      JS_FreeValue (ctx, children_val);
-      JS_FreeCString (ctx, wanted_name);
-      return JS_EXCEPTION;
-    }
-
-    if (!gum_xml_element_matches_name (ctx, child, wanted_name, wanted_len,
-        &matched))
-    {
-      JS_FreeValue (ctx, child);
-      JS_FreeValue (ctx, children_val);
-      JS_FreeCString (ctx, wanted_name);
-      return JS_EXCEPTION;
-    }
-
-    if (matched)
-    {
-      JS_FreeValue (ctx, children_val);
-      JS_FreeCString (ctx, wanted_name);
-      return child;
-    }
-
-    JS_FreeValue (ctx, child);
-  }
-
-  JS_FreeValue (ctx, children_val);
-  JS_FreeCString (ctx, wanted_name);
-  return JS_NULL;
-}
-
-GUMJS_DEFINE_FUNCTION (gumjs_xml_find_all)
+static JSValue
+gum_xml_find_children (JSContext * ctx,
+                       GumQuickCore * core,
+                       JSValueConst elem,
+                       const char * wanted_name,
+                       size_t wanted_len,
+                       gboolean find_all)
 {
   JSValue children_val = JS_UNDEFINED;
   JSValue result = JS_UNDEFINED;
-  const char * wanted_name = NULL;
-  size_t wanted_len = 0;
   guint len = 0;
   guint32 out_idx = 0;
 
-  if (args->count < 1 || !gum_xml_is_plain_object (ctx, args->elements[0]))
-    return _gum_quick_throw_literal (ctx, "expected (elementObject[, tagName])");
-
-  if (args->count >= 2 &&
-      !JS_IsUndefined (args->elements[1]) && !JS_IsNull (args->elements[1]))
+  if (find_all)
   {
-    if (!JS_IsString (args->elements[1]))
-      return _gum_quick_throw_literal (ctx, "tagName must be a string");
-    wanted_name = JS_ToCStringLen (ctx, &wanted_len, args->elements[1]);
-    if (wanted_name == NULL)
+    result = JS_NewArray (ctx);
+    if (JS_IsException (result))
       return JS_EXCEPTION;
   }
 
-  result = JS_NewArray (ctx);
-  if (JS_IsException (result))
-    goto fail;
-
-  children_val = JS_GetPropertyStr (ctx, args->elements[0], "children");
+  children_val = JS_GetPropertyStr (ctx, elem, "children");
   if (JS_IsException (children_val))
     goto fail;
 
   if (!JS_IsArray (children_val))
   {
     JS_FreeValue (ctx, children_val);
-    if (wanted_name != NULL)
-      JS_FreeCString (ctx, wanted_name);
-    return result;
+    return find_all ? result : JS_NULL;
   }
 
   if (!_gum_quick_array_get_length (ctx, children_val, core, &len))
@@ -1773,11 +1682,14 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_find_all)
 
     if (matched)
     {
+      if (!find_all)
+      {
+        JS_FreeValue (ctx, children_val);
+        return child;
+      }
       if (JS_DefinePropertyValueUint32 (ctx, result, out_idx++, child,
           JS_PROP_C_W_E) < 0)
-      {
         goto fail;
-      }
     }
     else
     {
@@ -1786,16 +1698,62 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_find_all)
   }
 
   JS_FreeValue (ctx, children_val);
-  if (wanted_name != NULL)
-    JS_FreeCString (ctx, wanted_name);
-  return result;
+  return find_all ? result : JS_NULL;
 
 fail:
   JS_FreeValue (ctx, children_val);
   JS_FreeValue (ctx, result);
+  return JS_EXCEPTION;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_xml_find)
+{
+  const char * wanted_name;
+  size_t wanted_len = 0;
+  JSValue res;
+
+  if (args->count < 2 ||
+      !gum_xml_is_plain_object (ctx, args->elements[0]) ||
+      !JS_IsString (args->elements[1]))
+  {
+    return _gum_quick_throw_literal (ctx,
+        "expected (elementObject, tagName)");
+  }
+
+  wanted_name = JS_ToCStringLen (ctx, &wanted_len, args->elements[1]);
+  if (wanted_name == NULL)
+    return JS_EXCEPTION;
+
+  res = gum_xml_find_children (ctx, core, args->elements[0], wanted_name,
+      wanted_len, FALSE);
+  JS_FreeCString (ctx, wanted_name);
+  return res;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_xml_find_all)
+{
+  const char * wanted_name = NULL;
+  size_t wanted_len = 0;
+  JSValue res;
+
+  if (args->count < 1 || !gum_xml_is_plain_object (ctx, args->elements[0]))
+    return _gum_quick_throw_literal (ctx, "expected (elementObject[, tagName])");
+
+  if (args->count >= 2 &&
+      !JS_IsUndefined (args->elements[1]) && !JS_IsNull (args->elements[1]))
+  {
+    if (!JS_IsString (args->elements[1]))
+      return _gum_quick_throw_literal (ctx, "tagName must be a string");
+    wanted_name = JS_ToCStringLen (ctx, &wanted_len, args->elements[1]);
+    if (wanted_name == NULL)
+      return JS_EXCEPTION;
+  }
+
+  res = gum_xml_find_children (ctx, core, args->elements[0], wanted_name,
+      wanted_len, TRUE);
   if (wanted_name != NULL)
     JS_FreeCString (ctx, wanted_name);
-  return JS_EXCEPTION;
+  return res;
 }
 
 static gboolean

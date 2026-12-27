@@ -914,12 +914,13 @@ gum_compile_module (JSContext * ctx,
   return val;
 }
 
-static gchar *
-gum_try_regular_file (const gchar * path)
+gchar *
+_gum_quick_canonicalize_path (const gchar * path,
+                              gboolean require_existing)
 {
   char * resolved;
 
-  if (path == NULL || !g_file_test (path, G_FILE_TEST_IS_REGULAR))
+  if (path == NULL || path[0] == '\0')
     return NULL;
 
   resolved = realpath (path, NULL);
@@ -929,7 +930,17 @@ gum_try_regular_file (const gchar * path)
     free (resolved);
     return copy;
   }
-  return g_canonicalize_filename (path, NULL);
+
+  return require_existing ? NULL : g_canonicalize_filename (path, NULL);
+}
+
+static gchar *
+gum_try_regular_file (const gchar * path)
+{
+  if (path == NULL || !g_file_test (path, G_FILE_TEST_IS_REGULAR))
+    return NULL;
+
+  return _gum_quick_canonicalize_path (path, FALSE);
 }
 
 static gchar *

@@ -402,11 +402,10 @@ gum_quick_vm_make_func_val (GumQuickVm * self,
   e->vm = self;
   e->name = g_strdup (name);
   e->func = func;
-  e->length = length;
   e->user_data = user_data;
   JS_SetOpaque (box, e);
 
-  wrapper = JS_NewCFunctionData (ctx, gum_quick_vm_trampoline, e->length,
+  wrapper = JS_NewCFunctionData (ctx, gum_quick_vm_trampoline, length,
       0, 1, &box);
   JS_FreeValue (ctx, box);
 
@@ -699,7 +698,6 @@ gum_quick_vm_new_constructor (GumQuickVm * self,
   e->vm = self;
   e->name = g_strdup (name);
   e->func = ctor;
-  e->length = length;
   e->user_data = user_data;
 
   JS_SetOpaque (fn, e);
@@ -1251,24 +1249,30 @@ gum_quick_promise_schedule_settle (GumQuickPromise * self,
     return;
   }
 
-  GumPromiseSettleJob * job = g_new0 (GumPromiseSettleJob, 1);
-  job->promise = gum_quick_promise_ref (self);
-  job->is_resolve = is_resolve;
-  job->value = value;
-  job->bytes = (bytes != NULL) ? g_bytes_ref (bytes) : NULL;
-  job->error_message = g_strdup (error_message);
-
   if (_gum_quick_vm_is_on_js_thread (vm))
   {
+    GumPromiseSettleJob stack_job = {
+      .promise = self,
+      .is_resolve = is_resolve,
+      .value = value,
+      .bytes = bytes,
+      .error_message = (gchar *) error_message,
+    };
     GMainContext * js_ctx = g_main_context_ref (vm->js_context);
     g_main_context_push_thread_default (js_ctx);
-    gum_quick_promise_do_settle (vm, job);
+    gum_quick_promise_do_settle (vm, &stack_job);
     g_main_context_pop_thread_default (js_ctx);
     g_main_context_unref (js_ctx);
-    gum_quick_promise_settle_job_free (job);
+    g_clear_pointer (&value, g_variant_unref);
   }
   else
   {
+    GumPromiseSettleJob * job = g_new0 (GumPromiseSettleJob, 1);
+    job->promise = gum_quick_promise_ref (self);
+    job->is_resolve = is_resolve;
+    job->value = value;
+    job->bytes = (bytes != NULL) ? g_bytes_ref (bytes) : NULL;
+    job->error_message = g_strdup (error_message);
     _gum_quick_vm_post_job (vm, gum_quick_promise_do_settle, job,
         (GDestroyNotify) gum_quick_promise_settle_job_free);
   }
@@ -1389,19 +1393,7 @@ static GHashTable * g_native_modules = NULL;
 static gchar *
 gum_quick_canonicalize_existing_path (const gchar * path)
 {
-  char * resolved;
-
-  if (path == NULL || path[0] == '\0')
-    return NULL;
-
-  resolved = realpath (path, NULL);
-  if (resolved != NULL)
-  {
-    gchar * copy = g_strdup (resolved);
-    free (resolved);
-    return copy;
-  }
-  return NULL;
+  return _gum_quick_canonicalize_path (path, TRUE);
 }
 
 static gboolean

@@ -99,14 +99,12 @@ _gum_quick_set_error_from_exception (JSContext * ctx,
 
 static gboolean
 gum_quick_resolve_path (JSContext * ctx,
-                      const gchar * path,
-                      JSValue * out_parent,
-                      JSValue * out_value,
-                      gboolean * out_had_parent,
-                      GError ** error)
+                        const gchar * path,
+                        JSValue * out_parent,
+                        JSValue * out_value,
+                        gboolean * out_had_parent,
+                        GError ** error)
 {
-  gchar ** parts;
-  guint count, i;
   JSValue cur;
   JSValue parent = JS_UNDEFINED;
 
@@ -117,55 +115,82 @@ gum_quick_resolve_path (JSContext * ctx,
     return FALSE;
   }
 
-  parts = g_strsplit (path, ".", -1);
-  count = g_strv_length (parts);
-  cur = JS_GetGlobalObject (ctx);
-
-  for (i = 0; i < count; i++)
+  /* Fast path: single-segment global name without allocating a split array. */
+  if (strchr (path, '.') == NULL)
   {
-    JSValue next;
-
-    if (parts[i][0] == '\0')
-    {
-      JS_FreeValue (ctx, parent);
-      JS_FreeValue (ctx, cur);
-      g_strfreev (parts);
-      g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "invalid JS path '%s'", path);
-      return FALSE;
-    }
-
-    if (JS_IsNull (cur) || JS_IsUndefined (cur))
-    {
-      JS_FreeValue (ctx, parent);
-      JS_FreeValue (ctx, cur);
-      g_strfreev (parts);
-      g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_FOUND,
-          "JS path '%s' is undefined", path);
-      return FALSE;
-    }
-
-    next = JS_GetPropertyStr (ctx, cur, parts[i]);
-    if (JS_IsException (next))
+    JSValue global = JS_GetGlobalObject (ctx);
+    JSValue val = JS_GetPropertyStr (ctx, global, path);
+    if (JS_IsException (val))
     {
       JSValue exc = JS_GetException (ctx);
       _gum_quick_set_error_from_exception (ctx, exc, error);
       JS_FreeValue (ctx, exc);
-      JS_FreeValue (ctx, parent);
-      JS_FreeValue (ctx, cur);
-      g_strfreev (parts);
+      JS_FreeValue (ctx, global);
       return FALSE;
     }
 
-    JS_FreeValue (ctx, parent);
-    parent = cur;
-    cur = next;
+    if (out_had_parent != NULL)
+      *out_had_parent = FALSE;
+    if (out_parent != NULL)
+      *out_parent = global;
+    else
+      JS_FreeValue (ctx, global);
+
+    *out_value = val;
+    return TRUE;
   }
 
-  g_strfreev (parts);
+  {
+    gchar ** parts = g_strsplit (path, ".", -1);
+    guint count = g_strv_length (parts);
 
-  if (out_had_parent != NULL)
-    *out_had_parent = (count > 1);
+    cur = JS_GetGlobalObject (ctx);
+    for (guint i = 0; i < count; i++)
+    {
+      JSValue next;
+
+      if (parts[i][0] == '\0')
+      {
+        JS_FreeValue (ctx, parent);
+        JS_FreeValue (ctx, cur);
+        g_strfreev (parts);
+        g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "invalid JS path '%s'", path);
+        return FALSE;
+      }
+
+      if (JS_IsNull (cur) || JS_IsUndefined (cur))
+      {
+        JS_FreeValue (ctx, parent);
+        JS_FreeValue (ctx, cur);
+        g_strfreev (parts);
+        g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_FOUND,
+            "JS path '%s' is undefined", path);
+        return FALSE;
+      }
+
+      next = JS_GetPropertyStr (ctx, cur, parts[i]);
+      if (JS_IsException (next))
+      {
+        JSValue exc = JS_GetException (ctx);
+        _gum_quick_set_error_from_exception (ctx, exc, error);
+        JS_FreeValue (ctx, exc);
+        JS_FreeValue (ctx, parent);
+        JS_FreeValue (ctx, cur);
+        g_strfreev (parts);
+        return FALSE;
+      }
+
+      JS_FreeValue (ctx, parent);
+      parent = cur;
+      cur = next;
+    }
+
+    g_strfreev (parts);
+
+    if (out_had_parent != NULL)
+      *out_had_parent = (count > 1);
+  }
 
   if (out_parent != NULL)
     *out_parent = parent;
@@ -599,7 +624,6 @@ gum_quick_vm_dofile (GumQuickVm * self,
 {
   gchar * contents = NULL;
   gsize len = 0;
-  char * resolved;
   gchar * abs_path;
   gboolean ok;
 
@@ -608,11 +632,7 @@ gum_quick_vm_dofile (GumQuickVm * self,
   if (!g_file_get_contents (path, &contents, &len, error))
     return FALSE;
 
-  resolved = realpath (path, NULL);
-  abs_path = (resolved != NULL)
-      ? g_strdup (resolved)
-      : g_canonicalize_filename (path, NULL);
-  free (resolved);
+  abs_path = _gum_quick_canonicalize_path (path, FALSE);
   gum_quick_vm_set_script_path (self, abs_path);
 
   if (g_str_has_suffix (path, ".qjs") || g_str_has_suffix (path, ".qjsc"))
@@ -644,19 +664,95 @@ typedef struct
   GError * error;
 } GumCallOp;
 
-static void
-gum_quick_vm_do_call (GumQuickVm * self,
-                    gpointer data)
+static gboolean
+gum_quick_invoke_callable (GumQuickVm * self,
+                           JSContext * ctx,
+                           const gchar * func_path,
+                           GumQuickCallback * cb_handle,
+                           GVariant * args,
+                           JSValue * out_res,
+                           GError ** error)
 {
-  GumCallOp * op = data;
-  GumQuickCore * core;
-  GumQuickScope scope;
-  JSContext * ctx;
   JSValue fn = JS_UNDEFINED;
   JSValue this_val = JS_UNDEFINED;
   JSValue * argv = NULL;
   int argc = 0;
   JSValue res;
+
+  *out_res = JS_UNDEFINED;
+
+  if (cb_handle != NULL)
+  {
+    g_mutex_lock (&self->state_mutex);
+    if (g_hash_table_contains (self->callbacks, cb_handle))
+      fn = JS_DupValue (ctx, cb_handle->func);
+    g_mutex_unlock (&self->state_mutex);
+
+    if (JS_IsUndefined (fn))
+    {
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+          "JS callback is no longer valid");
+      return FALSE;
+    }
+  }
+  else
+  {
+    JSValue parent = JS_UNDEFINED;
+    gboolean had_parent = FALSE;
+
+    if (!gum_quick_resolve_path (ctx, func_path, &parent, &fn, &had_parent,
+        error))
+      return FALSE;
+
+    if (!JS_IsFunction (ctx, fn))
+    {
+      g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "'%s' is not a function", func_path);
+      JS_FreeValue (ctx, fn);
+      JS_FreeValue (ctx, parent);
+      return FALSE;
+    }
+
+    if (had_parent)
+      this_val = parent;
+    else
+      JS_FreeValue (ctx, parent);
+  }
+
+  if (!gum_quick_unpack_call_args (ctx, args, &argv, &argc, error))
+  {
+    JS_FreeValue (ctx, fn);
+    JS_FreeValue (ctx, this_val);
+    return FALSE;
+  }
+
+  res = JS_Call (ctx, fn, this_val, argc, argv);
+  gum_quick_free_call_args (ctx, argv, argc);
+  JS_FreeValue (ctx, fn);
+  JS_FreeValue (ctx, this_val);
+
+  if (JS_IsException (res))
+  {
+    JSValue exc = JS_GetException (ctx);
+    if (!_gum_quick_vm_is_exit_requested (self))
+      _gum_quick_set_error_from_exception (ctx, exc, error);
+    JS_FreeValue (ctx, exc);
+    return FALSE;
+  }
+
+  *out_res = res;
+  return TRUE;
+}
+
+static void
+gum_quick_vm_do_call (GumQuickVm * self,
+                      gpointer data)
+{
+  GumCallOp * op = data;
+  GumQuickCore * core;
+  GumQuickScope scope;
+  JSContext * ctx;
+  JSValue res = JS_UNDEFINED;
 
   if (!_gum_quick_vm_is_live (self))
   {
@@ -670,81 +766,17 @@ gum_quick_vm_do_call (GumQuickVm * self,
   _gum_quick_scope_enter (&scope, core);
   ctx = core->ctx;
 
-  if (op->cb_handle != NULL)
+  if (!gum_quick_invoke_callable (self, ctx, op->func_path, op->cb_handle,
+      op->args, &res, &op->error))
   {
-    g_mutex_lock (&self->state_mutex);
-    if (g_hash_table_contains (self->callbacks, op->cb_handle))
-      fn = JS_DupValue (ctx, op->cb_handle->func);
-    g_mutex_unlock (&self->state_mutex);
-
-    if (JS_IsUndefined (fn))
-    {
-      g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
-          "JS callback is no longer valid");
-      _gum_quick_scope_leave (&scope);
-      return;
-    }
-  }
-  else
-  {
-    JSValue parent = JS_UNDEFINED;
-    gboolean had_parent = FALSE;
-
-    if (!gum_quick_resolve_path (ctx, op->func_path, &parent, &fn, &had_parent,
-        &op->error))
-    {
-      _gum_quick_scope_leave (&scope);
-      return;
-    }
-
-    if (!JS_IsFunction (ctx, fn))
-    {
-      g_set_error (&op->error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "'%s' is not a function", op->func_path);
-      JS_FreeValue (ctx, fn);
-      JS_FreeValue (ctx, parent);
-      _gum_quick_scope_leave (&scope);
-      return;
-    }
-
-    if (had_parent)
-      this_val = parent;
-    else
-      JS_FreeValue (ctx, parent);
-  }
-
-  if (!gum_quick_unpack_call_args (ctx, op->args, &argv, &argc, &op->error))
-  {
-    JS_FreeValue (ctx, fn);
-    JS_FreeValue (ctx, this_val);
+    op->ok = (op->error == NULL);
     _gum_quick_scope_leave (&scope);
     return;
   }
-  res = JS_Call (ctx, fn, this_val, argc, argv);
-  gum_quick_free_call_args (ctx, argv, argc);
-  JS_FreeValue (ctx, fn);
-  JS_FreeValue (ctx, this_val);
 
-  if (JS_IsException (res))
-  {
-    JSValue exc = JS_GetException (ctx);
-    if (_gum_quick_vm_is_exit_requested (self))
-    {
-      op->ok = TRUE;
-    }
-    else
-    {
-      _gum_quick_set_error_from_exception (ctx, exc, &op->error);
-      op->ok = FALSE;
-    }
-    JS_FreeValue (ctx, exc);
-  }
-  else
-  {
-    op->result = gum_quick_js_to_variant (ctx, res, &op->error);
-    op->ok = (op->error == NULL);
-    JS_FreeValue (ctx, res);
-  }
+  op->result = gum_quick_js_to_variant (ctx, res, &op->error);
+  op->ok = (op->error == NULL);
+  JS_FreeValue (ctx, res);
 
   _gum_quick_scope_leave (&scope);
 }
@@ -985,18 +1017,14 @@ gum_quick_async_call_job_free (GumAsyncCallJob * job)
 
 static void
 gum_quick_vm_do_call_async_job (GumQuickVm * self,
-                              gpointer data)
+                                gpointer data)
 {
   GumAsyncCallJob * job = data;
   GumQuickAsyncCallBox * box;
   GumQuickCore * core;
   GumQuickScope scope;
   JSContext * ctx;
-  JSValue fn = JS_UNDEFINED;
-  JSValue this_val = JS_UNDEFINED;
-  JSValue * argv = NULL;
-  int argc = 0;
-  JSValue res;
+  JSValue res = JS_UNDEFINED;
   GError * err = NULL;
 
   box = g_new0 (GumQuickAsyncCallBox, 1);
@@ -1021,76 +1049,9 @@ gum_quick_vm_do_call_async_job (GumQuickVm * self,
   _gum_quick_scope_enter (&scope, core);
   ctx = core->ctx;
 
-  if (job->cb_handle != NULL)
+  if (!gum_quick_invoke_callable (self, ctx, job->func_path, job->cb_handle,
+      job->args, &res, &err))
   {
-    g_mutex_lock (&self->state_mutex);
-    if (g_hash_table_contains (self->callbacks, job->cb_handle))
-      fn = JS_DupValue (ctx, job->cb_handle->func);
-    g_mutex_unlock (&self->state_mutex);
-
-    if (JS_IsUndefined (fn))
-    {
-      g_set_error_literal (&err, GUM_ERROR, GUM_ERROR_FAILED,
-          "JS callback is no longer valid");
-      _gum_quick_scope_leave (&scope);
-      gum_quick_deliver_async_call (box, FALSE, NULL, err);
-      g_free (box);
-      return;
-    }
-  }
-  else
-  {
-    JSValue parent = JS_UNDEFINED;
-    gboolean had_parent = FALSE;
-
-    if (!gum_quick_resolve_path (ctx, job->func_path, &parent, &fn, &had_parent,
-        &err))
-    {
-      _gum_quick_scope_leave (&scope);
-      gum_quick_deliver_async_call (box, FALSE, NULL, err);
-      g_free (box);
-      return;
-    }
-
-    if (!JS_IsFunction (ctx, fn))
-    {
-      g_set_error (&err, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "'%s' is not a function", job->func_path);
-      JS_FreeValue (ctx, fn);
-      JS_FreeValue (ctx, parent);
-      _gum_quick_scope_leave (&scope);
-      gum_quick_deliver_async_call (box, FALSE, NULL, err);
-      g_free (box);
-      return;
-    }
-
-    if (had_parent)
-      this_val = parent;
-    else
-      JS_FreeValue (ctx, parent);
-  }
-
-  if (!gum_quick_unpack_call_args (ctx, job->args, &argv, &argc, &err))
-  {
-    JS_FreeValue (ctx, fn);
-    JS_FreeValue (ctx, this_val);
-    _gum_quick_scope_leave (&scope);
-    gum_quick_deliver_async_call (box, FALSE, NULL, err);
-    g_free (box);
-    return;
-  }
-
-  res = JS_Call (ctx, fn, this_val, argc, argv);
-  gum_quick_free_call_args (ctx, argv, argc);
-  JS_FreeValue (ctx, fn);
-  JS_FreeValue (ctx, this_val);
-
-  if (JS_IsException (res))
-  {
-    JSValue exc = JS_GetException (ctx);
-    if (!_gum_quick_vm_is_exit_requested (self))
-      _gum_quick_set_error_from_exception (ctx, exc, &err);
-    JS_FreeValue (ctx, exc);
     _gum_quick_scope_leave (&scope);
     gum_quick_deliver_async_call (box, FALSE, NULL, err);
     g_free (box);
@@ -1308,8 +1269,6 @@ gum_quick_vm_do_global (GumQuickVm * self,
 
   if (op->is_set)
   {
-    gchar ** parts;
-    guint count;
     JSValue cur;
 
     if (op->path == NULL || op->path[0] == '\0')
@@ -1320,8 +1279,31 @@ gum_quick_vm_do_global (GumQuickVm * self,
       return;
     }
 
-    parts = g_strsplit (op->path, ".", -1);
-    count = g_strv_length (parts);
+    /* Fast path: single-segment global name without allocating a split array. */
+    if (strchr (op->path, '.') == NULL)
+    {
+      JSValue jv;
+      cur = JS_GetGlobalObject (ctx);
+      jv = gum_quick_variant_to_js (ctx, op->value);
+      if (JS_IsException (jv) ||
+          JS_SetPropertyStr (ctx, cur, op->path, jv) < 0)
+      {
+        JSValue exc = JS_GetException (ctx);
+        _gum_quick_set_error_from_exception (ctx, exc, &op->error);
+        JS_FreeValue (ctx, exc);
+        op->ok = FALSE;
+      }
+      else
+      {
+        op->ok = TRUE;
+      }
+      JS_FreeValue (ctx, cur);
+      _gum_quick_scope_leave (&scope);
+      return;
+    }
+
+    gchar ** parts = g_strsplit (op->path, ".", -1);
+    guint count = g_strv_length (parts);
     for (guint i = 0; i < count; i++)
     {
       if (parts[i][0] == '\0')
