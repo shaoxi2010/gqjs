@@ -50,6 +50,14 @@ _gum_quick_glib_has_pending_activity (GumQuickGlib * self)
   return _gum_quick_signal_has_pending_activity (self);
 }
 
+gboolean
+_gum_quick_glib_has_signal_handler (GumQuickGlib * self,
+                                    gint signum,
+                                    guint * out_dispatch_count)
+{
+  return _gum_quick_signal_has_handler (self, signum, out_dispatch_count);
+}
+
 JSValue
 _gum_quick_define_namespace (JSContext * ctx,
                              JSValue ns,

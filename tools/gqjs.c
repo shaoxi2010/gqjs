@@ -20,14 +20,35 @@ typedef struct {
     GThread *thread;
     gint stop;      /* atomic */
     gint received;  /* atomic */
+    guint accounted[2]; /* 0 = SIGINT, 1 = SIGTERM */
 } CliSignalWatcher;
 
-static gboolean on_unix_signal(gpointer ud) {
-    CliSignalWatcher *sw = (CliSignalWatcher *)ud;
+/* Node.js semantics: yield SIGINT/SIGTERM to active Process.onSignal() watchers. */
+static gboolean on_cli_signal(CliSignalWatcher *sw, gint signum, int idx) {
+    guint dispatches = 0;
+    gboolean active = gum_quick_vm_has_signal_handler(sw->vm, signum, &dispatches);
+
+    if (dispatches > sw->accounted[idx]) {
+        sw->accounted[idx] = dispatches;
+        return G_SOURCE_CONTINUE;
+    }
+    if (active) {
+        sw->accounted[idx] = dispatches + 1;
+        return G_SOURCE_CONTINUE;
+    }
+
     g_atomic_int_set(&sw->received, TRUE);
     gum_quick_vm_quit(sw->vm);
     gum_quick_vm_interrupt(sw->vm);
     return G_SOURCE_REMOVE;
+}
+
+static gboolean on_sigint(gpointer ud) {
+    return on_cli_signal((CliSignalWatcher *)ud, SIGINT, 0);
+}
+
+static gboolean on_sigterm(gpointer ud) {
+    return on_cli_signal((CliSignalWatcher *)ud, SIGTERM, 1);
 }
 
 static gpointer cli_signal_thread(gpointer ud) {
@@ -46,8 +67,8 @@ static void cli_signal_watcher_start(CliSignalWatcher *sw, GumQuickVm *vm) {
     /* Attach sources on main thread before JS runs so early signals are never missed. */
     sw->sigint_src = g_unix_signal_source_new(SIGINT);
     sw->sigterm_src = g_unix_signal_source_new(SIGTERM);
-    g_source_set_callback(sw->sigint_src, on_unix_signal, sw, NULL);
-    g_source_set_callback(sw->sigterm_src, on_unix_signal, sw, NULL);
+    g_source_set_callback(sw->sigint_src, on_sigint, sw, NULL);
+    g_source_set_callback(sw->sigterm_src, on_sigterm, sw, NULL);
     g_source_attach(sw->sigint_src, sw->ctx);
     g_source_attach(sw->sigterm_src, sw->ctx);
     sw->thread = g_thread_new("gqjs-signal", cli_signal_thread, sw);
@@ -224,9 +245,12 @@ int main(int argc, char **argv) {
     /* Dedicated signal thread interrupts tight JS loops AND cleanly exits vm_run(). */
     cli_signal_watcher_start(&sig_watcher, vm);
 
-    gboolean ok = is_eval
-        ? gum_quick_vm_exec(vm, target, "<eval>", &err)
-        : gum_quick_vm_dofile(vm, target, &err);
+    gboolean ok = TRUE;
+    if (!g_atomic_int_get(&sig_watcher.received)) {
+        ok = is_eval
+            ? gum_quick_vm_exec(vm, target, "<eval>", &err)
+            : gum_quick_vm_dofile(vm, target, &err);
+    }
 
     if (!ok) {
         if (!g_atomic_int_get(&sig_watcher.received)) {

@@ -1,5 +1,11 @@
 option('build_tests',
   type: 'boolean',
   value: true,
-  description: 'Build gqjs end-to-end tests',
+  description: 'Build gqjs engine, library, and example tests',
+)
+
+option('sqlite',
+  type: 'feature',
+  value: 'auto',
+  description: 'Build SqliteDatabase / SqliteStatement support',
 )

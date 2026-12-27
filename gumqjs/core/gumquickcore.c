@@ -41,6 +41,7 @@ struct _GumQuickFlushCallback
 
 struct _GumQuickModuleInitOperation
 {
+  gchar * name;
   JSValue module;
   JSValue perform_init;
 
@@ -198,6 +199,7 @@ _gum_quick_core_init (GumQuickCore * self,
 
   self->unhandled_exception_sink = NULL;
   self->unhandled_rejections = g_hash_table_new (NULL, NULL);
+  self->last_unhandled_rejection_key = NULL;
   JS_SetHostPromiseRejectionTracker (rt,
       gum_quick_core_on_promise_rejection, self);
 
@@ -371,6 +373,7 @@ _gum_quick_core_dispose (GumQuickCore * self)
       g_slice_free (GumQuickUnhandledRejection, entry);
     }
     g_hash_table_remove_all (self->unhandled_rejections);
+    self->last_unhandled_rejection_key = NULL;
   }
 
   g_clear_pointer (&self->unhandled_exception_sink,
@@ -565,6 +568,8 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
     if (entry != NULL)
     {
       g_hash_table_remove (self->unhandled_rejections, key);
+      if (self->last_unhandled_rejection_key == key)
+        self->last_unhandled_rejection_key = NULL;
       JS_FreeValue (ctx, entry->promise);
       JS_FreeValue (ctx, entry->reason);
       g_slice_free (GumQuickUnhandledRejection, entry);
@@ -572,6 +577,38 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
   }
   else
   {
+    /*
+     * QuickJS-NG js_execute_sync_module() discards its internal async-function
+     * promise without handling it right before js_evaluate_module() rejects
+     * m->promise with the exact same exception at native top level.
+     */
+    if (self->last_unhandled_rejection_key != NULL &&
+        self->last_unhandled_rejection_key != key)
+    {
+      JSAtom f0 = JS_GetScriptOrModuleName (ctx, 0);
+      JSAtom f1 = JS_GetScriptOrModuleName (ctx, 1);
+      gboolean from_native_top = (f0 == JS_ATOM_NULL && f1 == JS_ATOM_NULL);
+      if (f0 != JS_ATOM_NULL)
+        JS_FreeAtom (ctx, f0);
+      if (f1 != JS_ATOM_NULL)
+        JS_FreeAtom (ctx, f1);
+
+      if (from_native_top)
+      {
+        GumQuickUnhandledRejection * prev = g_hash_table_lookup (
+            self->unhandled_rejections, self->last_unhandled_rejection_key);
+        if (prev != NULL && JS_IsSameValue (ctx, prev->reason, reason))
+        {
+          g_hash_table_remove (self->unhandled_rejections,
+              self->last_unhandled_rejection_key);
+          JS_FreeValue (ctx, prev->promise);
+          JS_FreeValue (ctx, prev->reason);
+          g_slice_free (GumQuickUnhandledRejection, prev);
+          self->last_unhandled_rejection_key = NULL;
+        }
+      }
+    }
+
     if (entry != NULL)
     {
       JS_FreeValue (ctx, entry->reason);
@@ -584,6 +621,7 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
       entry->reason = JS_DupValue (ctx, reason);
       g_hash_table_insert (self->unhandled_rejections, key, entry);
     }
+    self->last_unhandled_rejection_key = key;
   }
 }
 
@@ -602,6 +640,8 @@ _gum_quick_core_clear_unhandled_rejection (GumQuickCore * self,
   if (entry != NULL)
   {
     g_hash_table_remove (self->unhandled_rejections, key);
+    if (self->last_unhandled_rejection_key == key)
+      self->last_unhandled_rejection_key = NULL;
     JS_FreeValue (self->ctx, entry->promise);
     JS_FreeValue (self->ctx, entry->reason);
     g_slice_free (GumQuickUnhandledRejection, entry);
@@ -719,6 +759,7 @@ _gum_quick_scope_perform_pending_io (GumQuickScope * self)
         g_ptr_array_add (entries, value);
         g_hash_table_iter_steal (&iter);
       }
+      core->last_unhandled_rejection_key = NULL;
 
       for (i = 0; i != entries->len; i++)
       {
@@ -842,6 +883,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
   if (!_gum_quick_args_parse (args, "ssF", &name, &source, &perform_init))
     return JS_EXCEPTION;
 
+  if (name[0] == '\0')
+    return _gum_quick_throw_literal (ctx, "module name must not be empty");
+
   if (g_hash_table_contains (es_assets, name))
     return _gum_quick_throw (ctx, "module '%s' already exists", name);
 
@@ -850,6 +894,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
       JS_EVAL_FLAG_BACKTRACE_BARRIER);
   if (JS_IsException (module))
     return gum_quick_core_rethrow_parse_error (ctx, name);
+
+  _gum_quick_populate_import_meta (ctx, JS_VALUE_GET_PTR (module), name);
 
   name_copy = g_strdup (name);
   g_hash_table_insert (es_assets, name_copy,
@@ -861,6 +907,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
    * Defer module evaluation to an idle tick on the VM's GMainContext.
    */
   op = g_slice_new (GumQuickModuleInitOperation);
+  op->name = g_strdup (name);
   op->module = module;
   op->perform_init = JS_DupValue (ctx, perform_init);
   op->core = core;
@@ -876,48 +923,83 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
   return JS_UNDEFINED;
 }
 
+static JSValue
+gum_quick_wrap_rejected_promise (GumQuickCore * self,
+                                 JSContext * ctx,
+                                 JSValue exception)
+{
+  JSValue resolving_funcs[2];
+  JSValue promise = JS_NewPromiseCapability (ctx, resolving_funcs);
+
+  if (!JS_IsException (promise))
+  {
+    JSValue v = JS_Call (ctx, resolving_funcs[1], JS_UNDEFINED, 1, &exception);
+    JS_FreeValue (ctx, v);
+    JS_FreeValue (ctx, resolving_funcs[0]);
+    JS_FreeValue (ctx, resolving_funcs[1]);
+    return promise;
+  }
+
+  _gum_quick_core_on_unhandled_exception (self, exception);
+  return JS_UNDEFINED;
+}
+
 static gboolean
 gum_quick_core_init_module (GumQuickModuleInitOperation * op)
 {
   GumQuickCore * self = op->core;
   JSContext * ctx = self->ctx;
   GumQuickScope scope;
+  JSModuleDef * mod;
   JSValue result;
+  JSValue ns = JS_UNDEFINED;
+  gboolean failed = FALSE;
 
   _gum_quick_scope_enter (&scope, self);
 
+  mod = JS_VALUE_GET_PTR (op->module);
   result = JS_EvalFunction (ctx, op->module);
   if (JS_IsException (result) || JS_HasException (ctx))
   {
     JSValue exception;
-    JSValue resolving_funcs[2];
-    JSValue promise;
-
     if (!JS_IsException (result))
       JS_FreeValue (ctx, result);
     exception = JS_GetException (ctx);
-    promise = JS_NewPromiseCapability (ctx, resolving_funcs);
-
-    if (!JS_IsException (promise))
-    {
-      JSValue v = JS_Call (ctx, resolving_funcs[1], JS_UNDEFINED, 1, &exception);
-      JS_FreeValue (ctx, v);
-      JS_FreeValue (ctx, resolving_funcs[0]);
-      JS_FreeValue (ctx, resolving_funcs[1]);
-      result = promise;
-    }
-    else
-    {
-      _gum_quick_core_on_unhandled_exception (self, exception);
-      result = JS_UNDEFINED;
-    }
+    result = gum_quick_wrap_rejected_promise (self, ctx, exception);
     JS_FreeValue (ctx, exception);
+    failed = TRUE;
   }
-  _gum_quick_scope_call_void (&scope, op->perform_init, JS_UNDEFINED,
-      1, &result);
+  else if (JS_PromiseState (ctx, result) == JS_PROMISE_REJECTED)
+  {
+    failed = TRUE;
+  }
+  else
+  {
+    ns = JS_GetModuleNamespace (ctx, mod);
+    if (JS_IsException (ns))
+    {
+      JSValue exception = JS_GetException (ctx);
+      JS_FreeValue (ctx, result);
+      result = gum_quick_wrap_rejected_promise (self, ctx, exception);
+      JS_FreeValue (ctx, exception);
+      ns = JS_UNDEFINED;
+      failed = TRUE;
+    }
+  }
+
+  if (failed && self->program != NULL && self->program->es_assets != NULL)
+    g_hash_table_remove (self->program->es_assets, op->name);
+
+  {
+    JSValue argv[2] = { result, ns };
+    _gum_quick_scope_call_void (&scope, op->perform_init, JS_UNDEFINED,
+        2, argv);
+  }
+  JS_FreeValue (ctx, ns);
   JS_FreeValue (ctx, result);
 
   JS_FreeValue (ctx, op->perform_init);
+  g_free (op->name);
   g_slice_free (GumQuickModuleInitOperation, op);
 
   _gum_quick_core_unpin (self);

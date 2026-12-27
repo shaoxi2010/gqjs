@@ -57,6 +57,7 @@ struct _GumQuickCore
 
   GumQuickExceptionSink * unhandled_exception_sink;
   GHashTable * unhandled_rejections;
+  gpointer last_unhandled_rejection_key;
 
   GHashTable * scheduled_callbacks;
   guint next_callback_id;

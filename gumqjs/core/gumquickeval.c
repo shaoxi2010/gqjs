@@ -324,296 +324,6 @@ gum_quick_check_module_eval_result (GumQuickCore * core,
   return TRUE;
 }
 
-static gboolean
-gum_quick_word_allows_regex (const gchar * start,
-                           gsize len)
-{
-  static const gchar * const k_words[] = {
-    "return", "throw", "case", "typeof", "void", "delete",
-    "in", "instanceof", "new", "of", "await", "yield", "else", "do",
-  };
-  for (guint i = 0; i < G_N_ELEMENTS (k_words); i++)
-  {
-    if (strlen (k_words[i]) == len && strncmp (start, k_words[i], len) == 0)
-      return TRUE;
-  }
-  return FALSE;
-}
-
-static const gchar *
-gum_quick_skip_regex_literal (const gchar * p)
-{
-  gboolean in_class = FALSE;
-
-  p++; /* skip opening '/' */
-  while (*p != '\0' && *p != '\n' && *p != '\r')
-  {
-    if (*p == '\\' && p[1] != '\0')
-    {
-      p += 2;
-      continue;
-    }
-    if (*p == '[')
-      in_class = TRUE;
-    else if (*p == ']' && in_class)
-      in_class = FALSE;
-    else if (*p == '/' && !in_class)
-    {
-      p++;
-      while (g_ascii_isalpha (*p))
-        p++;
-      return p;
-    }
-    p++;
-  }
-  return p;
-}
-
-static const gchar *
-gum_quick_skip_template_literal (const gchar * p)
-{
-  p++; /* skip opening '`' */
-  while (*p != '\0')
-  {
-    if (*p == '\\' && p[1] != '\0')
-    {
-      p += 2;
-      continue;
-    }
-    if (*p == '`')
-      return p + 1;
-    if (*p == '$' && p[1] == '{')
-    {
-      gint depth = 1;
-      p += 2;
-      while (*p != '\0' && depth > 0)
-      {
-        if (*p == '/' && p[1] == '/')
-        {
-          p += 2;
-          while (*p != '\0' && *p != '\n')
-            p++;
-        }
-        else if (*p == '/' && p[1] == '*')
-        {
-          p += 2;
-          while (*p != '\0' && !(p[0] == '*' && p[1] == '/'))
-            p++;
-          if (*p != '\0')
-            p += 2;
-        }
-        else if (*p == '\'' || *p == '"')
-        {
-          gchar q = *p++;
-          while (*p != '\0' && *p != q)
-            p += (*p == '\\' && p[1] != '\0') ? 2 : 1;
-          if (*p == q)
-            p++;
-        }
-        else if (*p == '`')
-        {
-          p = gum_quick_skip_template_literal (p);
-        }
-        else
-        {
-          if (*p == '{')
-            depth++;
-          else if (*p == '}')
-            depth--;
-          p++;
-        }
-      }
-      continue;
-    }
-    p++;
-  }
-  return p;
-}
-
-static gboolean
-gum_quick_source_is_module (const gchar * source,
-                          const gchar * filename)
-{
-  const gchar * p = source;
-  gboolean stmt_start = TRUE;
-  gboolean allow_regex = TRUE;
-  gboolean after_dot = FALSE;
-  gint brace_depth = 0;
-
-  if (filename != NULL && g_str_has_suffix (filename, ".mjs"))
-    return TRUE;
-
-  if (p[0] == '#' && p[1] == '!')
-  {
-    p += 2;
-    while (*p != '\0' && *p != '\n' && *p != '\r')
-      p++;
-  }
-
-  while (*p != '\0')
-  {
-    gchar ch = *p;
-
-    if (ch == ' ' || ch == '\t' || ch == '\r')
-    {
-      p++;
-      continue;
-    }
-    if (ch == '\n')
-    {
-      p++;
-      if (brace_depth == 0)
-        stmt_start = TRUE;
-      continue;
-    }
-    if (ch == ';')
-    {
-      p++;
-      if (brace_depth == 0)
-        stmt_start = TRUE;
-      allow_regex = TRUE;
-      after_dot = FALSE;
-      continue;
-    }
-    if (ch == '/' && p[1] == '/')
-    {
-      p += 2;
-      while (*p != '\0' && *p != '\n')
-        p++;
-      continue;
-    }
-    if (ch == '/' && p[1] == '*')
-    {
-      p += 2;
-      while (*p != '\0' && !(p[0] == '*' && p[1] == '/'))
-        p++;
-      if (*p != '\0')
-        p += 2;
-      continue;
-    }
-    if (ch == '/' && allow_regex)
-    {
-      p = gum_quick_skip_regex_literal (p);
-      stmt_start = FALSE;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-      continue;
-    }
-    if (ch == '\'' || ch == '"')
-    {
-      gchar quote = ch;
-      p++;
-      while (*p != '\0' && *p != quote)
-      {
-        if (*p == '\\' && p[1] != '\0')
-          p += 2;
-        else
-          p++;
-      }
-      if (*p == quote)
-        p++;
-      stmt_start = FALSE;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-      continue;
-    }
-    if (ch == '`')
-    {
-      p = gum_quick_skip_template_literal (p);
-      stmt_start = FALSE;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-      continue;
-    }
-    if (ch == '{')
-    {
-      brace_depth++;
-      stmt_start = FALSE;
-      allow_regex = TRUE;
-      after_dot = FALSE;
-      p++;
-      continue;
-    }
-    if (ch == '}')
-    {
-      if (brace_depth > 0)
-        brace_depth--;
-      stmt_start = (brace_depth == 0);
-      allow_regex = TRUE;
-      after_dot = FALSE;
-      p++;
-      continue;
-    }
-
-    if (brace_depth == 0 && stmt_start)
-    {
-      if (g_str_has_prefix (p, "export"))
-      {
-        const gchar * q = p + 6;
-        while (*q == ' ' || *q == '\t')
-          q++;
-        if (*q != '(' && *q != ':' && !g_ascii_isalnum (p[6]) &&
-            p[6] != '_' && p[6] != '$')
-          return TRUE;
-      }
-      else if (g_str_has_prefix (p, "import"))
-      {
-        const gchar * q = p + 6;
-        if (!g_ascii_isalnum (*q) && *q != '_' && *q != '$')
-        {
-          while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')
-            q++;
-          if (*q == '.' && g_str_has_prefix (q + 1, "meta"))
-            return TRUE;
-          if (*q != '(' && *q != ':')
-            return TRUE;
-        }
-      }
-    }
-
-    if (!after_dot && g_str_has_prefix (p, "import"))
-    {
-      const gchar * q = p + 6;
-      if (!g_ascii_isalnum (*q) && *q != '_' && *q != '$')
-      {
-        while (*q == ' ' || *q == '\t')
-          q++;
-        if (*q == '.' && g_str_has_prefix (q + 1, "meta") &&
-            !g_ascii_isalnum (q[5]) && q[5] != '_' && q[5] != '$')
-          return TRUE;
-      }
-    }
-
-    if (g_ascii_isalpha (ch) || ch == '_' || ch == '$')
-    {
-      const gchar * word_start = p;
-      p++;
-      while (g_ascii_isalnum (*p) || *p == '_' || *p == '$')
-        p++;
-      allow_regex = gum_quick_word_allows_regex (word_start,
-          (gsize) (p - word_start));
-      after_dot = FALSE;
-    }
-    else if (g_ascii_isdigit (ch))
-    {
-      p++;
-      while (g_ascii_isalnum (*p) || *p == '.' || *p == '_')
-        p++;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-    }
-    else
-    {
-      allow_regex = (ch != ')' && ch != ']');
-      after_dot = (ch == '.');
-      p++;
-    }
-    stmt_start = FALSE;
-  }
-
-  return FALSE;
-}
-
 static void
 gum_quick_vm_do_eval (GumQuickVm * self,
                     gpointer data)
@@ -641,7 +351,7 @@ gum_quick_vm_do_eval (GumQuickVm * self,
   src = op->source;
   len = strlen (src);
 
-  if (!op->want_result && gum_quick_source_is_module (src, op->filename))
+  if (!op->want_result && _gum_quick_source_is_module (src, op->filename))
   {
     JSValue compiled = JS_Eval (ctx, src, len, fname,
         JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
@@ -812,6 +522,26 @@ gum_quick_vm_do_load_bytes (GumQuickVm * self,
     }
     else
     {
+      if (is_mod)
+      {
+        JSModuleDef * mod = JS_VALUE_GET_PTR (val);
+        gchar * script_path = _gum_quick_vm_dup_script_path (self);
+        if (script_path != NULL)
+        {
+          _gum_quick_populate_import_meta (ctx, mod, script_path);
+          g_free (script_path);
+        }
+        else
+        {
+          JSAtom name_atom = JS_GetModuleName (ctx, mod);
+          const char * mod_name = JS_AtomToCString (ctx, name_atom);
+          _gum_quick_populate_import_meta (ctx, mod, mod_name);
+          if (mod_name != NULL)
+            JS_FreeCString (ctx, mod_name);
+          JS_FreeAtom (ctx, name_atom);
+        }
+      }
+
       JSValue res = JS_EvalFunction (ctx, val);
       if (is_mod)
       {

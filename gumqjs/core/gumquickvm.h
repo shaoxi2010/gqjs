@@ -117,6 +117,12 @@ GUM_API gboolean gum_quick_vm_is_owner_thread (GumQuickVm * self);
 GUM_API void gum_quick_vm_bind_current_thread (GumQuickVm * self);
 
 GUM_API gboolean gum_quick_vm_has_pending_activity (GumQuickVm * self);
+/*
+ * Thread-safe check whether JS currently watches @signum via Process.onSignal().
+ * Optional @out_dispatch_count receives the cumulative JS dispatch count for @signum.
+ */
+GUM_API gboolean gum_quick_vm_has_signal_handler (GumQuickVm * self,
+    gint signum, guint * out_dispatch_count);
 GUM_API gboolean gum_quick_vm_pump (GumQuickVm * self, gboolean may_block);
 /* Drive the VM loop on the current thread until quit() or (if exit_when_idle) idle. */
 GUM_API void gum_quick_vm_run (GumQuickVm * self, gboolean exit_when_idle);

@@ -1,0 +1,16 @@
+{
+  global:
+    gum_error_quark;
+    gum_quick_*;
+    JS_*;
+    js_malloc*;
+    js_calloc*;
+    js_realloc*;
+    js_free*;
+    js_strdup;
+    js_strndup;
+    js_std_cmd;
+    js_string_codePointRange;
+  local:
+    *;
+};

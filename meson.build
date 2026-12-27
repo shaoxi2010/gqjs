@@ -14,7 +14,7 @@ glib_dep = dependency('glib-2.0', version: '>=2.66')
 gobject_dep = dependency('gobject-2.0', version: '>=2.66')
 gio_dep = dependency('gio-2.0', version: '>=2.66')
 gio_unix_dep = dependency('gio-unix-2.0', version: '>=2.66')
-sqlite_dep = dependency('sqlite3', required: false)
+sqlite_dep = dependency('sqlite3', required: get_option('sqlite'))
 threads_dep = dependency('threads')
 dl_dep = cc.find_library('dl', required: false)
 m_dep = cc.find_library('m', required: false)
@@ -25,8 +25,14 @@ common_gc_args = [
 ]
 
 gumqjs_link_args = []
+gumqjs_lib_link_args = []
+gumqjs_lib_link_depends = []
 if host_machine.system() == 'linux'
   gumqjs_link_args += '-Wl,--gc-sections'
+  gumqjs_lib_link_args = gumqjs_link_args + [
+    '-Wl,--version-script=' + (meson.current_source_dir() / 'libgumqjs.map'),
+  ]
+  gumqjs_lib_link_depends = files('libgumqjs.map')
 endif
 
 # ── Embedded QuickJS-NG v0.9.0 (unmodified upstream, see UPSTREAM.md) ─────────
@@ -62,12 +68,6 @@ quickjs_lib = static_library('quickjs-ng',
   install: false,
 )
 
-quickjs_dep = declare_dependency(
-  link_with: quickjs_lib,
-  include_directories: quickjs_inc,
-  dependencies: [threads_dep, dl_dep, m_dep],
-)
-
 # ── Embedded JS runtime (GLib GResource) ──────────────────────────────────────
 
 gumqjs_runtime = gnome.compile_resources('gumquick-runtime',
@@ -83,33 +83,13 @@ gumqjs_runtime = gnome.compile_resources('gumquick-runtime',
 gumqjs_c_args = common_gc_args + [
   '-D_GNU_SOURCE',
   '-DGQJS_VERSION="' + meson.project_version() + '"',
+  '-DGQJS_DATADIR="' + (get_option('prefix') / get_option('datadir')) + '"',
   '-Wno-unused-parameter',
-  '-Wno-sign-compare',
   '-Wno-missing-field-initializers',
 ]
 
 if sqlite_dep.found()
   gumqjs_c_args += '-DHAVE_SQLITE'
-endif
-
-host_os = host_machine.system()
-if host_os == 'linux'
-  gumqjs_c_args += '-DHAVE_LINUX'
-elif host_os == 'darwin'
-  gumqjs_c_args += '-DHAVE_DARWIN'
-elif host_os == 'freebsd'
-  gumqjs_c_args += '-DHAVE_FREEBSD'
-endif
-
-host_cpu = host_machine.cpu_family()
-if host_cpu == 'aarch64'
-  gumqjs_c_args += '-DHAVE_ARM64'
-elif host_cpu == 'x86' or host_cpu == 'x86_64'
-  gumqjs_c_args += '-DHAVE_I386'
-elif host_cpu == 'arm'
-  gumqjs_c_args += '-DHAVE_ARM'
-elif host_cpu == 'mips' or host_cpu == 'mips64'
-  gumqjs_c_args += '-DHAVE_MIPS'
 endif
 
 gumqjs_core_sources = files(
@@ -192,7 +172,8 @@ gumqjs_lib = library('gumqjs',
   gumqjs_sources,
   include_directories: gumqjs_inc,
   c_args: gumqjs_c_args,
-  link_args: gumqjs_link_args,
+  link_args: gumqjs_lib_link_args,
+  link_depends: gumqjs_lib_link_depends,
   link_whole: quickjs_lib,
   gnu_symbol_visibility: 'hidden',
   dependencies: gumqjs_deps,
@@ -273,7 +254,10 @@ pkg.generate(gumqjs_lib,
 
 if get_option('build_tests')
   # ── Part 1: JS Engine runtime & CLI tests (tests/engine/) ───────────────────
-  engine_test_env = {'GQJS_TEST_DIR': meson.current_source_dir() / 'tests/engine'}
+  engine_test_env = {
+    'GQJS_TEST_DIR': meson.current_source_dir() / 'tests/engine',
+    'GQJS_JS_DIR': meson.current_source_dir() / 'js',
+  }
   engine_suites = [
     ['es_runtime',           'tests/engine/test_es_runtime.js'],
     ['abort_runtime',        'tests/engine/test_abort_runtime.js'],
@@ -310,6 +294,7 @@ if get_option('build_tests')
   if python.found()
     test('cli_e2e', python,
       args: [meson.current_source_dir() / 'tests/engine/test_cli.py', gqjs_cli.full_path()],
+      env: {'GQJS_JS_DIR': meson.current_source_dir() / 'js'},
       suite: 'engine',
     )
   endif

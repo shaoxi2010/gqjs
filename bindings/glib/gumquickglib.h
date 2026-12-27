@@ -12,14 +12,19 @@
 
 G_BEGIN_DECLS
 
+#define GUM_QUICK_SIGNAL_SLOT_COUNT 6
+
 typedef struct _GumQuickGlib GumQuickGlib;
+typedef struct _GumQuickSignalSlot GumQuickSignalSlot;
 
 struct _GumQuickGlib
 {
   GumQuickCore * core;
 
   GumQuickObjectManager objects;
-  GHashTable * signal_sources;
+  GumQuickSignalSlot * signal_slots;
+  gint signal_active_counts[GUM_QUICK_SIGNAL_SLOT_COUNT];   /* atomic */
+  gint signal_dispatch_counts[GUM_QUICK_SIGNAL_SLOT_COUNT]; /* atomic */
 
   JSClassID signal_watcher_class;
   JSClassID key_file_class;
@@ -34,6 +39,8 @@ G_GNUC_INTERNAL void _gum_quick_glib_dispose (GumQuickGlib * self);
 G_GNUC_INTERNAL void _gum_quick_glib_finalize (GumQuickGlib * self);
 G_GNUC_INTERNAL gboolean _gum_quick_glib_has_pending_activity (
     GumQuickGlib * self);
+G_GNUC_INTERNAL gboolean _gum_quick_glib_has_signal_handler (
+    GumQuickGlib * self, gint signum, guint * out_dispatch_count);
 
 G_GNUC_INTERNAL void _gum_quick_process_init (GumQuickGlib * self, JSValue ns,
     GumQuickCore * core);
@@ -53,6 +60,8 @@ G_GNUC_INTERNAL void _gum_quick_signal_flush (GumQuickGlib * self);
 G_GNUC_INTERNAL void _gum_quick_signal_finalize (GumQuickGlib * self);
 G_GNUC_INTERNAL gboolean _gum_quick_signal_has_pending_activity (
     GumQuickGlib * self);
+G_GNUC_INTERNAL gboolean _gum_quick_signal_has_handler (GumQuickGlib * self,
+    gint signum, guint * out_dispatch_count);
 
 G_GNUC_INTERNAL JSValue _gum_quick_define_namespace (JSContext * ctx,
     JSValue ns, const gchar * name, const JSCFunctionListEntry * entries,

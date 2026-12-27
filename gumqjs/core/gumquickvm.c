@@ -1066,6 +1066,28 @@ gum_quick_vm_has_pending_activity (GumQuickVm * self)
 }
 
 gboolean
+gum_quick_vm_has_signal_handler (GumQuickVm * self,
+                                 gint signum,
+                                 guint * out_dispatch_count)
+{
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
+
+  if (self->builtins == NULL ||
+      !g_atomic_int_get (&self->loaded) ||
+      g_atomic_int_get (&self->unloading) ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
+  {
+    if (out_dispatch_count != NULL)
+      *out_dispatch_count = 0;
+    return FALSE;
+  }
+
+  return _gum_quick_glib_has_signal_handler (&self->builtins->glib, signum,
+      out_dispatch_count);
+}
+
+gboolean
 gum_quick_vm_pump (GumQuickVm * self,
                    gboolean may_block)
 {
