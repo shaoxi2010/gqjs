@@ -30,6 +30,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+GQuark
+gum_error_quark (void)
+{
+  return g_quark_from_static_string ("gum-error-quark");
+}
+
 typedef struct _GumQjsUserDataBox GumQjsUserDataBox;
 typedef struct _GumQjsHostEntry GumQjsHostEntry;
 typedef struct _GumQjsBindingEntry GumQjsBindingEntry;
@@ -1512,8 +1518,6 @@ gum_qjs_vm_new_internal (GMainContext * js_context,
   GumQjsVm * self;
   GMainContext * js_ctx;
   GumInitContextOp init_op = { 0 };
-
-  gum_init_embedded ();
 
   self = g_object_new (GUM_TYPE_QJS_VM, NULL);
   self->threaded = threaded;

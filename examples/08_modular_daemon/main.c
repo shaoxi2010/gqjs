@@ -1734,6 +1734,5 @@ int main(int argc, char **argv) {
         g_free(temp_dir);
     }
 
-    gum_deinit_embedded();
     return (!app.serve_mode && !app.test_passed) ? 1 : 0;
 }

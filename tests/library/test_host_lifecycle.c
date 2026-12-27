@@ -14,6 +14,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
+# include <sys/syscall.h>
+#endif
+
+static guint64 test_current_tid(void) {
+#ifdef __linux__
+    return (guint64)syscall(SYS_gettid);
+#else
+    return (guint64)(gsize)g_thread_self();
+#endif
+}
 
 /* ── Shared test helpers ─────────────────────────────────────────────────── */
 
@@ -205,7 +216,7 @@ static void test_explicit_constructors_and_dual_loops(void) {
     g_assert_true(st.bg_done);
     g_assert_true(st.bg_log_thread == st.ui_thread);
 
-    guint64 main_tid = (guint64)gum_process_get_current_thread_id();
+    guint64 main_tid = test_current_tid();
     g_assert_cmpuint(st.default_tid, ==, main_tid);
     g_assert_cmpuint(st.bg_tid, !=, main_tid);
 
@@ -972,7 +983,7 @@ static gpointer worker_vm_thread_main(gpointer ud) {
     g_assert_no_error(err);
 
     g_mutex_lock(&slot->mutex);
-    slot->worker_tid = (guint64)gum_process_get_current_thread_id();
+    slot->worker_tid = test_current_tid();
     slot->vm = vm;
     slot->ready = TRUE;
     g_cond_signal(&slot->cond);
@@ -1002,7 +1013,7 @@ static gpointer two_vms_one_loop_worker(gpointer ud) {
     GError *err = NULL;
     GMainContext *ctx = g_main_context_new();
     GMainLoop *loop = g_main_loop_new(ctx, FALSE);
-    *out_tid = (guint64)gum_process_get_current_thread_id();
+    *out_tid = test_current_tid();
 
     GumQjsVm *vm_a = gum_qjs_vm_new_for_loop(loop, &err);
     GumQjsVm *vm_b = gum_qjs_vm_new_for_loop(loop, &err);
@@ -1039,7 +1050,7 @@ static void test_multithread_parallel_vms_and_cross_thread_dispatch(void) {
     enum { N_WORKERS = 4 };
     WorkerVmSlot slots[N_WORKERS];
     GThread *threads[N_WORKERS];
-    guint64 main_tid = (guint64)gum_process_get_current_thread_id();
+    guint64 main_tid = test_current_tid();
     GError *err = NULL;
 
     for (int i = 0; i < N_WORKERS; i++) {
@@ -1154,7 +1165,7 @@ static gpointer handoff_worker_main(gpointer ud) {
     g_assert_true(gum_qjs_vm_is_owner_thread(st->vm));
 
     g_mutex_lock(&st->mutex);
-    st->worker_tid = (guint64)gum_process_get_current_thread_id();
+    st->worker_tid = test_current_tid();
     st->bound = TRUE;
     g_cond_signal(&st->cond);
     g_mutex_unlock(&st->mutex);
@@ -1686,7 +1697,6 @@ int main(void) {
     test_custom_four_phase_binding_and_native_class();
     test_host_safe_exit_and_script_args();
     test_hardening_regressions();
-    gum_deinit_embedded();
     printf("PASS [test_host_lifecycle] 15/15 unified GumQjsVm embedding, multi-thread, exit & regression suites\n");
     return 0;
 }

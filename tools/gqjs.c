@@ -174,7 +174,6 @@ int main(int argc, char **argv) {
     if (vm == NULL) {
         fprintf(stderr, "gqjs: %s\n", err ? err->message : "failed to initialize VM");
         g_clear_error(&err);
-        gum_deinit_embedded();
         return 1;
     }
 
@@ -241,6 +240,5 @@ int main(int argc, char **argv) {
 beach:
     gum_qjs_vm_close(vm);
     g_clear_error(&err);
-    gum_deinit_embedded();
     return rc;
 }

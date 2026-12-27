@@ -301,6 +301,5 @@ int main(void) {
     g_free(app.summary_json);
     g_main_loop_unref(app.loop);
     g_main_context_unref(ctx);
-    gum_deinit_embedded();
     return 0;
 }

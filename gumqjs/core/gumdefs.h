@@ -22,12 +22,6 @@
 #  define GUM_API
 #endif
 
-#ifdef G_NORETURN
-# define GUM_NORETURN G_NORETURN
-#else
-# define GUM_NORETURN
-#endif
-
 G_BEGIN_DECLS
 
 #define GUM_ERROR gum_error_quark ()
@@ -42,12 +36,7 @@ typedef enum {
   GUM_ERROR_INVALID_DATA,
 } GumError;
 
-typedef gsize GumThreadId;
-#define GUM_THREAD_ID_INVALID ((GumThreadId) 0)
-
 GUM_API GQuark gum_error_quark (void);
-GUM_API GUM_NORETURN void gum_panic (const gchar * format, ...)
-    G_ANALYZER_NORETURN;
 
 G_END_DECLS
 

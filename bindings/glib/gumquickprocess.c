@@ -15,6 +15,9 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
+# include <sys/syscall.h>
+#endif
 
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_pid)
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_tid)
@@ -70,12 +73,16 @@ _gum_quick_process_init (GumQuickGlib * self,
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_pid)
 {
-  return JS_NewUint32 (ctx, gum_process_get_id ());
+  return JS_NewUint32 (ctx, (guint32) getpid ());
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_tid)
 {
-  return JS_NewInt64 (ctx, (int64_t) gum_process_get_current_thread_id ());
+#ifdef __linux__
+  return JS_NewInt64 (ctx, (int64_t) syscall (SYS_gettid));
+#else
+  return JS_NewInt64 (ctx, (int64_t) (gsize) g_thread_self ());
+#endif
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_cwd)

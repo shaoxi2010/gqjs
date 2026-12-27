@@ -162,7 +162,6 @@ elif host_cpu == 'mips' or host_cpu == 'mips64'
 endif
 
 gumqjs_core_sources = files(
-  'gumqjs/core/gum.c',
   'gumqjs/core/gumqjsvm.c',
   'gumqjs/core/gumquickesm.c',
   'gumqjs/core/gumscriptscheduler.c',
@@ -273,9 +272,7 @@ gqjs_cli = executable('gqjs',
 # ── Public headers & pkg-config ───────────────────────────────────────────────
 
 install_headers(
-  'gumqjs/core/gum.h',
   'gumqjs/core/gumdefs.h',
-  'gumqjs/core/gum-init.h',
   'gumqjs/core/gumqjs.h',
   'gumqjs/core/gumqjsvm.h',
   'gumqjs/quickjs/quickjs.h',

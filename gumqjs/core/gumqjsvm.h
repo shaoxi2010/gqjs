@@ -11,7 +11,7 @@
 #include <gio/gio.h>
 #include <quickjs.h>
 
-#include "gum.h"
+#include "gumdefs.h"
 
 G_BEGIN_DECLS
 

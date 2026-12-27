@@ -7,7 +7,6 @@
 #ifndef __GUMQJS_H__
 #define __GUMQJS_H__
 
-#include "gum.h"
 #include "gumqjsvm.h"
 
 #endif

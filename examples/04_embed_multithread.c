@@ -19,6 +19,18 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#ifdef __linux__
+# include <sys/syscall.h>
+#endif
+
+static guint64 get_current_tid(void) {
+#ifdef __linux__
+    return (guint64)syscall(SYS_gettid);
+#else
+    return (guint64)(gsize)g_thread_self();
+#endif
+}
 
 typedef struct {
     int id;
@@ -74,7 +86,7 @@ static gpointer worker_thread_main(gpointer ud) {
     g_assert_no_error(err);
 
     g_mutex_lock(&slot->mutex);
-    slot->worker_tid = (guint64)gum_process_get_current_thread_id();
+    slot->worker_tid = get_current_tid();
     slot->ready = TRUE;
     g_cond_signal(&slot->cond);
     g_mutex_unlock(&slot->mutex);
@@ -97,7 +109,7 @@ int main(void) {
     enum { N_WORKERS = 2 };
     WorkerSlot slots[N_WORKERS];
     GThread *threads[N_WORKERS];
-    guint64 main_tid = (guint64)gum_process_get_current_thread_id();
+    guint64 main_tid = get_current_tid();
     GError *err = NULL;
 
     for (int i = 0; i < N_WORKERS; i++) {
@@ -178,6 +190,5 @@ int main(void) {
     printf("[04_embed_multithread] OK | %d parallel worker VMs (tids=%" G_GUINT64_FORMAT ",%" G_GUINT64_FORMAT ") | cross-thread sync/async/Promise verified\n",
            N_WORKERS, slots[0].worker_tid, slots[1].worker_tid);
 
-    gum_deinit_embedded();
     return 0;
 }

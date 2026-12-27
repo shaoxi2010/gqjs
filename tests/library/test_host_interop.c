@@ -348,7 +348,6 @@ int main(void) {
     close(notify_fd);
     unlink(notify_path);
     g_unsetenv("NOTIFY_SOCKET");
-    gum_deinit_embedded();
 
     printf("PASS [test_host_interop] all per-VM HostExt, sandbox, UnixStream, Socket fd & sdNotify checks\n");
     return 0;

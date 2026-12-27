@@ -52,8 +52,8 @@ file for the full license text and binary distribution exception.
     `SourceMap`, `hexdump`, `libffi`, etc.).
   - Flattened Frida's multi-backend `Backend`/`Script`/`Task` GObject wrapper
     layers directly into `GumQjsVm` and a standalone `gumquickesm` loader.
-  - Replaced full `libfrida-gum` dependency with a minimal standalone shim
-    (`gumqjs/core/gum.{h,c}`, `gum-init.h`, `gumdefs.h`).
+  - Removed the `libfrida-gum` dependency completely (retaining only a minimal
+    `gumdefs.h` for `GUM_API` and `GUM_ERROR`).
   - Adapted QuickJS integration to unmodified upstream `quickjs-ng` v0.9.0.
   - Added Linux/GLib/GIO/D-Bus system scripting bindings, standalone `gqjs` CLI,
     bug fixes, and hardened memory/concurrency handling.
@@ -78,7 +78,7 @@ file for the full license text and binary distribution exception.
 --------------------------------------------------------------------------------
 
 Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
-- `gumqjs/core/{gum.h,gum.c,gum-init.h,gumdefs.h,gumqjsvm.h,gumqjsvm-priv.h,
+- `gumqjs/core/{gumdefs.h,gumqjsvm.h,gumqjsvm-priv.h,
   gumqjsvm.c,gumquickvariant.h,gumquickvariant.c}`
 - `gumqjs/runtime/{abort.js,cli.js}`
 - `bindings/glib/{gumquickglib.h,gumquickglib.c,gumquickprocess.c,

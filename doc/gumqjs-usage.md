@@ -37,7 +37,7 @@ meson install -C build --destdir=/path/to/staging
 
 安装产物包括：
 - 共享库：`libgumqjs.so.0`（soversion `0`）
-- 公开头文件：`<prefix>/include/gumqjs/{gumqjs.h,gumqjsvm.h,gum.h,gumdefs.h,gum-init.h,quickjs.h}`
+- 公开头文件：`<prefix>/include/gumqjs/{gumqjs.h,gumqjsvm.h,gumdefs.h,quickjs.h}`
 - `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`）
 - 命令行工具：`<prefix>/bin/gqjs`
 
@@ -110,7 +110,7 @@ executable('my_host', 'host.c',
 )
 ```
 
-只需包含一个总头文件（自动包含 `gumqjsvm.h`、`gum.h` 与 `quickjs.h`）：
+只需包含一个总头文件（自动包含 `gumqjsvm.h`、`gumdefs.h` 与 `quickjs.h`）：
 ```c
 #include <gumqjs.h>
 ```
