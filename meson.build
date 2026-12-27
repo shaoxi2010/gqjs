@@ -387,6 +387,13 @@ if get_option('build_tests')
     install: false,
   )
 
+  example_embed_modular_daemon = executable('example_embed_modular_daemon',
+    'examples/08_modular_daemon/main.c',
+    c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
+    dependencies: [gumqjs_dep, gio_unix_dep],
+    install: false,
+  )
+
   test('example_ffi_system_clib', gqjs_cli,
     args: ['run', meson.current_source_dir() / 'examples/01_ffi_system_clib.js'],
     suite: 'examples',
@@ -409,6 +416,19 @@ if get_option('build_tests')
   if dbus_run.found()
     test('example_dbus_service', dbus_run,
       args: ['--', gqjs_cli.full_path(), 'run', meson.current_source_dir() / 'examples/06_dbus_service.js'],
+      suite: 'examples',
+    )
+    test('example_modular_daemon', dbus_run,
+      args: ['--', gqjs_cli.full_path(), 'run', meson.current_source_dir() / 'examples/08_modular_daemon/main.js'],
+      suite: 'examples',
+    )
+    test('example_embed_modular_daemon', dbus_run,
+      args: [
+        '--',
+        example_embed_modular_daemon.full_path(),
+        '--services-dir',
+        meson.current_source_dir() / 'examples/08_modular_daemon/services',
+      ],
       suite: 'examples',
     )
   endif

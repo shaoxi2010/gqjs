@@ -176,6 +176,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 | [`examples/05_linux_agent.js`](examples/05_linux_agent.js) | 一站式 Linux 边缘代理：串联 `KeyFile`、`Fs.watch` 热重载、`File.replaceContents` 原子快照、`SqliteDatabase`、`Socket` Unix 域异步 RPC、`Subprocess.exec`、`Process.onSignal`、`Crypto`/`Base64`/`Fs.Dir` |
 | [`examples/06_dbus_service.js`](examples/06_dbus_service.js) | 纯 JS 原生 Linux D-Bus 服务导出（同步/异步方法、读写属性、信号广播）与客户端调用 |
 | [`examples/07_cli_tool.js`](examples/07_cli_tool.js) | `#!/usr/bin/env gqjs` 直跑 CLI 工具：`Cli.parse` 子命令与选项校验、`TextEncoder`/`TextDecoder`、`Process.getStdin`/`getStdout`/`isTty`/`exit`、`Subprocess.exec` 管道输入与 `sleep` |
+| [`examples/08_modular_daemon/`](examples/08_modular_daemon/README.md) ([`main.js`](examples/08_modular_daemon/main.js) + [`main.c`](examples/08_modular_daemon/main.c) + 共用 `services/`) | **单进程多服务融合守护进程（JS / C 双宿主，100% 共享同一套 `services/*.js` `init(ctx)` / `exit(ctx)` 插件）**：1 线程 + 1 D-Bus 总线名 + 实时热插拔（加文件自动上线、改文件热重载、删文件自动下线）+ 单服务故障隔离/自动熔断 + `Daemon1` 启停控制面；`main.js` 为纯 JS 单 VM 监督，`main.c` 为 C 宿主每服务独立 `GumQjsVm` 零锁原生扩展（`HostCtl` 异步 `Promise`） |
 
 ---
 
@@ -194,7 +195,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -Wl,--export-dynamic -o host
 │   ├── dbus/             # D-Bus 通信：DBus, DBusConnection（GDBusConnection + 共享 gumquickvariant）
 │   └── storage/          # 可选存储：SqliteDatabase, SqliteStatement, GumMemoryVfs（HAVE_SQLITE）
 ├── tools/gqjs.c          # 独立 CLI（仅依赖公开 <gumqjs.h>，支持 run/eval/compile/shebang 与参数透传）
-├── examples/             # 7 组覆盖 FFI、C 类嵌入、多线程 VM、Linux 代理、D-Bus 与可执行 CLI 脚本的范例
+├── examples/             # 8 组覆盖 FFI、C 类嵌入、多线程 VM、Linux 代理、D-Bus、JS/C 双宿主模块化守护进程与可执行 CLI 脚本的范例
 ├── tests/                # engine（JS + CLI 端到端）与 library（C 宿主生命周期/多线程/4阶段绑定 + FFI）测试套
 ├── doc/                  # 完整技术文档与 API 手册
 ├── LICENSE               # wxWindows Library Licence, Version 3.1（含 LGPL-2.0 全文与例外条款）
