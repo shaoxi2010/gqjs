@@ -378,6 +378,86 @@
     T.throws(() => new File(roPath + '\0x', 'rb'));
   });
 
+  T.test('File.readContents async, replaceContents options, Fs.statfs, Fs.watch options & structured err.code', async () => {
+    const fAsync = Path.join(workDir, 'async_read.txt');
+    const fPriv = Path.join(workDir, 'private_write.txt');
+    const sample = 'Async 内容 🚀\n';
+
+    await File.replaceContents(fAsync, 'OLD_CONTENT');
+    await File.replaceContents(fAsync, sample, { makeBackup: true });
+    T.eq(Fs.exists(fAsync + '~'), true, 'makeBackup should create ~ backup');
+    T.eq(File.readAllText(fAsync + '~'), 'OLD_CONTENT');
+
+    const rawBuf = await File.readContents(fAsync);
+    T.ok(rawBuf instanceof ArrayBuffer);
+    T.eq(new TextDecoder().decode(rawBuf), sample);
+    T.eq(await File.readContents(fAsync, 'utf8'), sample);
+    T.eq(await File.readContents(fAsync, { encoding: 'utf8' }), sample);
+    const binBuf = await File.readContents(fAsync, { encoding: 'binary' });
+    T.ok(binBuf instanceof ArrayBuffer && binBuf.byteLength === rawBuf.byteLength);
+
+    await T.rejects(() => File.readContents(fAsync, 'latin1'));
+    const noentAsync = await T.rejects(() => File.readContents(Path.join(workDir, 'missing_async.txt')));
+    T.eq(noentAsync.code, 'ENOENT');
+    T.eq(noentAsync.domain, 'g-io-error-quark');
+
+    const aborted = await T.rejects(() => File.readContents(fAsync, { signal: AbortSignal.abort('stop-read') }));
+    T.eq(aborted, 'stop-read');
+
+    await File.replaceContents(fPriv, 'secret', { private: true });
+    T.eq(Fs.stat(fPriv).mode & 0o777, 0o600);
+
+    /* Fs.statfs (GIO filesystem info) */
+    const sfs = Fs.statfs(workDir);
+    T.ok(typeof sfs.total === 'number' && sfs.total > 0);
+    T.ok(typeof sfs.free === 'number' && sfs.free >= 0);
+    T.ok(typeof sfs.used === 'number' && sfs.used >= 0);
+    T.ok(sfs.type === null || typeof sfs.type === 'string');
+    T.eq(typeof sfs.readonly, 'boolean');
+    const sfsErr = T.throws(() => Fs.statfs(Path.join(workDir, 'no_such_fs_path')));
+    T.eq(sfsErr.code, 'ENOENT');
+
+    /* Unified Node.js-style err.code across File / Fs / Process.chdir */
+    T.eq(T.throws(() => Fs.stat(Path.join(workDir, 'nope'))).code, 'ENOENT');
+    T.eq(T.throws(() => File.readAllText(Path.join(workDir, 'nope'))).code, 'ENOENT');
+    T.eq(T.throws(() => new File(Path.join(workDir, 'nope'), 'rb')).code, 'ENOENT');
+    T.eq(T.throws(() => File.mmap(workDir)).code, 'EISDIR');
+    T.eq(T.throws(() => Fs.rmdir(workDir)).code, 'ENOTEMPTY');
+    T.eq(T.throws(() => Process.chdir(Path.join(workDir, 'nope'))).code, 'ENOENT');
+
+    /* Regression: File instance write on read-only handle carries err.code === 'EBADF' */
+    const roHandle = new File(fAsync, 'rb');
+    try {
+      const roErr = T.throws(() => roHandle.write('blocked'));
+      T.eq(roErr.code, 'EBADF');
+    } finally {
+      roHandle.close();
+    }
+
+    /* Regression: File.readContents handles empty file & rejects invalid UTF-8 cleanly */
+    const fEmpty = Path.join(workDir, 'empty_async.bin');
+    File.writeAllBytes(fEmpty, new ArrayBuffer(0));
+    const emptyBin = await File.readContents(fEmpty);
+    T.ok(emptyBin instanceof ArrayBuffer && emptyBin.byteLength === 0);
+    T.eq(await File.readContents(fEmpty, 'utf8'), '');
+
+    const fBadUtf8 = Path.join(workDir, 'bad_utf8_async.bin');
+    File.writeAllBytes(fBadUtf8, new Uint8Array([0xff, 0xfe]));
+    await T.rejects(() => File.readContents(fBadUtf8, 'utf8'), /can't decode byte/);
+
+    /* Fs.watch options & setRateLimit */
+    const monOpts = Fs.watch(workDir, () => {}, {
+      watchMoves: true,
+      watchHardLinks: false,
+      watchMounts: false,
+      rateLimit: 50,
+    });
+    monOpts.setRateLimit(100);
+    T.throws(() => monOpts.setRateLimit(-1));
+    monOpts.cancel();
+    T.throws(() => Fs.watch(workDir, () => {}, { rateLimit: -5 }));
+  });
+
   try {
     await T.run('test_file_fs');
   } finally {

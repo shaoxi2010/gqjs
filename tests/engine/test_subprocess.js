@@ -31,6 +31,19 @@
     const u8Res = await Subprocess.exec(['sh', '-c', 'printf "中文输出_✓"']);
     T.eq(u8Res.status, 0);
     T.eq(u8Res.stdout, '中文输出_✓');
+
+    /* Binary encoding mode returns raw ArrayBuffer preserving NUL and non-UTF-8 bytes */
+    const binRes = await Subprocess.exec(
+      ['sh', '-c', 'printf "\\000\\377\\376\\001"; printf "\\200\\000\\002" >&2'],
+      { encoding: 'binary' }
+    );
+    T.eq(binRes.status, 0);
+    T.ok(binRes.stdout instanceof ArrayBuffer);
+    T.ok(binRes.stderr instanceof ArrayBuffer);
+    T.bufEq(binRes.stdout, [0x00, 0xff, 0xfe, 0x01]);
+    T.bufEq(binRes.stderr, [0x80, 0x00, 0x02]);
+
+    await T.rejects(() => Subprocess.exec(['true'], { encoding: 'ascii' }));
   });
 
   T.test('Subprocess.exec large output (>128KB) without pipe deadlock', async () => {

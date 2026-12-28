@@ -20,6 +20,10 @@
 
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_pid)
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_tid)
+GUMJS_DECLARE_FUNCTION (gumjs_process_get_uid)
+GUMJS_DECLARE_FUNCTION (gumjs_process_get_euid)
+GUMJS_DECLARE_FUNCTION (gumjs_process_get_gid)
+GUMJS_DECLARE_FUNCTION (gumjs_process_get_egid)
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_cwd)
 GUMJS_DECLARE_FUNCTION (gumjs_process_chdir)
 GUMJS_DECLARE_FUNCTION (gumjs_process_get_name)
@@ -40,6 +44,10 @@ static const JSCFunctionListEntry gumjs_process_entries[] =
 {
   JS_CFUNC_DEF ("getPid", 0, gumjs_process_get_pid),
   JS_CFUNC_DEF ("getTid", 0, gumjs_process_get_tid),
+  JS_CFUNC_DEF ("getUid", 0, gumjs_process_get_uid),
+  JS_CFUNC_DEF ("getEuid", 0, gumjs_process_get_euid),
+  JS_CFUNC_DEF ("getGid", 0, gumjs_process_get_gid),
+  JS_CFUNC_DEF ("getEgid", 0, gumjs_process_get_egid),
   JS_CFUNC_DEF ("getCwd", 0, gumjs_process_get_cwd),
   JS_CFUNC_DEF ("chdir", 1, gumjs_process_chdir),
   JS_CFUNC_DEF ("getName", 0, gumjs_process_get_name),
@@ -84,6 +92,26 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_get_tid)
 #endif
 }
 
+GUMJS_DEFINE_FUNCTION (gumjs_process_get_uid)
+{
+  return JS_NewUint32 (ctx, (guint32) getuid ());
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_process_get_euid)
+{
+  return JS_NewUint32 (ctx, (guint32) geteuid ());
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_process_get_gid)
+{
+  return JS_NewUint32 (ctx, (guint32) getgid ());
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_process_get_egid)
+{
+  return JS_NewUint32 (ctx, (guint32) getegid ());
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_cwd)
 {
   gchar * dir = g_get_current_dir ();
@@ -98,8 +126,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_chdir)
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
   if (g_chdir (path) != 0)
-    return _gum_quick_throw (ctx, "chdir '%s' failed: %s", path,
-        g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "chdir '%s' failed: %s", path,
+        g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 

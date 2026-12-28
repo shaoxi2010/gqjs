@@ -32,6 +32,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_fs_is_dir)
 GUMJS_DECLARE_FUNCTION (gumjs_fs_is_symlink)
 GUMJS_DECLARE_FUNCTION (gumjs_fs_is_executable)
 GUMJS_DECLARE_FUNCTION (gumjs_fs_stat)
+GUMJS_DECLARE_FUNCTION (gumjs_fs_statfs)
 GUMJS_DECLARE_FUNCTION (gumjs_fs_unlink)
 GUMJS_DECLARE_FUNCTION (gumjs_fs_remove)
 GUMJS_DECLARE_FUNCTION (gumjs_fs_rename)
@@ -60,6 +61,7 @@ static const JSCFunctionListEntry gumjs_fs_entries[] =
   JS_CFUNC_DEF ("isSymlink", 1, gumjs_fs_is_symlink),
   JS_CFUNC_DEF ("isExecutable", 1, gumjs_fs_is_executable),
   JS_CFUNC_DEF ("stat", 1, gumjs_fs_stat),
+  JS_CFUNC_DEF ("statfs", 1, gumjs_fs_statfs),
   JS_CFUNC_DEF ("unlink", 1, gumjs_fs_unlink),
   JS_CFUNC_DEF ("remove", 1, gumjs_fs_remove),
   JS_CFUNC_DEF ("rename", 2, gumjs_fs_rename),
@@ -182,8 +184,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_mkdir)
   if (mode < 0 || mode > 07777)
     return _gum_quick_throw_literal (ctx, "mode must be in [0, 0o7777]");
   if (g_mkdir_with_parents (path, mode) != 0)
-    return _gum_quick_throw (ctx, "mkdir '%s' failed: %s", path,
-        g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "mkdir '%s' failed: %s", path,
+        g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 
@@ -212,8 +217,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_rmdir)
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
   if (g_rmdir (path) != 0)
-    return _gum_quick_throw (ctx, "rmdir '%s' failed: %s", path,
-        g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "rmdir '%s' failed: %s", path,
+        g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 
@@ -270,8 +278,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_stat)
 
   rc = follow_symlinks ? g_stat (path, &st) : g_lstat (path, &st);
   if (rc != 0)
-    return _gum_quick_throw (ctx, "stat '%s' failed: %s", path,
-        g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "stat '%s' failed: %s", path,
+        g_strerror (saved));
+  }
 
   obj = JS_NewObject (ctx);
   if (JS_IsException (obj))
@@ -313,14 +324,99 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_stat)
   return obj;
 }
 
+GUMJS_DEFINE_FUNCTION (gumjs_fs_statfs)
+{
+  const gchar * path;
+  GFile * file;
+  GFileInfo * info;
+  GError * error = NULL;
+  guint64 total = 0, free_bytes = 0, used = 0;
+  const gchar * fs_type;
+  gboolean readonly = FALSE;
+  JSValue obj;
+
+  if (!_gum_quick_args_parse (args, "s", &path))
+    return JS_EXCEPTION;
+
+  file = g_file_new_for_path (path);
+  info = g_file_query_filesystem_info (file,
+      G_FILE_ATTRIBUTE_FILESYSTEM_SIZE ","
+      G_FILE_ATTRIBUTE_FILESYSTEM_FREE ","
+      G_FILE_ATTRIBUTE_FILESYSTEM_USED ","
+      G_FILE_ATTRIBUTE_FILESYSTEM_TYPE ","
+      G_FILE_ATTRIBUTE_FILESYSTEM_READONLY,
+      NULL, &error);
+  g_object_unref (file);
+  if (info == NULL)
+    return _gum_quick_throw_error (ctx, &error);
+
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_FILESYSTEM_SIZE))
+    total = g_file_info_get_attribute_uint64 (info,
+        G_FILE_ATTRIBUTE_FILESYSTEM_SIZE);
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_FILESYSTEM_FREE))
+    free_bytes = g_file_info_get_attribute_uint64 (info,
+        G_FILE_ATTRIBUTE_FILESYSTEM_FREE);
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_FILESYSTEM_USED))
+    used = g_file_info_get_attribute_uint64 (info,
+        G_FILE_ATTRIBUTE_FILESYSTEM_USED);
+  else if (total >= free_bytes)
+    used = total - free_bytes;
+  fs_type = g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_FILESYSTEM_TYPE)
+      ? g_file_info_get_attribute_string (info,
+            G_FILE_ATTRIBUTE_FILESYSTEM_TYPE)
+      : NULL;
+  if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_FILESYSTEM_READONLY))
+    readonly = g_file_info_get_attribute_boolean (info,
+        G_FILE_ATTRIBUTE_FILESYSTEM_READONLY);
+
+  obj = JS_NewObject (ctx);
+  if (JS_IsException (obj))
+  {
+    g_object_unref (info);
+    return JS_EXCEPTION;
+  }
+
+  if (JS_DefinePropertyValueStr (ctx, obj, "total",
+          total <= (guint64) G_MAXINT64
+              ? JS_NewInt64 (ctx, (int64_t) total)
+              : JS_NewFloat64 (ctx, (double) total),
+          JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "free",
+          free_bytes <= (guint64) G_MAXINT64
+              ? JS_NewInt64 (ctx, (int64_t) free_bytes)
+              : JS_NewFloat64 (ctx, (double) free_bytes),
+          JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "used",
+          used <= (guint64) G_MAXINT64
+              ? JS_NewInt64 (ctx, (int64_t) used)
+              : JS_NewFloat64 (ctx, (double) used),
+          JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "type",
+          fs_type != NULL ? JS_NewString (ctx, fs_type) : JS_NULL,
+          JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "readonly",
+          JS_NewBool (ctx, readonly), JS_PROP_C_W_E) < 0)
+  {
+    g_object_unref (info);
+    JS_FreeValue (ctx, obj);
+    return JS_EXCEPTION;
+  }
+
+  g_object_unref (info);
+  return obj;
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_fs_unlink)
 {
   const gchar * path;
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
   if (g_unlink (path) != 0)
-    return _gum_quick_throw (ctx, "unlink '%s' failed: %s", path,
-        g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "unlink '%s' failed: %s", path,
+        g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 
@@ -330,8 +426,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_remove)
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
   if (g_remove (path) != 0)
-    return _gum_quick_throw (ctx, "remove '%s' failed: %s", path,
-        g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "remove '%s' failed: %s", path,
+        g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 
@@ -341,8 +440,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_rename)
   if (!_gum_quick_args_parse (args, "ss", &old_path, &new_path))
     return JS_EXCEPTION;
   if (g_rename (old_path, new_path) != 0)
-    return _gum_quick_throw (ctx, "rename '%s' -> '%s' failed: %s",
-        old_path, new_path, g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "rename '%s' -> '%s' failed: %s",
+        old_path, new_path, g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 
@@ -379,8 +481,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_chmod)
   if (mode < 0 || mode > 07777)
     return _gum_quick_throw_literal (ctx, "mode must be in [0, 0o7777]");
   if (g_chmod (path, mode) != 0)
-    return _gum_quick_throw (ctx, "chmod '%s' failed: %s", path,
-        g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "chmod '%s' failed: %s", path,
+        g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 
@@ -409,8 +514,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_symlink)
   if (!_gum_quick_args_parse (args, "ss", &target, &link_path))
     return JS_EXCEPTION;
   if (symlink (target, link_path) != 0)
-    return _gum_quick_throw (ctx, "symlink '%s' -> '%s' failed: %s",
-        link_path, target, g_strerror (errno));
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved,
+        "symlink '%s' -> '%s' failed: %s",
+        link_path, target, g_strerror (saved));
+  }
   return JS_UNDEFINED;
 }
 

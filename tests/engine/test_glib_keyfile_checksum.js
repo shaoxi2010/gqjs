@@ -44,6 +44,10 @@
 
     T.ok(Process.getPid() > 0);
     T.ok(Process.getTid() > 0);
+    T.ok(Number.isInteger(Process.getUid()) && Process.getUid() >= 0);
+    T.ok(Number.isInteger(Process.getEuid()) && Process.getEuid() >= 0);
+    T.ok(Number.isInteger(Process.getGid()) && Process.getGid() >= 0);
+    T.ok(Number.isInteger(Process.getEgid()) && Process.getEgid() >= 0);
     T.ok(System.getHostName().length > 0);
     T.ok(System.getUserName().length > 0);
     T.eq(typeof System.getRealName(), 'string');
@@ -93,6 +97,16 @@
     T.match(u1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     T.neq(u1, u2);
     T.eq(Crypto.hash('sha256', 'abc'), Checksum.compute('sha256', 'abc'));
+    /* RFC 4231 / RFC 2104 HMAC test vectors (string and binary key/data) */
+    T.eq(
+      Crypto.hmac('sha256', 'Jefe', 'what do ya want for nothing?'),
+      '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843'
+    );
+    T.eq(
+      Crypto.hmac('md5', new Uint8Array(16).fill(0x0b), 'Hi There'),
+      '9294727a3638bb1c13f48ef8158bfc9d'
+    );
+    T.throws(() => Crypto.hmac('invalid-algo', 'k', 'v'));
 
     const quoted = Subprocess.shellQuote("hello 'world' $PATH");
     const argv = Subprocess.parseArgv(`cmd --arg=${quoted} "two words"`);
@@ -345,6 +359,89 @@
     T.throws(() => Process.isTty(NaN));
     T.throws(() => Process.isTty(1.5));
     T.throws(() => Process.setenv('K\0', 'v'));
+  });
+
+  T.test('KeyFile full symmetry: startGroup, raw value, localeString, double/bool lists, listSeparator, save options & err.code', async () => {
+    const emptyKf = new KeyFile();
+    T.eq(emptyKf.getStartGroup(), null);
+
+    const desktopIni =
+      '[Desktop Entry]\n' +
+      'Name=Settings\n' +
+      'Name[zh_CN]=系统设置\n' +
+      'Weights=1.5;2.25;-0.5;\n' +
+      'Flags=true;false;true;\n' +
+      'RawVal=hello\\nworld\n' +
+      '[Extra]\n' +
+      'csv=a,b,c\n';
+    const kf = new KeyFile().loadFromData(desktopIni);
+    T.eq(kf.getStartGroup(), 'Desktop Entry');
+    T.eq(kf.getLocaleString('Desktop Entry', 'Name', 'zh_CN'), '系统设置');
+    T.eq(kf.getLocaleString('Desktop Entry', 'Name', 'fr_FR'), 'Settings');
+    T.eq(kf.getLocaleString('Desktop Entry', 'Missing', 'zh_CN', 'def'), 'def');
+
+    kf.setLocaleString('Desktop Entry', 'Name', 'ja_JP', '設定');
+    T.eq(kf.getLocaleString('Desktop Entry', 'Name', 'ja_JP'), '設定');
+
+    T.eq(kf.getValue('Desktop Entry', 'RawVal'), 'hello\\nworld');
+    kf.setValue('Desktop Entry', 'RawVal', 'a\\tb');
+    T.eq(kf.getValue('Desktop Entry', 'RawVal'), 'a\\tb');
+
+    T.deepEq(kf.getDoubleList('Desktop Entry', 'Weights'), [1.5, 2.25, -0.5]);
+    T.deepEq(kf.getBooleanList('Desktop Entry', 'Flags'), [true, false, true]);
+    T.deepEq(kf.getDoubleList('Desktop Entry', 'Missing', [9.5]), [9.5]);
+    T.deepEq(kf.getBooleanList('Desktop Entry', 'Missing', [false]), [false]);
+    kf.setDoubleList('Desktop Entry', 'Weights', [0.5, 4.25]);
+    kf.setBooleanList('Desktop Entry', 'Flags', [false, true]);
+    T.deepEq(kf.getDoubleList('Desktop Entry', 'Weights'), [0.5, 4.25]);
+    T.deepEq(kf.getBooleanList('Desktop Entry', 'Flags'), [false, true]);
+
+    kf.setListSeparator(',');
+    T.deepEq(kf.getStringList('Extra', 'csv'), ['a', 'b', 'c']);
+    T.throws(() => kf.setListSeparator(';;'));
+    T.throws(() => kf.setListSeparator('\n'));
+    T.throws(() => kf.setListSeparator('='));
+
+    /* Regression: invalid locale or key with existing [locale] must throw JS error (no g_critical) */
+    T.throws(() => kf.setLocaleString('Desktop Entry', 'Name', '', 'x'));
+    T.throws(() => kf.setLocaleString('Desktop Entry', 'Name', 'zh]CN\nBad=1', 'x'));
+    T.throws(() => kf.setLocaleString('Desktop Entry', 'Name[en]', 'zh_CN', 'x'));
+
+    kf.setComment('Extra', 'csv', 'temp comment');
+    T.match(kf.getComment('Extra', 'csv'), /temp comment/);
+    kf.removeComment('Extra', 'csv');
+    T.eq(kf.getComment('Extra', 'csv'), null);
+
+    /* loadFromData options: drop comments & non-current-locale translations */
+    const kept = new KeyFile().loadFromData(
+      '# file note\n[Desktop Entry]\nName=App\nName[xx_YY]=LocalizedApp\n'
+    );
+    T.eq(kept.getLocaleString('Desktop Entry', 'Name', 'xx_YY'), 'LocalizedApp');
+    const stripped = new KeyFile().loadFromData(
+      '# file note\n[Desktop Entry]\nName=App\nName[xx_YY]=LocalizedApp\n',
+      { keepComments: false, keepTranslations: false }
+    );
+    T.eq(stripped.getComment(null, null), null);
+    T.eq(stripped.getLocaleString('Desktop Entry', 'Name', 'xx_YY'), 'App');
+
+    /* Structured GKeyFileError / GFileError codes */
+    T.eq(T.throws(() => kf.getString('Desktop Entry', 'NoKey')).code, 'KEY_NOT_FOUND');
+    T.eq(T.throws(() => kf.getString('NoGroup', 'k')).code, 'GROUP_NOT_FOUND');
+    T.eq(T.throws(() => new KeyFile().loadFromData('broken_no_group=1')).code, 'GROUP_NOT_FOUND');
+    T.eq(T.throws(() => new KeyFile().loadFromData('[unclosed\n')).code, 'PARSE');
+    T.eq(T.throws(() => new KeyFile().loadFromFile('/nonexistent_gqjs_kf.ini')).code, 'ENOENT');
+
+    /* save() options: makeBackup + private */
+    const kfSavePath = `${tmpBase}/gqjs_kf_opts_${tag}.ini`;
+    try {
+      await kf.save(kfSavePath, { private: true });
+      T.eq(Fs.stat(kfSavePath).mode & 0o777, 0o600);
+      await kf.save(kfSavePath, { makeBackup: true });
+      T.eq(Fs.exists(kfSavePath + '~'), true);
+    } finally {
+      if (Fs.exists(kfSavePath)) Fs.unlink(kfSavePath);
+      if (Fs.exists(kfSavePath + '~')) Fs.unlink(kfSavePath + '~');
+    }
   });
 
   await T.run('test_glib_keyfile_checksum');

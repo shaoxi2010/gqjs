@@ -14,6 +14,9 @@
 
 typedef struct _GumQuickListenOperation GumQuickListenOperation;
 typedef struct _GumQuickConnectOperation GumQuickConnectOperation;
+typedef struct _GumQuickResolveOperation GumQuickResolveOperation;
+typedef struct _GumQuickReverseResolveOperation
+    GumQuickReverseResolveOperation;
 
 typedef struct _GumQuickCloseListenerOperation GumQuickCloseListenerOperation;
 typedef struct _GumQuickAcceptOperation GumQuickAcceptOperation;
@@ -46,6 +49,23 @@ struct _GumQuickConnectOperation
   GumQuickTlsConfig * tls;
 };
 
+struct _GumQuickResolveOperation
+{
+  GumQuickModuleOperation operation;
+
+  GResolver * resolver;
+  gchar * host;
+  GResolverNameLookupFlags flags;
+};
+
+struct _GumQuickReverseResolveOperation
+{
+  GumQuickModuleOperation operation;
+
+  GResolver * resolver;
+  GInetAddress * address;
+};
+
 struct _GumQuickCloseListenerOperation
 {
   GumQuickObjectOperation operation;
@@ -76,6 +96,19 @@ static void gum_quick_connect_operation_dispose (
 static void gum_quick_connect_operation_start (GumQuickConnectOperation * self);
 static void gum_quick_connect_operation_finish (GSocketClient * client,
     GAsyncResult * result, GumQuickConnectOperation * self);
+GUMJS_DECLARE_FUNCTION (gumjs_socket_resolve)
+static void gum_quick_resolve_operation_dispose (
+    GumQuickResolveOperation * self);
+static void gum_quick_resolve_operation_start (GumQuickResolveOperation * self);
+static void gum_quick_resolve_operation_finish (GObject * source,
+    GAsyncResult * result, GumQuickResolveOperation * self);
+GUMJS_DECLARE_FUNCTION (gumjs_socket_reverse_resolve)
+static void gum_quick_reverse_resolve_operation_dispose (
+    GumQuickReverseResolveOperation * self);
+static void gum_quick_reverse_resolve_operation_start (
+    GumQuickReverseResolveOperation * self);
+static void gum_quick_reverse_resolve_operation_finish (GObject * source,
+    GAsyncResult * result, GumQuickReverseResolveOperation * self);
 GUMJS_DECLARE_FUNCTION (gumjs_socket_get_type)
 GUMJS_DECLARE_FUNCTION (gumjs_socket_get_local_address)
 GUMJS_DECLARE_FUNCTION (gumjs_socket_get_peer_address)
@@ -110,6 +143,8 @@ static const JSCFunctionListEntry gumjs_socket_entries[] =
   JS_CGETSET_DEF ("tlsSupported", gumjs_socket_get_tls_supported, NULL),
   JS_CFUNC_DEF ("_listen", 0, gumjs_socket_listen),
   JS_CFUNC_DEF ("_connect", 0, gumjs_socket_connect),
+  JS_CFUNC_DEF ("_resolve", 3, gumjs_socket_resolve),
+  JS_CFUNC_DEF ("_reverseResolve", 2, gumjs_socket_reverse_resolve),
   JS_CFUNC_DEF ("type", 0, gumjs_socket_get_type),
   JS_CFUNC_DEF ("localAddress", 0, gumjs_socket_get_local_address),
   JS_CFUNC_DEF ("peerAddress", 0, gumjs_socket_get_peer_address),
@@ -1408,4 +1443,225 @@ gum_quick_socket_address_new (JSContext * ctx,
   }
 
   return obj;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_socket_resolve)
+{
+  GumQuickSocket * parent = _gum_quick_socket_get_module (core);
+  const gchar * host;
+  const gchar * family_str = NULL;
+  JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
+  GResolverNameLookupFlags flags = G_RESOLVER_NAME_LOOKUP_FLAGS_DEFAULT;
+  GumQuickResolveOperation * op;
+
+  if (!_gum_quick_args_parse (args, "ss?F|V?", &host, &family_str, &callback,
+      &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+    return JS_EXCEPTION;
+
+  if (host[0] == '\0')
+    return _gum_quick_throw_literal (ctx, "host must not be empty");
+
+  if (family_str != NULL)
+  {
+    if (strcmp (family_str, "ipv4") == 0)
+      flags = G_RESOLVER_NAME_LOOKUP_FLAGS_IPV4_ONLY;
+    else if (strcmp (family_str, "ipv6") == 0)
+      flags = G_RESOLVER_NAME_LOOKUP_FLAGS_IPV6_ONLY;
+    else
+      return _gum_quick_throw_literal (ctx,
+          "invalid family (expected 'ipv4' or 'ipv6')");
+  }
+
+  op = _gum_quick_module_operation_new (GumQuickResolveOperation, parent,
+      callback, gum_quick_resolve_operation_start,
+      gum_quick_resolve_operation_dispose);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
+  op->resolver = g_resolver_get_default ();
+  op->host = g_strdup (host);
+  op->flags = flags;
+  _gum_quick_module_operation_schedule (op);
+
+  return JS_UNDEFINED;
+}
+
+static void
+gum_quick_resolve_operation_dispose (GumQuickResolveOperation * self)
+{
+  g_clear_object (&self->resolver);
+  g_free (self->host);
+}
+
+static void
+gum_quick_resolve_operation_start (GumQuickResolveOperation * self)
+{
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+
+  g_resolver_lookup_by_name_with_flags_async (self->resolver, self->host,
+      self->flags, op->cancellable,
+      (GAsyncReadyCallback) gum_quick_resolve_operation_finish, self);
+}
+
+static void
+gum_quick_resolve_operation_finish (GObject * source,
+                                    GAsyncResult * result,
+                                    GumQuickResolveOperation * self)
+{
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+  GumQuickCore * core = op->core;
+  JSContext * ctx = core->ctx;
+  GList * addrs;
+  GError * error = NULL;
+  GumQuickScope scope;
+  JSValue argv[2];
+
+  addrs = g_resolver_lookup_by_name_with_flags_finish (G_RESOLVER (source),
+      result, &error);
+
+  _gum_quick_scope_enter (&scope, core);
+
+  if (error == NULL)
+  {
+    JSValue arr = JS_NewArray (ctx);
+    guint32 idx = 0;
+    gboolean ok = !JS_IsException (arr);
+
+    for (GList * cur = addrs; ok && cur != NULL; cur = cur->next)
+    {
+      gchar * ip = g_inet_address_to_string (G_INET_ADDRESS (cur->data));
+      JSValue s = JS_NewString (ctx, ip != NULL ? ip : "");
+      g_free (ip);
+      if (JS_IsException (s) ||
+          JS_DefinePropertyValueUint32 (ctx, arr, idx++, s, JS_PROP_C_W_E) < 0)
+        ok = FALSE;
+    }
+
+    if (ok)
+    {
+      argv[0] = JS_NULL;
+      argv[1] = arr;
+    }
+    else
+    {
+      JS_FreeValue (ctx, arr);
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
+  }
+  else
+  {
+    argv[0] = _gum_quick_error_new_take_error (ctx, &error, core);
+    argv[1] = JS_NULL;
+  }
+
+  if (addrs != NULL)
+    g_resolver_free_addresses (addrs);
+
+  _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED, 2, argv);
+  JS_FreeValue (ctx, argv[1]);
+  JS_FreeValue (ctx, argv[0]);
+
+  _gum_quick_scope_leave (&scope);
+  _gum_quick_module_operation_finish (op);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_socket_reverse_resolve)
+{
+  GumQuickSocket * parent = _gum_quick_socket_get_module (core);
+  const gchar * ip;
+  JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
+  GInetAddress * addr;
+  GumQuickReverseResolveOperation * op;
+
+  if (!_gum_quick_args_parse (args, "sF|V?", &ip, &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+    return JS_EXCEPTION;
+
+  addr = g_inet_address_new_from_string (ip);
+  if (addr == NULL)
+    return _gum_quick_throw (ctx, "invalid IP address '%s'", ip);
+
+  op = _gum_quick_module_operation_new (GumQuickReverseResolveOperation, parent,
+      callback, gum_quick_reverse_resolve_operation_start,
+      gum_quick_reverse_resolve_operation_dispose);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
+  op->resolver = g_resolver_get_default ();
+  op->address = addr;
+  _gum_quick_module_operation_schedule (op);
+
+  return JS_UNDEFINED;
+}
+
+static void
+gum_quick_reverse_resolve_operation_dispose (
+    GumQuickReverseResolveOperation * self)
+{
+  g_clear_object (&self->resolver);
+  g_clear_object (&self->address);
+}
+
+static void
+gum_quick_reverse_resolve_operation_start (
+    GumQuickReverseResolveOperation * self)
+{
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+
+  g_resolver_lookup_by_address_async (self->resolver, self->address,
+      op->cancellable,
+      (GAsyncReadyCallback) gum_quick_reverse_resolve_operation_finish, self);
+}
+
+static void
+gum_quick_reverse_resolve_operation_finish (
+    GObject * source,
+    GAsyncResult * result,
+    GumQuickReverseResolveOperation * self)
+{
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+  GumQuickCore * core = op->core;
+  JSContext * ctx = core->ctx;
+  gchar * hostname;
+  GError * error = NULL;
+  GumQuickScope scope;
+  JSValue argv[2];
+
+  hostname = g_resolver_lookup_by_address_finish (G_RESOLVER (source), result,
+      &error);
+
+  _gum_quick_scope_enter (&scope, core);
+
+  if (hostname != NULL)
+  {
+    argv[1] = JS_NewString (ctx, hostname);
+    g_free (hostname);
+    if (JS_IsException (argv[1]))
+    {
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
+    else
+    {
+      argv[0] = JS_NULL;
+    }
+  }
+  else
+  {
+    argv[0] = _gum_quick_error_new_take_error (ctx, &error, core);
+    argv[1] = JS_NULL;
+  }
+
+  _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED, 2, argv);
+  JS_FreeValue (ctx, argv[1]);
+  JS_FreeValue (ctx, argv[0]);
+
+  _gum_quick_scope_leave (&scope);
+  _gum_quick_module_operation_finish (op);
 }

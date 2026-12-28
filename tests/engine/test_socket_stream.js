@@ -562,6 +562,23 @@
     await srv.close();
   });
 
+  T.test('Socket.resolve and Socket.reverseResolve (async GResolver)', async () => {
+    const addrsV4 = await Socket.resolve('localhost', { family: 'ipv4', timeout: 3000 });
+    T.ok(Array.isArray(addrsV4) && addrsV4.includes('127.0.0.1'));
+
+    const addrsAny = await Socket.resolve('localhost', { timeout: 3000 });
+    T.ok(Array.isArray(addrsAny) && addrsAny.length >= 1);
+
+    const host = await Socket.reverseResolve('127.0.0.1', { timeout: 3000 });
+    T.ok(typeof host === 'string' && host.length > 0);
+
+    await T.rejects(() => Socket.resolve('localhost', { family: 'bogus' }));
+    await T.rejects(() => Socket.resolve(''));
+    await T.rejects(() => Socket.reverseResolve('not-an-ip'));
+    const aborted = await T.rejects(() => Socket.resolve('localhost', { signal: AbortSignal.abort('cancel-dns') }));
+    T.eq(aborted, 'cancel-dns');
+  });
+
   try {
     await T.run('test_socket_stream');
   } finally {

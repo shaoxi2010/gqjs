@@ -27,6 +27,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_watch_file)
 GUMJS_DECLARE_FINALIZER (gumjs_file_monitor_finalize)
 GUMJS_DECLARE_GETTER (gumjs_file_monitor_get_is_cancelled)
 GUMJS_DECLARE_FUNCTION (gumjs_file_monitor_cancel)
+GUMJS_DECLARE_FUNCTION (gumjs_file_monitor_set_rate_limit)
 
 static GumQuickFileMonitor * gum_quick_file_monitor_ref (
     GumQuickFileMonitor * mon);
@@ -45,6 +46,7 @@ static const JSCFunctionListEntry gumjs_file_monitor_entries[] =
 {
   JS_CGETSET_DEF ("isCancelled", gumjs_file_monitor_get_is_cancelled, NULL),
   JS_CFUNC_DEF ("cancel", 0, gumjs_file_monitor_cancel),
+  JS_CFUNC_DEF ("setRateLimit", 1, gumjs_file_monitor_set_rate_limit),
 };
 
 void
@@ -247,6 +249,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
   GumQuickFileMonitorModule * parent = gumjs_get_parent_module (core);
   const gchar * path;
   JSValue callback;
+  JSValue opts_val = JS_NULL;
+  GFileMonitorFlags mon_flags = G_FILE_MONITOR_NONE;
+  gboolean watch_moves = TRUE;
+  gboolean watch_hard_links = FALSE;
+  gboolean watch_mounts = FALSE;
+  gboolean has_rate_limit = FALSE;
+  gint rate_limit = 0;
   GMainContext * js_ctx;
   GFile * file;
   GFileMonitor * monitor;
@@ -254,18 +263,40 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
   GumQuickFileMonitor * mon;
   JSValue wrapper;
 
-  if (!_gum_quick_args_parse (args, "sF", &path, &callback))
+  if (!_gum_quick_args_parse (args, "sF|O?", &path, &callback, &opts_val))
     return JS_EXCEPTION;
+
+  if (!_gum_quick_opt_bool (ctx, opts_val, "watchMoves", &watch_moves) ||
+      !_gum_quick_opt_bool (ctx, opts_val, "watchHardLinks",
+          &watch_hard_links) ||
+      !_gum_quick_opt_bool (ctx, opts_val, "watchMounts", &watch_mounts) ||
+      !_gum_quick_opt_int (ctx, opts_val, "rateLimit", &rate_limit,
+          &has_rate_limit))
+    return JS_EXCEPTION;
+
+  if (has_rate_limit && rate_limit < 0)
+    return _gum_quick_throw_literal (ctx,
+        "options.rateLimit must be non-negative");
+
+  if (watch_moves)
+    mon_flags |= G_FILE_MONITOR_WATCH_MOVES;
+  if (watch_hard_links)
+    mon_flags |= G_FILE_MONITOR_WATCH_HARD_LINKS;
+  if (watch_mounts)
+    mon_flags |= G_FILE_MONITOR_WATCH_MOUNTS;
 
   js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
   file = g_file_new_for_path (path);
-  monitor = g_file_monitor (file, G_FILE_MONITOR_WATCH_MOVES, NULL, &error);
+  monitor = g_file_monitor (file, mon_flags, NULL, &error);
   g_object_unref (file);
   g_main_context_pop_thread_default (js_ctx);
 
   if (monitor == NULL)
     return _gum_quick_throw_error (ctx, &error);
+
+  if (has_rate_limit)
+    g_file_monitor_set_rate_limit (monitor, rate_limit);
 
   wrapper = JS_NewObjectClass (ctx, parent->monitor_class);
   if (JS_IsException (wrapper))
@@ -318,5 +349,23 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_monitor_cancel)
       (gpointer *) &mon))
     return JS_EXCEPTION;
   gum_quick_file_monitor_cancel_internal (mon);
+  return JS_UNDEFINED;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_file_monitor_set_rate_limit)
+{
+  GumQuickFileMonitor * mon;
+  gint limit_ms;
+
+  if (!_gum_quick_unwrap (ctx, this_val,
+      gumjs_get_parent_module (core)->monitor_class, core,
+      (gpointer *) &mon))
+    return JS_EXCEPTION;
+  if (!_gum_quick_args_parse (args, "i", &limit_ms))
+    return JS_EXCEPTION;
+  if (limit_ms < 0)
+    return _gum_quick_throw_literal (ctx, "rateLimit must be non-negative");
+  if (!g_atomic_int_get (&mon->cancelled) && mon->monitor != NULL)
+    g_file_monitor_set_rate_limit (mon->monitor, limit_ms);
   return JS_UNDEFINED;
 }

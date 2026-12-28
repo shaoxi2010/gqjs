@@ -28,6 +28,7 @@ struct _GumChecksum
 };
 
 GUMJS_DECLARE_FUNCTION (gumjs_checksum_compute)
+GUMJS_DECLARE_FUNCTION (gumjs_crypto_hmac)
 GUMJS_DECLARE_FUNCTION (gumjs_crypto_random_uuid)
 GUMJS_DECLARE_FUNCTION (gumjs_crypto_random_bytes)
 GUMJS_DECLARE_FUNCTION (gumjs_crypto_get_random_values)
@@ -66,6 +67,7 @@ static const JSCFunctionListEntry gumjs_crypto_entries[] =
   JS_CFUNC_DEF ("randomBytes", 1, gumjs_crypto_random_bytes),
   JS_CFUNC_DEF ("getRandomValues", 1, gumjs_crypto_get_random_values),
   JS_CFUNC_DEF ("hash", 2, gumjs_checksum_compute),
+  JS_CFUNC_DEF ("hmac", 3, gumjs_crypto_hmac),
 };
 
 static const JSCFunctionListEntry gumjs_checksum_entries[] =
@@ -161,6 +163,27 @@ GUMJS_DEFINE_FUNCTION (gumjs_checksum_compute)
     result_str = g_compute_checksum_for_bytes (type, bytes);
   }
 
+  result = JS_NewString (ctx, result_str);
+  g_free (result_str);
+
+  return result;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_crypto_hmac)
+{
+  const gchar * type_str;
+  GBytes * key_bytes, * data_bytes;
+  GChecksumType type;
+  gchar * result_str;
+  JSValue result;
+
+  if (!_gum_quick_args_parse (args, "sB~B~", &type_str, &key_bytes,
+      &data_bytes))
+    return JS_EXCEPTION;
+  if (!gum_quick_checksum_type_get (ctx, type_str, &type))
+    return JS_EXCEPTION;
+
+  result_str = g_compute_hmac_for_bytes (type, key_bytes, data_bytes);
   result = JS_NewString (ctx, result_str);
   g_free (result_str);
 

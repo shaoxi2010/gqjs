@@ -2,7 +2,8 @@ import { AbortController, AbortSignal, createTimeoutError } from './abort.js';
 import { Console } from './console.js';
 
 const MAX_TIMER_DELAY = 2147483647;
-/* Bitmasks shared with C bindings (DBus call/own flags). */
+/* Bitmasks shared with C bindings (file/keyfile create flags, DBus call/own flags). */
+const FILE_CREATE_PRIVATE = 1;
 const DBUS_CALL_NO_AUTO_START = 1;
 const DBUS_CALL_ALLOW_INTERACTIVE_AUTH = 2;
 const DBUS_OWN_ALLOW_REPLACEMENT = 1;
@@ -137,6 +138,29 @@ function isPlainOptions(options) {
       typeof options === 'object' && !(options instanceof AbortSignal);
 }
 
+function parseEncodingFlag(encoding) {
+  if (typeof encoding !== 'string')
+    throw new TypeError('encoding must be a string');
+  const enc = encoding.toLowerCase();
+  if (enc === 'utf8' || enc === 'utf-8')
+    return true;
+  if (enc === 'binary')
+    return false;
+  throw new TypeError(`unsupported encoding '${encoding}' (expected 'utf8' or 'binary')`);
+}
+
+function parseWriteOptions(options) {
+  let makeBackup = false;
+  let createFlags = 0;
+  if (isPlainOptions(options)) {
+    if (options.makeBackup)
+      makeBackup = true;
+    if (options.private)
+      createFlags |= FILE_CREATE_PRIVATE;
+  }
+  return { makeBackup, createFlags };
+}
+
 Object.defineProperties(globalThis, {
   AbortController: {
     enumerable: true,
@@ -259,10 +283,32 @@ Script.nextTick = function (callback, ...args) {
 };
 
 if ('File' in globalThis) {
-  Object.defineProperty(File, 'replaceContents', {
-    enumerable: true,
-    value: function (path, data, options) {
-      return promisifyCancelable(File._replaceContents, File, options, null, path, data);
+  Object.defineProperties(File, {
+    readContents: {
+      enumerable: true,
+      value: function (path, options = null) {
+        let asText = false;
+        let cancelOpts = options;
+        try {
+          if (typeof options === 'string') {
+            asText = parseEncodingFlag(options);
+            cancelOpts = null;
+          } else if (isPlainOptions(options) &&
+              options.encoding !== undefined && options.encoding !== null) {
+            asText = parseEncodingFlag(options.encoding);
+          }
+        } catch (e) {
+          return Promise.reject(e);
+        }
+        return promisifyCancelable(File._readContents, File, cancelOpts, null, path, asText);
+      },
+    },
+    replaceContents: {
+      enumerable: true,
+      value: function (path, data, options = null) {
+        const { makeBackup, createFlags } = parseWriteOptions(options);
+        return promisifyCancelable(File._replaceContents, File, options, null, path, data, makeBackup, createFlags);
+      },
     },
   });
 }
@@ -323,8 +369,9 @@ if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStr
 
 if ('KeyFile' in globalThis) {
   const _keyFileSave = KeyFile.prototype._save;
-  KeyFile.prototype.save = function (path, options) {
-    return promisifyCancelable(_keyFileSave, this, options, null, path);
+  KeyFile.prototype.save = function (path, options = null) {
+    const { makeBackup, createFlags } = parseWriteOptions(options);
+    return promisifyCancelable(_keyFileSave, this, options, null, path, makeBackup, createFlags);
   };
 }
 
@@ -550,6 +597,21 @@ if ('Socket' in globalThis) {
         return promisifyCancelable(Socket._bind, Socket, options, null,
           family, host, port, type, path,
           reuseAddress, broadcast, multicastLoopback, multicastTtl);
+      },
+    },
+    resolve: {
+      enumerable: true,
+      value: function (host, options = null) {
+        let family = null;
+        if (isPlainOptions(options) && options.family !== undefined)
+          family = options.family;
+        return promisifyCancelable(Socket._resolve, Socket, options, null, host, family);
+      },
+    },
+    reverseResolve: {
+      enumerable: true,
+      value: function (ip, options = null) {
+        return promisifyCancelable(Socket._reverseResolve, Socket, options, null, ip);
       },
     },
   });

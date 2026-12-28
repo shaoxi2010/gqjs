@@ -24,6 +24,7 @@ struct _GumQuickExecOperation
   GumQuickModuleOperation operation;
   GSubprocess * proc;
   GBytes * stdin_bytes;
+  gboolean binary;
 };
 
 struct _GumQuickWaitOperation
@@ -586,6 +587,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
   gchar ** strv = NULL;
   GSubprocessLauncher * launcher = NULL;
   GBytes * stdin_bytes = NULL;
+  gboolean binary = FALSE;
   GError * error = NULL;
   GSubprocess * proc;
   GumQuickExecOperation * op;
@@ -595,6 +597,28 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
     return JS_EXCEPTION;
   if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
+
+  {
+    gchar * enc = NULL;
+    if (!_gum_quick_opt_string (ctx, opts_val, "encoding", &enc))
+      return JS_EXCEPTION;
+    if (enc != NULL)
+    {
+      if (g_ascii_strcasecmp (enc, "binary") == 0)
+      {
+        binary = TRUE;
+      }
+      else if (g_ascii_strcasecmp (enc, "utf8") != 0 &&
+          g_ascii_strcasecmp (enc, "utf-8") != 0)
+      {
+        JS_ThrowTypeError (ctx,
+            "invalid options.encoding '%s' (expected 'utf8' or 'binary')", enc);
+        g_free (enc);
+        return JS_EXCEPTION;
+      }
+      g_free (enc);
+    }
+  }
 
   if (!_gum_quick_js_array_to_strv (ctx, argv_val, core, FALSE,
       "expected non-empty argv array", &strv, NULL))
@@ -624,6 +648,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
       user_cancellable);
   op->proc = proc;
   op->stdin_bytes = stdin_bytes;
+  op->binary = binary;
   _gum_quick_module_operation_schedule (op);
 
   return JS_UNDEFINED;
@@ -680,8 +705,20 @@ gum_quick_exec_op_finish (GObject * source,
 
     if (built)
     {
-      out_val = JS_NewStringLen (ctx, out_str ? out_str : "", out_len);
-      err_val = JS_NewStringLen (ctx, err_str ? err_str : "", err_len);
+      if (self->binary)
+      {
+        out_val = (out_bytes != NULL)
+            ? gum_quick_bytes_to_js (ctx, out_bytes)
+            : JS_NewArrayBufferCopy (ctx, NULL, 0);
+        err_val = (err_bytes != NULL)
+            ? gum_quick_bytes_to_js (ctx, err_bytes)
+            : JS_NewArrayBufferCopy (ctx, NULL, 0);
+      }
+      else
+      {
+        out_val = JS_NewStringLen (ctx, out_str ? out_str : "", out_len);
+        err_val = JS_NewStringLen (ctx, err_str ? err_str : "", err_len);
+      }
       built = !JS_IsException (out_val) && !JS_IsException (err_val) &&
           JS_DefinePropertyValueStr (ctx, obj, "status",
               JS_NewInt32 (ctx, subprocess_exit_code (G_SUBPROCESS (source))),
