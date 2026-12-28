@@ -1702,6 +1702,123 @@ static void test_hardening_regressions(void) {
     g_assert_cmpint(g_variant_get_int32(non_esm), ==, 7);
     g_variant_unref(non_esm);
 
+    /* QuickJS compile-probe ESM detection regressions:
+     * 1) Top-level await inside template interpolation (missed by naive lexers)
+     * 2) Single-expression async arrow & `let await` stay global scripts
+     * 3) UTF-8 BOM + export compiles as module; `.mjs` stays module-scoped
+     * 4) Cross-exec `const` redeclaration stays global and fails cleanly
+     * 5) When both global and module fail, the more specific error wins */
+    g_assert_true(gum_quick_vm_exec(rev_vm,
+        "globalThis.tplTla = `val=${await Promise.resolve(42)}`;",
+        "tpl_tla.js", &err));
+    g_assert_no_error(err);
+    gum_quick_vm_run(rev_vm, TRUE);
+    GVariant *tpl_tla = gum_quick_vm_get_global(rev_vm, "tplTla", &err);
+    g_assert_no_error(err);
+    g_assert_cmpstr(g_variant_get_string(tpl_tla, NULL), ==, "val=42");
+    g_variant_unref(tpl_tla);
+
+    g_assert_true(gum_quick_vm_exec(rev_vm,
+        "const asyncArrow = async () => await Promise.resolve(7);\n"
+        "var arrowStaysGlobal = 123;",
+        "arrow_global.js", &err));
+    g_assert_no_error(err);
+    GVariant *arrow_g = gum_quick_vm_get_global(rev_vm, "arrowStaysGlobal", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(g_variant_get_int32(arrow_g), ==, 123);
+    g_variant_unref(arrow_g);
+
+    g_assert_true(gum_quick_vm_exec(rev_vm,
+        "let await = 9; var letAwaitGlobal = await;",
+        "let_await.js", &err));
+    g_assert_no_error(err);
+    GVariant *await_g = gum_quick_vm_get_global(rev_vm, "letAwaitGlobal", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(g_variant_get_int32(await_g), ==, 9);
+    g_variant_unref(await_g);
+
+    g_assert_true(gum_quick_vm_exec(rev_vm,
+        "\xEF\xBB\xBF" "export const bomVal = 55; globalThis.bomOut = bomVal;",
+        "bom_mod.js", &err));
+    g_assert_no_error(err);
+    GVariant *bom_v = gum_quick_vm_get_global(rev_vm, "bomOut", &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(g_variant_get_int32(bom_v), ==, 55);
+    g_variant_unref(bom_v);
+
+    g_assert_true(gum_quick_vm_exec(rev_vm,
+        "var mjsPrivate = 1;",
+        "scoped.mjs", &err));
+    g_assert_no_error(err);
+    GVariant *has_mjs = gum_quick_vm_eval(rev_vm, "'mjsPrivate' in globalThis", "chk.js", &err);
+    g_assert_no_error(err);
+    g_assert_false(g_variant_get_boolean(has_mjs));
+    g_variant_unref(has_mjs);
+
+    g_assert_true(gum_quick_vm_exec(rev_vm, "const dupConst = 1;", "dup1.js", &err));
+    g_assert_no_error(err);
+    g_assert_false(gum_quick_vm_exec(rev_vm, "const dupConst = 2;", "dup2.js", &err));
+    g_assert_nonnull(err);
+    g_assert_nonnull(strstr(err->message, "redeclaration"));
+    g_clear_error(&err);
+
+    g_assert_false(gum_quick_vm_exec(rev_vm,
+        "let await = 1;\nconst broken = (",
+        "err_global.js", &err));
+    g_assert_nonnull(err);
+    g_assert_nonnull(strstr(err->message, "err_global.js:2:"));
+    g_clear_error(&err);
+
+    g_assert_false(gum_quick_vm_exec(rev_vm,
+        "let await = 1; const broken = (",
+        "err_global_1line.js", &err));
+    g_assert_nonnull(err);
+    g_assert_null(strstr(err->message, "reserved identifier"));
+    g_clear_error(&err);
+
+    g_assert_false(gum_quick_vm_exec(rev_vm,
+        "export const broken = (",
+        "err_mod.js", &err));
+    g_assert_nonnull(err);
+    g_assert_null(strstr(err->message, "unsupported keyword: export"));
+    g_clear_error(&err);
+
+    g_assert_false(gum_quick_vm_exec(rev_vm,
+        "import { a } from ;",
+        "err_imp_1line.js", &err));
+    g_assert_nonnull(err);
+    g_assert_null(strstr(err->message, "Unexpected token '{'"));
+    g_clear_error(&err);
+
+    g_assert_false(gum_quick_vm_exec(rev_vm,
+        "await foo(",
+        "err_await_1line.js", &err));
+    g_assert_nonnull(err);
+    g_assert_null(strstr(err->message, "expecting ';'"));
+    g_clear_error(&err);
+
+    g_assert_false(gum_quick_vm_exec(rev_vm,
+        "import.meta.foo(",
+        "err_meta_1line.js", &err));
+    g_assert_nonnull(err);
+    g_assert_null(strstr(err->message, "import.meta only valid in module code"));
+    g_clear_error(&err);
+
+    g_assert_true(gum_quick_vm_exec(rev_vm,
+        "globalThis.emptyFnameUrl = import.meta.url;",
+        "", &err));
+    g_assert_no_error(err);
+    GVariant *empty_url = gum_quick_vm_get_global(rev_vm, "emptyFnameUrl", &err);
+    g_assert_cmpstr(g_variant_get_string(empty_url, NULL), ==, "<eval>");
+    g_variant_unref(empty_url);
+
+    g_assert_false(gum_quick_vm_exec(rev_vm,
+        "import { x } from './definitely_missing_mod_xyz.js';",
+        "err_missing.js", &err));
+    g_assert_nonnull(err);
+    g_assert_nonnull(strstr(err->message, "definitely_missing_mod_xyz.js"));
+    g_clear_error(&err);
+
     g_assert_true(gum_quick_vm_exec(rev_vm,
         "globalThis.evalMetaUrl = import.meta.url; globalThis.evalMetaDir = import.meta.dirname;",
         NULL, &err));

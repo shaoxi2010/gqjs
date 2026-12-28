@@ -1489,10 +1489,12 @@ _gum_quick_array_buffer_free (JSRuntime * rt,
                               void * ptr)
 {
   (void) rt;
-  /* Guard against quickjs-ng calling free_func twice after JS_DetachArrayBuffer */
+  (void) opaque;
+  /* Guard against quickjs-ng calling free_func twice after JS_DetachArrayBuffer
+   * and against transfer() resetting opaque to NULL while keeping ptr. */
   if (ptr == NULL)
     return;
-  g_free (opaque);
+  g_free (ptr);
 }
 
 JSValue

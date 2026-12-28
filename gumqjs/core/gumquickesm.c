@@ -18,7 +18,6 @@
 #define GUM_QUICKJS_BYTECODE_MAGIC 19
 #define GUM_QUICK_RUNTIME_PREFIX "/gumqjs/runtime"
 #define GUM_QUICK_RUNTIME_ENTRYPOINT "entrypoint.js"
-#define GUM_QUICK_MAX_TEMPLATE_DEPTH 64
 
 static GResource * gum_quick_get_runtime_resource (void);
 static char * gum_normalize_module_name (JSContext * ctx,
@@ -188,466 +187,298 @@ gum_es_program_load_runtime (GumESProgram * self,
 }
 
 static gboolean
-gum_quick_is_ident_char (gchar ch)
+gum_quick_get_prop_int64 (JSContext * ctx,
+                          JSValueConst obj,
+                          const gchar * prop,
+                          gint64 * out_val)
 {
-  return g_ascii_isalnum (ch) || ch == '_' || ch == '$';
+  JSValue v = JS_GetPropertyStr (ctx, obj, prop);
+  gboolean ok = FALSE;
+
+  if (JS_IsException (v))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return FALSE;
+  }
+  if (JS_IsNumber (v) && JS_ToInt64 (ctx, out_val, v) == 0)
+    ok = TRUE;
+  else if (JS_HasException (ctx))
+    JS_FreeValue (ctx, JS_GetException (ctx));
+
+  JS_FreeValue (ctx, v);
+  return ok;
 }
 
 static gboolean
-gum_quick_word_allows_regex (const gchar * start,
-                             gsize len)
+gum_quick_is_syntax_error (JSContext * ctx,
+                           JSValueConst exc)
 {
-  static const struct
+  JSValue name_val;
+  const char * name;
+  gboolean is_syntax = FALSE;
+
+  if (!JS_IsObject (exc))
+    return FALSE;
+
+  name_val = JS_GetPropertyStr (ctx, exc, "name");
+  if (JS_IsException (name_val))
   {
-    const gchar * word;
-    gsize len;
-  } k_words[] = {
-    { "return", 6 }, { "throw", 5 }, { "case", 4 }, { "typeof", 6 },
-    { "void", 4 }, { "delete", 6 }, { "in", 2 }, { "instanceof", 10 },
-    { "new", 3 }, { "of", 2 }, { "await", 5 }, { "yield", 5 },
-    { "else", 4 }, { "do", 2 },
-  };
-  for (guint i = 0; i < G_N_ELEMENTS (k_words); i++)
-  {
-    if (k_words[i].len == len && memcmp (start, k_words[i].word, len) == 0)
-      return TRUE;
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return FALSE;
   }
-  return FALSE;
+  if (JS_IsString (name_val))
+  {
+    name = JS_ToCString (ctx, name_val);
+    if (name != NULL)
+    {
+      is_syntax = (strcmp (name, "SyntaxError") == 0);
+      JS_FreeCString (ctx, name);
+    }
+    else if (JS_HasException (ctx))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+  }
+  JS_FreeValue (ctx, name_val);
+
+  return is_syntax;
 }
 
 static gboolean
-gum_quick_word_is_decl_kw (const gchar * start,
-                           gsize len)
+gum_quick_get_parse_error_pos (JSContext * ctx,
+                               JSValueConst exc,
+                               const gchar * filename,
+                               guint64 * out_line,
+                               guint64 * out_col)
 {
-  return (len == 3 && memcmp (start, "var", 3) == 0) ||
-      (len == 3 && memcmp (start, "let", 3) == 0) ||
-      (len == 5 && memcmp (start, "const", 5) == 0) ||
-      (len == 8 && memcmp (start, "function", 8) == 0) ||
-      (len == 5 && memcmp (start, "class", 5) == 0);
-}
+  JSValue file_val;
+  JSValue stack_val;
+  const char * stack;
+  const char * p;
+  gsize fname_len;
+  gchar * end = NULL;
+  guint64 line, col;
+  gboolean found = FALSE;
 
-static const gchar *
-gum_quick_skip_ws_and_comments (const gchar * p,
-                                gboolean allow_newline)
-{
-  while (*p != '\0')
+  if (!JS_IsObject (exc))
+    return FALSE;
+
+  /* Live VMs install Error.prepareStackTrace, which stamps fileName/line/column. */
+  file_val = JS_GetPropertyStr (ctx, exc, "fileName");
+  if (JS_IsException (file_val))
   {
-    if (*p == ' ' || *p == '\t' || *p == '\r' || (allow_newline && *p == '\n'))
-    {
-      p++;
-    }
-    else if (p[0] == '/' && p[1] == '/')
-    {
-      p += 2;
-      while (*p != '\0' && *p != '\n')
-        p++;
-    }
-    else if (p[0] == '/' && p[1] == '*')
-    {
-      p += 2;
-      while (*p != '\0' && !(p[0] == '*' && p[1] == '/'))
-        p++;
-      if (*p != '\0')
-        p += 2;
-    }
-    else
-    {
-      break;
-    }
+    JS_FreeValue (ctx, JS_GetException (ctx));
   }
-  return p;
-}
-
-static const gchar *
-gum_quick_skip_regex_literal (const gchar * p)
-{
-  gboolean in_class = FALSE;
-
-  p++; /* skip opening '/' */
-  while (*p != '\0' && *p != '\n' && *p != '\r')
+  else if (JS_IsString (file_val))
   {
-    if (*p == '\\' && p[1] != '\0')
-    {
-      p += 2;
-      continue;
-    }
-    if (*p == '[')
-      in_class = TRUE;
-    else if (*p == ']' && in_class)
-      in_class = FALSE;
-    else if (*p == '/' && !in_class)
-    {
-      p++;
-      while (g_ascii_isalpha (*p))
-        p++;
-      return p;
-    }
-    p++;
-  }
-  return p;
-}
+    const char * err_file = JS_ToCString (ctx, file_val);
+    gboolean same_file = (err_file != NULL && strcmp (err_file, filename) == 0);
+    if (err_file != NULL)
+      JS_FreeCString (ctx, err_file);
+    else if (JS_HasException (ctx))
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    JS_FreeValue (ctx, file_val);
 
-static const gchar *
-gum_quick_skip_template_literal (const gchar * p,
-                                 guint nesting)
-{
-  p++; /* skip opening '`' */
-  if (nesting >= GUM_QUICK_MAX_TEMPLATE_DEPTH)
-  {
-    while (*p != '\0')
-      p++;
-    return p;
-  }
+    if (!same_file)
+      return FALSE;
 
-  while (*p != '\0')
-  {
-    if (*p == '\\' && p[1] != '\0')
     {
-      p += 2;
-      continue;
-    }
-    if (*p == '`')
-      return p + 1;
-    if (*p == '$' && p[1] == '{')
-    {
-      gint depth = 1;
-      gboolean allow_regex = TRUE;
-
-      p += 2;
-      while (*p != '\0' && depth > 0)
+      gint64 l = 0, c = 0;
+      if (gum_quick_get_prop_int64 (ctx, exc, "lineNumber", &l) && l > 0)
       {
-        gchar c = *p;
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
-        {
-          p++;
-        }
-        else if (c == '/' && p[1] == '/')
-        {
-          p += 2;
-          while (*p != '\0' && *p != '\n')
-            p++;
-        }
-        else if (c == '/' && p[1] == '*')
-        {
-          p += 2;
-          while (*p != '\0' && !(p[0] == '*' && p[1] == '/'))
-            p++;
-          if (*p != '\0')
-            p += 2;
-        }
-        else if (c == '/' && allow_regex)
-        {
-          p = gum_quick_skip_regex_literal (p);
-          allow_regex = FALSE;
-        }
-        else if (c == '\'' || c == '"')
-        {
-          gchar q = *p++;
-          while (*p != '\0' && *p != q)
-            p += (*p == '\\' && p[1] != '\0') ? 2 : 1;
-          if (*p == q)
-            p++;
-          allow_regex = FALSE;
-        }
-        else if (c == '`')
-        {
-          p = gum_quick_skip_template_literal (p, nesting + 1);
-          allow_regex = FALSE;
-        }
-        else if (g_ascii_isalpha (c) || c == '_' || c == '$')
-        {
-          const gchar * wstart = p;
-          p++;
-          while (gum_quick_is_ident_char (*p))
-            p++;
-          allow_regex = gum_quick_word_allows_regex (wstart,
-              (gsize) (p - wstart));
-        }
-        else if (g_ascii_isdigit (c))
-        {
-          p++;
-          while (g_ascii_isalnum (*p) || *p == '.' || *p == '_')
-            p++;
-          allow_regex = FALSE;
-        }
-        else
-        {
-          if (c == '{')
-            depth++;
-          else if (c == '}')
-            depth--;
-          allow_regex = (c != ')' && c != ']');
-          p++;
-        }
+        gum_quick_get_prop_int64 (ctx, exc, "columnNumber", &c);
+        *out_line = (guint64) l;
+        *out_col = (c > 0) ? (guint64) c : 0;
+        return TRUE;
       }
-      continue;
     }
-    p++;
+    return FALSE;
   }
-  return p;
+  else
+  {
+    JS_FreeValue (ctx, file_val);
+  }
+
+  /* Bare contexts (e.g. AOT compile) emit "    at <filename>:<line>:<col>\n". */
+  stack_val = JS_GetPropertyStr (ctx, exc, "stack");
+  if (JS_IsException (stack_val))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return FALSE;
+  }
+  if (!JS_IsString (stack_val))
+  {
+    JS_FreeValue (ctx, stack_val);
+    return FALSE;
+  }
+
+  stack = JS_ToCString (ctx, stack_val);
+  if (stack == NULL)
+  {
+    if (JS_HasException (ctx))
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    JS_FreeValue (ctx, stack_val);
+    return FALSE;
+  }
+
+  p = stack;
+  while (*p == ' ' || *p == '\t')
+    p++;
+  fname_len = strlen (filename);
+  if (g_str_has_prefix (p, "at ") &&
+      strncmp (p + 3, filename, fname_len) == 0 &&
+      p[3 + fname_len] == ':')
+  {
+    const gchar * num = p + 3 + fname_len + 1;
+    line = g_ascii_strtoull (num, &end, 10);
+    if (end > num && *end == ':')
+    {
+      const gchar * col_start = end + 1;
+      col = g_ascii_strtoull (col_start, &end, 10);
+      if (end > col_start && (*end == '\n' || *end == '\0'))
+      {
+        *out_line = line;
+        *out_col = col;
+        found = TRUE;
+      }
+    }
+  }
+
+  JS_FreeCString (ctx, stack);
+  JS_FreeValue (ctx, stack_val);
+  return found;
 }
 
-gboolean
-_gum_quick_source_is_module (const gchar * source,
-                             const gchar * filename)
+static gchar *
+gum_quick_dup_exc_message (JSContext * ctx,
+                           JSValueConst exc)
 {
-  const gchar * p = source;
-  gboolean stmt_start = TRUE;
-  gboolean allow_regex = TRUE;
-  gboolean after_dot = FALSE;
-  gboolean after_decl_kw = FALSE;
-  gboolean in_arrow_expr = FALSE;
-  gboolean arrow_seen_body = FALSE;
-  gint arrow_paren_depth = 0;
-  gint brace_depth = 0;
-  gint paren_depth = 0;
+  JSValue msg_val;
+  gchar * copy = NULL;
 
-  if (filename != NULL && g_str_has_suffix (filename, ".mjs"))
+  if (!JS_IsObject (exc))
+    return NULL;
+
+  msg_val = JS_GetPropertyStr (ctx, exc, "message");
+  if (JS_IsException (msg_val))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return NULL;
+  }
+  if (JS_IsString (msg_val))
+  {
+    const char * s = JS_ToCString (ctx, msg_val);
+    if (s != NULL)
+    {
+      copy = g_strdup (s);
+      JS_FreeCString (ctx, s);
+    }
+    else if (JS_HasException (ctx))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+  }
+  JS_FreeValue (ctx, msg_val);
+
+  return copy;
+}
+
+static gboolean
+gum_quick_prefer_module_exception (JSContext * ctx,
+                                   JSValueConst global_exc,
+                                   JSValueConst module_exc,
+                                   const gchar * filename)
+{
+  guint64 g_line = 0, g_col = 0;
+  guint64 m_line = 0, m_col = 0;
+
+  /* Non-SyntaxError or error outside @filename means ESM parsing succeeded
+   * and failure occurred later while loading/resolving imported modules. */
+  if (!gum_quick_is_syntax_error (ctx, module_exc) ||
+      !gum_quick_get_parse_error_pos (ctx, module_exc, filename, &m_line, &m_col))
     return TRUE;
 
-  /* Skip optional UTF-8 BOM. */
-  if ((guint8) p[0] == 0xEF && (guint8) p[1] == 0xBB && (guint8) p[2] == 0xBF)
-    p += 3;
+  if (!gum_quick_get_parse_error_pos (ctx, global_exc, filename, &g_line, &g_col))
+    return FALSE;
 
-  if (p[0] == '#' && p[1] == '!')
+  if (m_line != g_line)
+    return m_line > g_line;
+  if (m_col != g_col)
+    return m_col > g_col;
+
+  /* QuickJS js_parse_error() leaves col_num at 1 on many single-line errors:
+   * differing messages at the same position mean global choked on ESM syntax,
+   * unless module rejected `await` as a reserved identifier. */
   {
-    p += 2;
-    while (*p != '\0' && *p != '\n' && *p != '\r')
-      p++;
+    gchar * g_msg = gum_quick_dup_exc_message (ctx, global_exc);
+    gchar * m_msg = gum_quick_dup_exc_message (ctx, module_exc);
+    gboolean prefer_mod = (g_msg != NULL && m_msg != NULL &&
+        strcmp (g_msg, m_msg) != 0 &&
+        strstr (m_msg, "reserved identifier") == NULL);
+    g_free (g_msg);
+    g_free (m_msg);
+    return prefer_mod;
+  }
+}
+
+JSValue
+_gum_quick_compile_source (JSContext * ctx,
+                           const gchar * source,
+                           gsize source_len,
+                           const gchar * filename,
+                           gboolean * out_is_module)
+{
+  const gchar * fname = (filename != NULL && filename[0] != '\0')
+      ? filename
+      : "<eval>";
+  gboolean force_module = g_str_has_suffix (fname, ".mjs");
+  JSValue compiled;
+  JSValue global_exc;
+  JSValue module_exc;
+
+  if (force_module)
+  {
+    compiled = JS_Eval (ctx, source, source_len, fname,
+        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (!JS_IsException (compiled) && out_is_module != NULL)
+      *out_is_module = TRUE;
+    return compiled;
   }
 
-  while (*p != '\0')
+  /* Compile with QuickJS's own parser: strict global first so plain scripts
+   * keep global bindings, retrying as ES Module only on compile failure. */
+  compiled = JS_Eval (ctx, source, source_len, fname,
+      JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
+  if (!JS_IsException (compiled))
   {
-    gchar ch = *p;
-
-    if (ch == ' ' || ch == '\t' || ch == '\r')
-    {
-      p++;
-      continue;
-    }
-    if (ch == '\n')
-    {
-      p++;
-      if (brace_depth == 0)
-      {
-        stmt_start = TRUE;
-        if (in_arrow_expr && arrow_seen_body && paren_depth <= arrow_paren_depth)
-          in_arrow_expr = FALSE;
-      }
-      continue;
-    }
-    if (ch == ';')
-    {
-      p++;
-      if (brace_depth == 0)
-      {
-        stmt_start = TRUE;
-        in_arrow_expr = FALSE;
-      }
-      allow_regex = TRUE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      continue;
-    }
-    if (ch == '/' && p[1] == '/')
-    {
-      p += 2;
-      while (*p != '\0' && *p != '\n')
-        p++;
-      continue;
-    }
-    if (ch == '/' && p[1] == '*')
-    {
-      p += 2;
-      while (*p != '\0' && !(p[0] == '*' && p[1] == '/'))
-        p++;
-      if (*p != '\0')
-        p += 2;
-      continue;
-    }
-    if (ch == '/' && allow_regex)
-    {
-      p = gum_quick_skip_regex_literal (p);
-      stmt_start = FALSE;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      if (in_arrow_expr)
-        arrow_seen_body = TRUE;
-      continue;
-    }
-    if (ch == '\'' || ch == '"')
-    {
-      gchar quote = ch;
-      p++;
-      while (*p != '\0' && *p != quote)
-      {
-        if (*p == '\\' && p[1] != '\0')
-          p += 2;
-        else
-          p++;
-      }
-      if (*p == quote)
-        p++;
-      stmt_start = FALSE;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      if (in_arrow_expr)
-        arrow_seen_body = TRUE;
-      continue;
-    }
-    if (ch == '`')
-    {
-      p = gum_quick_skip_template_literal (p, 0);
-      stmt_start = FALSE;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      if (in_arrow_expr)
-        arrow_seen_body = TRUE;
-      continue;
-    }
-    if (ch == '{')
-    {
-      brace_depth++;
-      stmt_start = FALSE;
-      allow_regex = TRUE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      p++;
-      continue;
-    }
-    if (ch == '}')
-    {
-      if (brace_depth > 0)
-        brace_depth--;
-      stmt_start = (brace_depth == 0);
-      allow_regex = TRUE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      p++;
-      continue;
-    }
-    if (ch == '=' && p[1] == '>')
-    {
-      p += 2;
-      if (brace_depth == 0)
-      {
-        const gchar * q = gum_quick_skip_ws_and_comments (p, TRUE);
-        if (*q != '{')
-        {
-          in_arrow_expr = TRUE;
-          arrow_seen_body = FALSE;
-          arrow_paren_depth = paren_depth;
-        }
-      }
-      stmt_start = FALSE;
-      allow_regex = TRUE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      continue;
-    }
-
-    if (g_ascii_isalpha (ch) || ch == '_' || ch == '$')
-    {
-      const gchar * word_start = p;
-      gsize wlen;
-
-      p++;
-      while (gum_quick_is_ident_char (*p))
-        p++;
-      wlen = (gsize) (p - word_start);
-
-      if (!after_dot)
-      {
-        if (wlen == 6 && memcmp (word_start, "export", 6) == 0 &&
-            brace_depth == 0 && stmt_start)
-        {
-          const gchar * q = gum_quick_skip_ws_and_comments (p, TRUE);
-          if (*q != '(' && *q != ':' && *q != '=' && *q != '.')
-            return TRUE;
-        }
-        else if (wlen == 6 && memcmp (word_start, "import", 6) == 0)
-        {
-          const gchar * q = gum_quick_skip_ws_and_comments (p, TRUE);
-          if (*q == '.')
-          {
-            const gchar * m = gum_quick_skip_ws_and_comments (q + 1, TRUE);
-            if (g_str_has_prefix (m, "meta") && !gum_quick_is_ident_char (m[4]))
-              return TRUE;
-          }
-          else if (brace_depth == 0 && stmt_start &&
-              *q != '(' && *q != ':' && *q != '=')
-          {
-            return TRUE;
-          }
-        }
-        else if (wlen == 5 && memcmp (word_start, "await", 5) == 0 &&
-            brace_depth == 0 && !after_decl_kw && !in_arrow_expr)
-        {
-          const gchar * q = gum_quick_skip_ws_and_comments (p, TRUE);
-          gchar nc = *q;
-          /* UnaryExpression after `await` cannot begin with these delimiters. */
-          if (nc != '\0' && nc != ';' && nc != ',' && nc != ')' &&
-              nc != ']' && nc != '}' && nc != ':' && nc != '=' && nc != '.')
-          {
-            return TRUE;
-          }
-        }
-      }
-
-      if (in_arrow_expr && !(wlen == 5 && memcmp (word_start, "await", 5) == 0))
-        arrow_seen_body = TRUE;
-
-      allow_regex = gum_quick_word_allows_regex (word_start, wlen);
-      after_decl_kw = !after_dot && gum_quick_word_is_decl_kw (word_start, wlen);
-      after_dot = FALSE;
-      stmt_start = FALSE;
-      continue;
-    }
-
-    if (g_ascii_isdigit (ch))
-    {
-      p++;
-      while (g_ascii_isalnum (*p) || *p == '.' || *p == '_')
-        p++;
-      allow_regex = FALSE;
-      after_dot = FALSE;
-      after_decl_kw = FALSE;
-      stmt_start = FALSE;
-      if (in_arrow_expr)
-        arrow_seen_body = TRUE;
-      continue;
-    }
-
-    if (ch == '(')
-    {
-      paren_depth++;
-    }
-    else if (ch == ')')
-    {
-      if (paren_depth > 0)
-        paren_depth--;
-      if (in_arrow_expr && paren_depth < arrow_paren_depth)
-        in_arrow_expr = FALSE;
-      else if (in_arrow_expr)
-        arrow_seen_body = TRUE;
-    }
-    else if (ch == ',' && brace_depth == 0 && in_arrow_expr &&
-        paren_depth <= arrow_paren_depth)
-    {
-      in_arrow_expr = FALSE;
-    }
-
-    allow_regex = (ch != ')' && ch != ']');
-    after_dot = (ch == '.');
-    after_decl_kw = FALSE;
-    stmt_start = FALSE;
-    p++;
+    if (out_is_module != NULL)
+      *out_is_module = FALSE;
+    return compiled;
   }
 
-  return FALSE;
+  global_exc = JS_GetException (ctx);
+  if (!gum_quick_is_syntax_error (ctx, global_exc))
+    return JS_Throw (ctx, global_exc);
+
+  compiled = JS_Eval (ctx, source, source_len, fname,
+      JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
+  if (!JS_IsException (compiled))
+  {
+    JS_FreeValue (ctx, global_exc);
+    if (out_is_module != NULL)
+      *out_is_module = TRUE;
+    return compiled;
+  }
+
+  module_exc = JS_GetException (ctx);
+  if (gum_quick_prefer_module_exception (ctx, global_exc, module_exc, fname))
+  {
+    JS_FreeValue (ctx, global_exc);
+    return JS_Throw (ctx, module_exc);
+  }
+
+  JS_FreeValue (ctx, module_exc);
+  return JS_Throw (ctx, global_exc);
 }
 
 static char *
@@ -678,8 +509,6 @@ gum_es_compile_bytecode (const gchar * name,
   JSRuntime * rt;
   JSContext * ctx;
   gchar * filename;
-  gboolean is_mod;
-  int eval_flags;
   JSValue val;
   GBytes * bytes = NULL;
 
@@ -692,36 +521,23 @@ gum_es_compile_bytecode (const gchar * name,
   else
     filename = g_strconcat (name, ".js", NULL);
 
-  is_mod = _gum_quick_source_is_module (source, filename);
-  if (is_mod)
-  {
-    /* Single-file ESM compilation: record raw specifiers; load deps at runtime. */
-    JS_SetModuleLoaderFunc (rt, gum_compile_stub_normalize,
-        gum_compile_stub_load, NULL);
-    eval_flags = JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT |
-        JS_EVAL_FLAG_COMPILE_ONLY;
-  }
-  else
-  {
-    eval_flags = JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT |
-        JS_EVAL_FLAG_COMPILE_ONLY;
-  }
+  /* Single-file ESM compilation: record raw specifiers; load deps at runtime. */
+  JS_SetModuleLoaderFunc (rt, gum_compile_stub_normalize,
+      gum_compile_stub_load, NULL);
 
-  val = JS_Eval (ctx, source, strlen (source), filename, eval_flags);
-  g_free (filename);
+  val = _gum_quick_compile_source (ctx, source, strlen (source), filename, NULL);
 
   if (JS_IsException (val))
   {
     JSValue exc = JS_GetException (ctx);
     const char * msg = JS_ToCString (ctx, exc);
-    JSValue line_val = JS_GetPropertyStr (ctx, exc, "lineNumber");
-    uint32_t line = 0;
+    guint64 line = 0, col = 0;
 
-    JS_ToUint32 (ctx, &line, line_val);
+    gum_quick_get_parse_error_pos (ctx, exc, filename, &line, &col);
     g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
-        "Script(line %u): %s", line, msg != NULL ? msg : "syntax error");
+        "Script(line %" G_GUINT64_FORMAT "): %s",
+        line, msg != NULL ? msg : "syntax error");
 
-    JS_FreeValue (ctx, line_val);
     if (msg != NULL)
       JS_FreeCString (ctx, msg);
     JS_FreeValue (ctx, exc);
@@ -746,6 +562,7 @@ gum_es_compile_bytecode (const gchar * name,
     JS_FreeValue (ctx, val);
   }
 
+  g_free (filename);
   JS_FreeContext (ctx);
   JS_FreeRuntime (rt);
 
@@ -795,12 +612,9 @@ gum_load_module (JSContext * ctx,
 
     if (!g_file_get_contents (module_name, &contents, &size, &err))
     {
-      JSValue js_err = JS_NewError (ctx);
-      JS_SetPropertyStr (ctx, js_err, "message",
-          JS_NewString (ctx,
-              err != NULL ? err->message : "failed to read module"));
+      JS_ThrowPlainError (ctx, "%s",
+          err != NULL ? err->message : "failed to read module");
       g_clear_error (&err);
-      JS_Throw (ctx, js_err);
       return NULL;
     }
 
@@ -815,15 +629,8 @@ gum_load_module (JSContext * ctx,
     return mod;
   }
 
-  {
-    gchar * message = g_strdup_printf ("could not load module '%s'",
-        module_name);
-    JSValue error = JS_NewError (ctx);
-    JS_SetPropertyStr (ctx, error, "message", JS_NewString (ctx, message));
-    g_free (message);
-    JS_Throw (ctx, error);
-    return NULL;
-  }
+  JS_ThrowPlainError (ctx, "could not load module '%s'", module_name);
+  return NULL;
 }
 
 void
@@ -837,7 +644,10 @@ _gum_quick_populate_import_meta (JSContext * ctx,
 
   meta = JS_GetImportMeta (ctx, mod);
   if (JS_IsException (meta))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
     return;
+  }
 
   if (name == NULL || name[0] == '\0' || name[0] == '<')
   {
@@ -863,13 +673,15 @@ _gum_quick_populate_import_meta (JSContext * ctx,
 
   {
     JSValue url_val = JS_NewString (ctx, url);
-    if (!JS_IsException (url_val))
-      JS_DefinePropertyValueStr (ctx, meta, "url", url_val, JS_PROP_C_W_E);
+    if (JS_IsException (url_val) ||
+        JS_DefinePropertyValueStr (ctx, meta, "url", url_val, JS_PROP_C_W_E) < 0)
+      JS_FreeValue (ctx, JS_GetException (ctx));
   }
   {
     JSValue dir_val = JS_NewString (ctx, dir);
-    if (!JS_IsException (dir_val))
-      JS_DefinePropertyValueStr (ctx, meta, "dirname", dir_val, JS_PROP_C_W_E);
+    if (JS_IsException (dir_val) ||
+        JS_DefinePropertyValueStr (ctx, meta, "dirname", dir_val, JS_PROP_C_W_E) < 0)
+      JS_FreeValue (ctx, JS_GetException (ctx));
   }
   g_free (dir);
   g_free (url);
@@ -918,18 +730,24 @@ gchar *
 _gum_quick_canonicalize_path (const gchar * path,
                               gboolean require_existing)
 {
-  char * resolved;
-
   if (path == NULL || path[0] == '\0')
     return NULL;
 
-  resolved = realpath (path, NULL);
-  if (resolved != NULL)
+#ifdef G_OS_UNIX
   {
-    gchar * copy = g_strdup (resolved);
-    free (resolved);
-    return copy;
+    char * resolved = realpath (path, NULL);
+    if (resolved != NULL)
+    {
+      gchar * copy = g_strdup (resolved);
+      free (resolved);
+      return copy;
+    }
   }
+#else
+  if (require_existing && !g_file_test (path, G_FILE_TEST_EXISTS))
+    return NULL;
+  return g_canonicalize_filename (path, NULL);
+#endif
 
   return require_existing ? NULL : g_canonicalize_filename (path, NULL);
 }

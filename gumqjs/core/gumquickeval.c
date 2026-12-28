@@ -376,7 +376,9 @@ gum_quick_vm_do_eval (GumQuickVm * self,
   GumQuickCore * core;
   GumQuickScope scope;
   JSContext * ctx;
-  const gchar * fname = (op->filename != NULL) ? op->filename : "<eval>";
+  const gchar * fname = (op->filename != NULL && op->filename[0] != '\0')
+      ? op->filename
+      : "<eval>";
   const gchar * src;
   gsize len;
 
@@ -395,30 +397,42 @@ gum_quick_vm_do_eval (GumQuickVm * self,
   src = op->source;
   len = strlen (src);
 
-  if (!op->want_result && _gum_quick_source_is_module (src, op->filename))
   {
-    JSValue compiled = JS_Eval (ctx, src, len, fname,
-        JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT | JS_EVAL_FLAG_COMPILE_ONLY);
-    if (JS_IsException (compiled))
+    JSValue res;
+
+    if (!op->want_result)
     {
-      JSValue exc = JS_GetException (ctx);
-      _gum_quick_set_error_from_exception (ctx, exc, &op->error);
-      JS_FreeValue (ctx, exc);
-      op->ok = FALSE;
+      gboolean is_mod = FALSE;
+      JSValue compiled = _gum_quick_compile_source (ctx, src, len, fname,
+          &is_mod);
+      if (JS_IsException (compiled))
+      {
+        JSValue exc = JS_GetException (ctx);
+        _gum_quick_set_error_from_exception (ctx, exc, &op->error);
+        JS_FreeValue (ctx, exc);
+        op->ok = FALSE;
+        _gum_quick_scope_leave (&scope);
+        return;
+      }
+
+      if (is_mod)
+      {
+        _gum_quick_populate_import_meta (ctx, JS_VALUE_GET_PTR (compiled),
+            fname);
+        op->ok = gum_quick_check_module_eval_result (core, ctx,
+            JS_EvalFunction (ctx, compiled), &op->error);
+        _gum_quick_scope_leave (&scope);
+        return;
+      }
+
+      res = JS_EvalFunction (ctx, compiled);
     }
     else
     {
-      JSModuleDef * mod = JS_VALUE_GET_PTR (compiled);
-      _gum_quick_populate_import_meta (ctx, mod, fname);
-
-      JSValue res = JS_EvalFunction (ctx, compiled);
-      op->ok = gum_quick_check_module_eval_result (core, ctx, res, &op->error);
+      res = JS_Eval (ctx, src, len, fname,
+          JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
     }
-  }
-  else
-  {
-    JSValue res = JS_Eval (ctx, src, len, fname,
-        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+
     if (JS_IsException (res))
     {
       JSValue exc = JS_GetException (ctx);

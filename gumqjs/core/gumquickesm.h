@@ -41,8 +41,9 @@ G_GNUC_INTERNAL void gum_es_program_free (GumESProgram * program);
 G_GNUC_INTERNAL GBytes * gum_es_compile_bytecode (const gchar * name,
     const gchar * source, GError ** error);
 
-G_GNUC_INTERNAL gboolean _gum_quick_source_is_module (const gchar * source,
-    const gchar * filename);
+G_GNUC_INTERNAL JSValue _gum_quick_compile_source (JSContext * ctx,
+    const gchar * source, gsize source_len, const gchar * filename,
+    gboolean * out_is_module);
 G_GNUC_INTERNAL void _gum_quick_populate_import_meta (JSContext * ctx,
     JSModuleDef * mod, const gchar * name);
 
