@@ -9,9 +9,8 @@
 
 #include "gumquickvalue.h"
 
-#include <dlfcn.h>
+#include <gmodule.h>
 #include <stdarg.h>
-#include <stdlib.h>
 #include <string.h>
 
 static void gum_quick_host_entry_finalize (JSRuntime * rt, JSValue val);
@@ -1391,7 +1390,7 @@ gum_quick_get_ext_suffix (void)
 typedef struct
 {
   gchar * realpath;
-  void * dl_handle;
+  GModule * module;
   const GumQuickModuleDef * def;
 } GumCachedNativeModule;
 
@@ -1412,7 +1411,6 @@ _gum_quick_native_reg_free (gpointer data)
 }
 
 static GMutex g_native_modules_mutex;
-static GMutex g_dl_mutex;
 static GHashTable * g_native_modules = NULL;
 
 static gchar *
@@ -1665,8 +1663,8 @@ gum_quick_open_native_module_def (const gchar * canon_path,
                                   GError ** error)
 {
   GumCachedNativeModule * cached;
-  void * handle = NULL;
-  void * pinned_handle = NULL;
+  GModule * module = NULL;
+  gpointer sym = NULL;
   GumQuickModuleDescriptorFunc desc_fn;
   const GumQuickModuleDef * def;
 
@@ -1690,39 +1688,38 @@ gum_quick_open_native_module_def (const gchar * canon_path,
     return NULL;
   }
 
-  /* Serialize dlopen/dlsym/dlerror (dlerror() is not thread-safe) and pin
-   * with RTLD_NODELETE only after descriptor & ABI validation succeed. */
-  g_mutex_lock (&g_dl_mutex);
-  (void) dlerror ();
-  handle = dlopen (canon_path, RTLD_LAZY | RTLD_LOCAL);
-  if (handle == NULL)
+  if (!g_module_supported ())
   {
-    const char * dl_err = dlerror ();
-    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
-        "Failed to load native module '%s': %s",
-        canon_path, dl_err != NULL ? dl_err : "dlopen failed");
-    g_mutex_unlock (&g_dl_mutex);
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
+        "Dynamic modules are not supported on this platform");
     return NULL;
   }
 
-  (void) dlerror ();
-  desc_fn = (GumQuickModuleDescriptorFunc) dlsym (handle,
-      GUM_QUICK_MODULE_SYMBOL);
-  if (desc_fn == NULL)
+  module = g_module_open (canon_path,
+      G_MODULE_BIND_LAZY | G_MODULE_BIND_LOCAL);
+  if (module == NULL)
   {
-    dlclose (handle);
-    g_mutex_unlock (&g_dl_mutex);
+    const gchar * mod_err = g_module_error ();
+    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Failed to load native module '%s': %s",
+        canon_path, mod_err != NULL ? mod_err : "g_module_open failed");
+    return NULL;
+  }
+
+  if (!g_module_symbol (module, GUM_QUICK_MODULE_SYMBOL, &sym) || sym == NULL)
+  {
+    g_module_close (module);
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_DATA,
         "Native module '%s' does not export '%s'",
         canon_path, GUM_QUICK_MODULE_SYMBOL);
     return NULL;
   }
+  desc_fn = (GumQuickModuleDescriptorFunc) sym;
 
   def = desc_fn ();
   if (def == NULL)
   {
-    dlclose (handle);
-    g_mutex_unlock (&g_dl_mutex);
+    g_module_close (module);
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_DATA,
         "Native module '%s' returned NULL descriptor", canon_path);
     return NULL;
@@ -1731,8 +1728,7 @@ gum_quick_open_native_module_def (const gchar * canon_path,
   if (def->abi_version != GUM_QUICK_MODULE_ABI_VERSION)
   {
     guint32 got_abi = def->abi_version;
-    dlclose (handle);
-    g_mutex_unlock (&g_dl_mutex);
+    g_module_close (module);
     g_set_error (error, GUM_ERROR, GUM_ERROR_NOT_SUPPORTED,
         "Native module '%s' ABI version %u does not match runtime ABI %u",
         canon_path, got_abi, GUM_QUICK_MODULE_ABI_VERSION);
@@ -1741,43 +1737,41 @@ gum_quick_open_native_module_def (const gchar * canon_path,
 
   if (def->name == NULL || def->name[0] == '\0' || def->init == NULL)
   {
-    dlclose (handle);
-    g_mutex_unlock (&g_dl_mutex);
+    g_module_close (module);
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_DATA,
         "Native module '%s' descriptor missing required name or init",
         canon_path);
     return NULL;
   }
 
-  /* RTLD_NODELETE: valid addons may register GLib GTypes or static strings. */
-  pinned_handle = dlopen (canon_path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-  if (pinned_handle != NULL)
   {
-    dlclose (handle);
-    handle = pinned_handle;
-  }
-  g_mutex_unlock (&g_dl_mutex);
+    gboolean pin_resident = FALSE;
 
-  g_mutex_lock (&g_native_modules_mutex);
-  cached = g_hash_table_lookup (g_native_modules, canon_path);
-  if (cached == NULL)
-  {
-    cached = g_new0 (GumCachedNativeModule, 1);
-    cached->realpath = g_strdup (canon_path);
-    cached->dl_handle = handle;
-    cached->def = def;
-    g_hash_table_insert (g_native_modules, cached->realpath, cached);
-  }
-  else
-  {
-    def = cached->def;
+    g_mutex_lock (&g_native_modules_mutex);
+    cached = g_hash_table_lookup (g_native_modules, canon_path);
+    if (cached == NULL)
+    {
+      cached = g_new0 (GumCachedNativeModule, 1);
+      cached->realpath = g_strdup (canon_path);
+      cached->module = module;
+      cached->def = def;
+      g_hash_table_insert (g_native_modules, cached->realpath, cached);
+      pin_resident = TRUE;
+    }
+    else
+    {
+      def = cached->def;
+      g_mutex_unlock (&g_native_modules_mutex);
+      g_module_close (module);
+      return def;
+    }
     g_mutex_unlock (&g_native_modules_mutex);
-    g_mutex_lock (&g_dl_mutex);
-    dlclose (handle);
-    g_mutex_unlock (&g_dl_mutex);
-    return def;
+
+    /* Pin resident outside g_native_modules_mutex to avoid AB-BA lock order
+     * with GLib's internal g_module_global_lock during .so constructors. */
+    if (pin_resident)
+      g_module_make_resident (module);
   }
-  g_mutex_unlock (&g_native_modules_mutex);
 
   return def;
 }

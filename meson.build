@@ -12,6 +12,7 @@ gnome = import('gnome')
 
 glib_dep = dependency('glib-2.0', version: '>=2.66')
 gobject_dep = dependency('gobject-2.0', version: '>=2.66')
+gmodule_dep = dependency('gmodule-no-export-2.0', version: '>=2.66')
 gio_dep = dependency('gio-2.0', version: '>=2.66')
 gio_unix_dep = dependency('gio-unix-2.0', version: '>=2.66')
 sqlite_dep = dependency('sqlite3', required: get_option('sqlite'))
@@ -133,7 +134,7 @@ quickjs_lib = static_library('quickjs-ng',
   include_directories: quickjs_inc,
   c_args: quickjs_c_args,
   gnu_symbol_visibility: 'hidden',
-  dependencies: [threads_dep, dl_dep, m_dep],
+  dependencies: [threads_dep, m_dep],
   install: false,
 )
 
@@ -232,11 +233,11 @@ gumqjs_inc = include_directories(
 gumqjs_deps = [
   glib_dep,
   gobject_dep,
+  gmodule_dep,
   gio_dep,
   gio_unix_dep,
   sqlite_dep,
   threads_dep,
-  dl_dep,
   m_dep,
 ]
 

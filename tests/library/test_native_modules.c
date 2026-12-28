@@ -366,7 +366,7 @@ int main(int argc, char **argv) {
         g_free(allow_dir);
     }
 
-    /* Inspect lifecycle counters from ok_so (loaded & cached via RTLD_NODELETE) */
+    /* Inspect lifecycle counters from ok_so (loaded & pinned resident via GModule) */
     void *h = dlopen(ok_so, RTLD_LAZY | RTLD_NOLOAD);
     g_assert_nonnull(h);
     GetCountsFunc get_counts = (GetCountsFunc)dlsym(h, "test_addon_get_counts");
