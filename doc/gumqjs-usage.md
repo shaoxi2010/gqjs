@@ -14,7 +14,7 @@
 | :--- | :--- | :---: | :--- |
 | GLib / GObject / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、异步 I/O、进程、D-Bus、文件监控、`GKeyFile`、`GMarkup` XML、`GVariant` 与 `GResource`（`glib-compile-resources`） |
 | SQLite3 | `sqlite3` | 否 | 可选启用 `SqliteDatabase` 与内存 VFS（`-DHAVE_SQLITE`） |
-| Meson | `meson >= 1.3.0` | 构建期 | 构建与编译内嵌运行时 `GResource`（`python3` 仅测试期 `cli_e2e` 可选） |
+| Meson | `meson >= 1.0.0` | 构建期 | 构建与编译内嵌运行时 `GResource`（`python3` 仅测试期 `cli_e2e` 可选） |
 
 > `gumqjs/quickjs/` 内置 100% 未修改的上游 `quickjs-ng v0.9.0` 源码（静态链接进 `libgumqjs`），无需额外安装 QuickJS。
 
@@ -41,9 +41,9 @@ meson install -C build --destdir=/path/to/staging
 安装产物包括：
 - 共享库：`libgumqjs.so.0`（soversion `0`）
 - 公开头文件：`<prefix>/include/gumqjs/{gumquick.h,gumquickvm.h,gumdefs.h,quickjs.h}`
-- `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`，同时导出 `abi_version`/`multiarch`/`soabi`/`ext_suffix` 变量）
-- 命令行工具：`<prefix>/bin/gqjs`
-- 独立可选纯 JS 模块：`<prefix>/share/gumqjs/js/cli.js`（支持裸导入 `import { Cli } from 'gumqjs/cli.js'`，开发期可通过 `GQJS_JS_DIR` 覆盖搜索目录）
+- `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`，同时导出 `datadir`/`moddir`/`abi_version`/`multiarch`/`soabi`/`ext_suffix` 变量）
+- 命令行工具：`<prefix>/bin/gqjs`（默认也将 `<prefix>/share/gumqjs` 追加到原生 `.so` 模块搜索目录）
+- 独立可选纯 JS 模块：`<prefix>/share/gumqjs/{cli.js,dbus.js}`（支持裸导入 `import { Cli } from 'gumqjs/cli.js'` 与 `import { DBusProxy } from 'gumqjs/dbus.js'`，开发期可通过 `GQJS_JS_DIR` 覆盖搜索目录）
 
 ---
 
@@ -95,8 +95,8 @@ gqjs --help
 - **事件循环自动保活条件**（`gum_quick_vm_has_pending_activity`）：
   以下任意一项活跃时，事件循环会保持运行直到全部结束或收到 `SIGINT`/`SIGTERM`：
   - 未触发的 `setTimeout` / `setInterval` / `setImmediate`
-  - 进行中的异步操作（`Socket`、`Stream`、`File.replaceContents`、`KeyFile.save`、`Subprocess.exec/wait`、`DBus.*`、未 settle 的宿主 `GumQuickPromise`）
-  - 活跃的 `Fs.watch`、`Process.onSignal`、D-Bus `exportObject`/`subscribeSignal`/`ownName`、自定义 `GumQuickBindingDef.has_pending_activity`
+  - 进行中的异步操作（`Socket`、`Stream`、`File.readContents/replaceContents`、`KeyFile.save`、`Subprocess.exec/wait`、`DBus.*`、未 settle 的宿主 `GumQuickPromise`）
+  - 活跃的 `Fs.watch`、`Process.onSignal`、D-Bus `exportObject`/`subscribeSignal`/`ownName`/`watchName`、自定义 `GumQuickBindingDef.has_pending_activity`
   - 显式 `Script.pin()` 尚未 `Script.unpin()`，或未排空的 Promise 微任务
 
 ---
@@ -325,6 +325,7 @@ gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) \
 | `ArrayBuffer` / `TypedArray` / `DataView` | `ay` (`G_VARIANT_TYPE_BYTESTRING`) | 往返拷贝为安全可写 `ArrayBuffer`；已分离（detached）缓冲区将报错拒绝 |
 | `Array` | `av` | 递归装箱/拆箱（内置 64 层深度防循环引用保护） |
 | 普通对象 `{ k: v }` | `a{sv}` | 枚举自有字符串属性递归装箱/拆箱 |
+| 全局 `Variant` 实例 | 精确对应 `v.type` | 直接 `g_variant_ref()` 零拷贝透传给 C 宿主与 D-Bus；C 宿主亦可通过 `gum_quick_variant_new_object(ctx, gvariant)` / `gum_quick_variant_from_object(ctx, jsval)` 直接向 JS 往返传递精确类型的 `Variant` 对象 |
 
 ---
 

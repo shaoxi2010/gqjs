@@ -36,14 +36,14 @@
   - **全异步单次取消/超时与本地运行时体验**：内置零 DOM 依赖的 `AbortController`/`AbortSignal`（含 `AbortSignal.timeout`/`any`）、`Crypto.randomBytes()`/`getRandomValues()`、对象结构化 `console`（含 `time`/`assert`/`table`），全量 GIO 异步 API（`Socket`/`Stream`/`Subprocess`/`DBus`/`File`/`KeyFile`/`sleep`）均支持单次操作级 `{ signal, timeout }`
   - **Web 标准 `TextEncoder` / `TextDecoder`（UTF-8）**（支持 `encodeInto`、`fatal`、`ignoreBOM` 与 `{ stream: true }` 分片解码）与内置异步 **`sleep(ms, opts?)`**
 - **按功能域清晰拆分的 Linux / GIO 标准库**（已彻底移除旧的杂烩 `GLib` 全局对象）：
-  - **`File` + `Fs`**（参照 Rust `std::fs::File` / `std::fs` 职责分离）：`File` 负责流式文件句柄与一次性/原子内容读写、`writeSysfs`、`mmap`；`Fs` 负责目录遍历（`Fs.Dir` / `Fs.openDir`）、元数据 `stat`、链接、权限、复制与 `Fs.watch`（inotify 热监控）
+  - **`File` + `Fs`**（参照 Rust `std::fs::File` / `std::fs` 职责分离）：`File` 负责流式文件句柄与一次性/异步原子内容读写（`readContents`/`replaceContents`）、`writeSysfs`、`mmap`；`Fs` 负责目录遍历（`Fs.Dir` / `Fs.openDir`）、元数据 `stat` / `statfs`、链接、权限、复制与 `Fs.watch`（inotify 热监控，支持 flags 与 `rateLimit`）
   - **`Path`**：路径拼接/规范化（`join` / `basename` / `dirname` / `isAbsolute` / `canonicalize`）与 XDG/系统标准目录
-  - **`Process`**：当前进程 PID/TID、工作目录（`getCwd`/`chdir`）、环境变量、**脚本参数与宿主安全退出**（`getArgs` / `getScriptPath` / `exit` / `setExitCode` / `getExitCode`）、**标准流与终端探测**（`getStdin` / `getStdout` / `getStderr` / `isTty`）、`Process.onSignal`（在 `gqjs` CLI 中遵循 Node.js 语义让渡 `SIGINT`/`SIGTERM`）与 systemd `sdNotify`
+  - **`Process`**：当前进程 PID/TID/UID/GID、工作目录（`getCwd`/`chdir`）、环境变量、**脚本参数与宿主安全退出**（`getArgs` / `getScriptPath` / `exit` / `setExitCode` / `getExitCode`）、**标准流与终端探测**（`getStdin` / `getStdout` / `getStderr` / `isTty`）、`Process.onSignal`（在 `gqjs` CLI 中遵循 Node.js 语义让渡 `SIGINT`/`SIGTERM`）与 systemd `sdNotify`
   - **`System`**：宿主机/用户信息、CPU 核数、`/etc/os-release`、`which`、高精度单调/实时时钟与容量格式化
-  - **`Subprocess`**：子进程异步捕获输出（`exec(argv, { cwd, env, clearEnv, stdin })`）、双向管道/信号控制（`spawn(argv, { cwd, env, stdin, stdout, stderr })` + `proc.stdin`/`stdout`/`stderr` 流）以及 `shellQuote` / `parseArgv`
-  - **`KeyFile`**、**`Xml`**、**`Base64`**、**`Crypto`** / **`Checksum`**：INI 配置原子保存、基于 GLib `GMarkup` 的零依赖轻量 XML 解析/流式回调/序列化/查询辅助、Base64 编解码、UUIDv4 与流式/一次性哈希（MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512）
-  - **`IOStream` / `Unix*Stream` / `Socket` / `DatagramSocket`**：异步 IPv4/IPv6/Unix TCP 流与 UDP/Unix 数据报套接字（含多播/广播、KeepAlive、单次取消/超时与零 OpenSSL 编译依赖的 GIO TLS 客户端/服务端，内联 `tls.ca` 基于自定义 `GTlsDatabase` 替换系统 CA 库确保 pinning 与 mTLS 安全）
-  - **`DBus` / `DBusConnection`**：原生 GDBus 客户端调用、信号订阅/发送、服务名申请与支持 `async` 方法的对象导出
+  - **`Subprocess`**：子进程异步捕获输出（`exec(argv, { cwd, env, clearEnv, stdin, encoding })`）、双向管道/信号控制（`spawn(argv, { cwd, env, stdin, stdout, stderr })` + `proc.stdin`/`stdout`/`stderr` 流）以及 `shellQuote` / `parseArgv`
+  - **`KeyFile`**、**`Xml`**、**`Variant`**、**`Base64`**、**`Crypto`** / **`Checksum`**：完整 `GKeyFile` INI/Desktop 多语言配置读写与原子保存、基于 GLib `GMarkup` 的零依赖轻量 XML 解析/流式回调/序列化/查询辅助、全局不可变 `Variant`（直接封装 `GVariant *`，支持 D-Bus 与 C 宿主零拷贝精确类型互传、容器拆分与二进制/文本序列化）、Base64 编解码、UUIDv4、HMAC（`Crypto.hmac`）与流式/一次性哈希（MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512）
+  - **`IOStream` / `Unix*Stream` / `Socket` / `DatagramSocket`**：异步 IPv4/IPv6/Unix TCP 流、UDP/Unix 数据报、GIO `GResolver` 异步 DNS 解析（`Socket.resolve`/`reverseResolve`），含多播/广播、KeepAlive、单次取消/超时与零 OpenSSL 编译依赖的 GIO TLS 客户端/服务端
+  - **`DBus` / `DBusConnection` + 独立 `js/dbus.js`**：原生 GDBus 客户端调用（复用全局 `Variant` 精确类型封包、支持 `noAutoStart` 与结构化 `err.dbusName`）、带元数据与 `arg0` 过滤的信号订阅、服务名独占持有（`ownName` + `onLost`）与上下线监听（`watchName`）、支持 `async` 方法与自定义错误名的对象导出，以及按需导入的 `gumqjs/dbus.js`（`DBusProxy`/`DBusError`/`emitPropertiesChanged`）
   - **`SqliteDatabase` / `SqliteStatement`**：嵌入式 SQLite3 与独立加锁内存 VFS（`openInline` / `dump`，可通过 `-Dsqlite=auto|enabled|disabled` 显式控制）
 - **统一 GumJS 原语 + 极简 `GMainContext` 绑定的嵌入式 C API（`GumQuickVm`）**：
   - **单一构造器，零隐藏后台线程**（完全对齐 GLib 惯例）：
@@ -58,7 +58,7 @@
 
 ### 1. 依赖与构建
 
-必需依赖：`glib-2.0 >= 2.66`、`gobject-2.0`、`gio-2.0`、`gio-unix-2.0`（含 `glib-compile-resources`）、`meson >= 1.3.0`（可选：`sqlite3`、`dbus-run-session`、`python3` 仅用于 CLI 端到端测试）。
+必需依赖：`glib-2.0 >= 2.66`、`gobject-2.0`、`gio-2.0`、`gio-unix-2.0`（含 `glib-compile-resources`）、`meson >= 1.0.0`（可选：`sqlite3`、`dbus-run-session`、`python3` 仅用于 CLI 端到端测试）。
 
 ```bash
 meson setup build -Dbuild_tests=true
@@ -206,7 +206,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 | **`gumqjs/quickjs/`** | 提供纯标准 ES2023+ / ESM / Bytecode 执行引擎 | **100% 零补丁上游快照**（见 `UPSTREAM.md` 校验和），确保后续升级零冲突 |
 | **`gumqjs/core/`** | 1) `gumquickvm.{h,c}` / `gumquickeval.c` / `gumquickhost.c` 暴露外部 C 宿主唯一公开 API，分别负责 VM 生命周期与线程路由、脚本求值与 C→JS 调用、以及宿主扩展桥与原生 `.so` 模块加载（`GumQuickModuleDef`）<br>2) `gumquickesm.{h,c}` 负责磁盘 ESM/顶层 `await`/`#!`/`gumqjs/*` 裸模块与单文件字节码加载<br>3) `gumquickcore`/`value`/`variant`/`object` 提供 Scope、定时器、共享参数解析与零拷贝缓冲区视图、GVariant 编组与原生 `JSClassDef.finalizer` GIO 异步对象托管 | 所有内部 Binding 与外部宿主**复用同一套原语**；Linux 通过 `libgumqjs.map` 仅导出 `gumquick.h` 与 `quickjs.h` 公开符号 |
 | **`gumqjs/runtime/`** | 编译期经 GLib `GResource`（`gnome.compile_resources`，zlib 压缩）静态嵌入 `libgumqjs`（~8 KB） | **只放核心运行时必需的薄封装**（`Promise` 包装、`AbortController`/`AbortSignal`、`sleep`、`console`、堆栈美化），**不放热路径编解码、底层 I/O 或可选应用工具** |
-| **`js/`** | 独立可选纯 JS ES 模块（安装至 `<datadir>/gumqjs/js/`，支持裸导入 `gumqjs/cli.js`） | 不耦合核心运行时与 `globalThis`（如 `js/cli.js`），由脚本按需 `import` |
+| **`js/`** | 独立可选纯 JS ES 模块（安装至 `<datadir>/gumqjs/`，支持裸导入 `gumqjs/cli.js`、`gumqjs/dbus.js`） | 不耦合核心运行时与 `globalThis`，由脚本按需 `import` |
 | **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`signal`/`system`/`path`/`encoding`/`keyfile`/`xml`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`、`GMarkup` XML 解析/序列化）全纯 C 实现 |
 | **`bindings/io/`** | 参照 Rust `std::fs::File` / `std::fs` 分离文件句柄（`File`）与文件系统（`Fs` / `Fs.Dir` / `Fs.watch`），并提供 `Stream` 与 `Socket`（含 TLS 与 `DatagramSocket`） | **严禁反向依赖 `bindings/glib/`**，保持 I/O 层独立内聚 |
 | **`bindings/dbus/`** | 基于 `GDBusConnection` 的客户端调用、异步服务端对象导出与信号订阅 | 复用 `gumquickvariant` 编组引擎，不维护第二套 `GVariant` 转换逻辑 |

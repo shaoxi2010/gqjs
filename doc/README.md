@@ -37,7 +37,7 @@ flowchart TD
 | `gumqjs/quickjs/` | 未修改的上游 `quickjs-ng v0.9.0`（见 `UPSTREAM.md`） |
 | `gumqjs/core/` | 引擎核心：`GumQuickVm` 公开 API 与四阶段生命周期、`gumquickeval`、`gumquickhost`（宿主桥与原生 `.so` 模块）、`gumquickesm`（磁盘 ESM/TLA/`#!`/`gumqjs/*`/字节码）、共享 `gumquickcore`/`gumquickvalue`/`gumquickvariant`/`gumquickobject` |
 | `gumqjs/runtime/` | 内建 JS 运行时层（`promisifyCancelable` 封装、`AbortController`/`AbortSignal`、`sleep`、`console`、错误堆栈格式化） |
-| `js/` | 独立可选纯 JS ES 模块（如 `js/cli.js`，不注入 `globalThis`，支持 `import { Cli } from 'gumqjs/cli.js'`） |
+| `js/` | 独立可选纯 JS ES 模块（`js/cli.js`、`js/dbus.js`，安装至 `<prefix>/share/gumqjs/`，不注入 `globalThis`，支持 `gumqjs/cli.js` / `gumqjs/dbus.js` 裸导入） |
 | `bindings/glib/` | `Process`（含 6 槽位 `SignalWatcher`）、`System`、`Path`、`Base64`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
 | `bindings/io/` | `File`、`Fs`（含 `Fs.Dir` 与 `Fs.watch`）、异步 `Stream` 与 `Socket`（含内存 CA 库 TLS 与 `DatagramSocket`） |
 | `bindings/dbus/` | 基于 `GDBusConnection` 与共享 `gumquickvariant` 的 D-Bus 客户端/服务端/信号 |
