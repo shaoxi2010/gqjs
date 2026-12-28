@@ -28,7 +28,7 @@
 ## 核心特性
 
 - **零补丁上游引擎**：内置未修改的 `quickjs-ng v0.9.0`（ES2023+、ES Modules、Top-Level `await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`），所有适配收口在 `gumqjs/core/` 与 `gumqjs/runtime/`（见 [`gumqjs/quickjs/UPSTREAM.md`](gumqjs/quickjs/UPSTREAM.md)）。
-- **纯净安全的运行时边界与原生 `.so` 插件拓展**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写；支持 Node N-API 风格的 **4 阶段 Context-Aware 原生 `.so` 模块（`GumQuickModuleDef`）**，可直接 `import mod, { fn, Cls } from './mod.so'` 或由 C 宿主显式装配（`gum_quick_vm_load_native_module`），嵌入式 VM 默认关闭 JS 侧 `.so` 导入并支持目录白名单策略，多 VM 隔离且自动走四阶段卸载。
+- **纯净安全的运行时边界与原生 `.so` 插件拓展**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写；支持 Node N-API 风格的 **4 阶段 Context-Aware 原生 `.so` 模块（`GumQuickModuleDef`）** 与 **Python PEP 3149 风格 SOABI 多架构包**（`foo.gqjs-abi1-<multiarch>.so` 同目录多架构共存，向下兼容普通 `.so`），可直接 `import mod, { fn, Cls } from './mod'` / `'./mod.so'` 或由 C 宿主显式装配（`gum_quick_vm_load_native_module`），嵌入式 VM 默认关闭 JS 侧 `.so` 导入并支持目录白名单策略，多 VM 隔离且自动走四阶段卸载。
 - **完整的 Linux 脚本化体验（零第三方依赖）**：
   - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，依托 `quickjs-ng` 原生 ES2023 Hashbang 支持完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
   - **独立零依赖命令行解析模块 `js/cli.js`（按需 `import { Cli } from 'gumqjs/cli.js'` 或相对路径）**：不占用嵌入式核心运行时与 `globalThis`，提供短/长选项、`-vp` 组合、`-p8080`/`--k=v`、`--no-flag` 取反、`--` 透传、类型校验（`boolean`/`count`/`string`/`integer`/`number`）、`default`/`required`/`multiple`/`choices`、命名位置参数、子命令 + 别名、自动 `-h`/`--help` 与 `-V`/`--version`
@@ -75,8 +75,10 @@ meson install -C build
 ### 2. 使用 `gqjs` 命令行
 
 ```bash
-# 查看版本或帮助
+# 查看版本、SOABI 架构后缀或帮助
 gqjs --version
+gqjs --soabi
+gqjs --ext-suffix
 gqjs --help
 
 # 内联求值（通过 -- 向脚本透传参数）

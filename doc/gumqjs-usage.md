@@ -41,7 +41,7 @@ meson install -C build --destdir=/path/to/staging
 安装产物包括：
 - 共享库：`libgumqjs.so.0`（soversion `0`）
 - 公开头文件：`<prefix>/include/gumqjs/{gumquick.h,gumquickvm.h,gumdefs.h,quickjs.h}`
-- `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`）
+- `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`，同时导出 `abi_version`/`multiarch`/`soabi`/`ext_suffix` 变量）
 - 命令行工具：`<prefix>/bin/gqjs`
 - 独立可选纯 JS 模块：`<prefix>/share/gumqjs/js/cli.js`（支持裸导入 `import { Cli } from 'gumqjs/cli.js'`，开发期可通过 `GQJS_JS_DIR` 覆盖搜索目录）
 
@@ -72,8 +72,10 @@ gqjs eval "console.log(Process.getArgs())" -- -a --name=gqjs
 #    注意：单文件 ESM 字节码只记录 import specifier，外部依赖模块在运行时相对 .qjs 目录动态加载
 gqjs compile app.js -o app.qjs
 
-# 6. 查看版本与帮助
+# 6. 查看版本、SOABI 多架构扩展后缀与帮助
 gqjs --version
+gqjs --soabi            # 例如 gqjs-abi1-x86_64-linux-gnu
+gqjs --ext-suffix       # 例如 .gqjs-abi1-x86_64-linux-gnu.so
 gqjs --help
 ```
 
@@ -89,7 +91,7 @@ gqjs --help
   - `0`：正常结束且无未捕获错误，`-h`/`--help` 或 `-V`/`--version`，或收到 `SIGINT`/`SIGTERM` 干净退出
   - `1`：文件读取失败、编译/语法错误，或运行期至少发生 1 次未捕获 JS 异常
   - `2`：`gqjs` CLI 参数缺失/未知选项/`compile` 缺少 `-o`，或使用独立 `js/cli.js` 模块时 `Cli.parse()` 遇到非法参数
-- **原生 `.so` 模块（CLI 默认开启）**：支持在脚本中直接 `import mod, { fn } from './addon.so'` 或配置 `GQJS_MODULE_PATH=/dir1:/dir2` 后按模块名导入（如 `import addon from 'native_addon'`）。
+- **原生 `.so` 模块（CLI 默认开启，支持 Python SOABI 风格多架构）**：支持在脚本中直接 `import mod, { fn } from './addon'` / `'./addon.so'` 或配置 `GQJS_MODULE_PATH=/dir1:/dir2` 后按模块名/包路径导入（如 `import addon from 'native_addon'`、`import sensor from 'hw/sensor'`），自动优先匹配当前架构的 `.<SOABI>.so` 并向下兼容普通 `.so`。
 - **事件循环自动保活条件**（`gum_quick_vm_has_pending_activity`）：
   以下任意一项活跃时，事件循环会保持运行直到全部结束或收到 `SIGINT`/`SIGTERM`：
   - 未触发的 `setTimeout` / `setInterval` / `setImmediate`
@@ -142,7 +144,7 @@ executable('my_host', 'host.c',
 - **脚本参数与宿主安全退出码**（`libgumqjs` 内部**永不调用 libc `exit()`**）：
   - `gum_quick_vm_set_args(vm, argc, argv)` / `gum_quick_vm_set_script_path(vm, path)`：为该 VM 注入 `Process.getArgs()` 与 `Process.getScriptPath()`（`gum_quick_vm_dofile()` 会自动设置规范化后的绝对路径）。
   - `gum_quick_vm_get_exit_code(vm, &has_exited)`：读取脚本通过 `Process.exit(code)` 或 `Process.setExitCode(code)` 设置的退出码；当 JS 调用 `Process.exit(code)` 时仅干净停止该 VM（自动触发 `gum_quick_vm_quit(vm)` 且不污染错误回调），绝不会杀死宿主进程。
-- `gum_quick_vm_has_signal_handler(vm, signum, &dispatch_count)`：线程安全查询 JS 当前是否通过 `Process.onSignal()` 监听指定 Unix 信号（及累计派发次数），供 CLI 或宿主与 JS 信号处理器协同。
+- `gum_quick_vm_has_signal_handler(vm, signum, &dispatch_count)`：线程安全查询 JS 当前是否通过 `Process.onSignal()` 监听指定 Unix 信号（及累计派发次数）；配合 `gum_quick_vm_set_external_signal()` / `gum_quick_vm_deliver_signal()` 可由宿主单源信号线程无竞态地向 VM 投递信号并在无活跃 JS 监听器时触发默认处理（`gqjs` CLI 即采用该机制）。
 - `gum_quick_vm_close(vm)`：触发四阶段卸载（取消挂起 GIO/Promise/定时器/自定义 Binding、回收 `JSRuntime`、触发 `GDestroyNotify`）并**消费调用方持有的那份 `GObject` 引用**（内部执行 `g_object_unref(vm)`，调用后不得再释放或访问 `vm`）。
 
 ---
@@ -271,16 +273,25 @@ static gboolean my_init (GumQuickVm * vm, JSContext * ctx, JSValue exports,
 GUM_QUICK_MODULE (my_addon, my_init)
 ```
 
-独立编译（零 `node-gyp`）：
+独立编译（零 `node-gyp`，推荐按 Python PEP 3149 风格带上 `ext_suffix` 以支持同目录多架构共存）：
 ```bash
-gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) -o my_addon.so
+gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) \
+  -o "my_addon$(pkg-config --variable=ext_suffix gumqjs)"
+# 产出例如：my_addon.gqjs-abi1-x86_64-linux-gnu.so / my_addon.gqjs-abi1-aarch64-linux-gnu.so
 ```
+
+**Python SOABI 风格多架构包与解析规则**：
+- **命名格式**：`SOABI = gqjs-abi<ABI版本>-<multiarch>`（如 `gqjs-abi1-x86_64-linux-gnu`、`gqjs-abi1-aarch64-linux-gnu`、`gqjs-abi1-arm-linux-gnueabihf`、`gqjs-abi1-x86_64-linux-musl`），`EXT_SUFFIX = .<SOABI>.so`；构建期默认根据 `host_machine` 与目标编译器宏自动推导（支持交叉编译，亦可经 `-Dsoabi=...` 覆盖），运行期可通过 C API（`gum_quick_get_soabi()` / `gum_quick_get_ext_suffix()`）、JS（`Script.soabi` / `Script.extSuffix`）、CLI（`gqjs --soabi` / `gqjs --ext-suffix`）与 `pkg-config --variable=ext_suffix gumqjs` 查询。
+- **解析顺序（优先 `.<SOABI>.so`，向下兼容 `.so`）**：
+  - 相对/绝对无后缀导入（`./addon`、`/path/addon`）：`exact` -> `.js` -> `.mjs` -> `.<SOABI>.so` -> `.so` -> 目录 `/index.{js,mjs,<SOABI>.so,so}`（支持纯原生包目录及 `index.js + ./_native.<SOABI>.so` 混合包，编译后的 `.qjs` 字节码同样按宿主架构自动解析）；
+  - 显式 `.so` 导入（`./addon.so`、`/path/addon.so`）：未带当前 `EXT_SUFFIX` 时优先尝试 `<stem>.<SOABI>.so`，未命中再回退 `<stem>.so`；
+  - `GQJS_MODULE_PATH` / 白名单目录裸导入（支持单名与防 `..` 穿越子路径 `pkg/sub`）：在各搜索目录内按 `.<SOABI>.so` -> `lib*.<SOABI>.so` -> `.so` -> `lib*.so` -> `/index.<SOABI>.so` -> `/index.so` 查找。
 
 **安全策略与加载接口**：
 - **嵌入式 VM 默认关闭 JS 侧 `.so` 导入**（`GUM_QUICK_NATIVE_MODULES_DISABLED`），保护沙箱宿主不被半可信脚本任意 `dlopen`；
 - `gum_quick_vm_add_native_module_dir(vm, dir)` + `gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOWLIST)`：仅允许加载规范化 `realpath` 严格位于白名单目录内的 `.so`（防符号链接与 `..` 逃逸）；
 - `gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOW_ALL)`：允许任意 `.so` 路径（`gqjs` CLI 默认模式）；
-- `gum_quick_vm_load_native_module(vm, path, global_name, &err)`：由 C 宿主显式加载（不受 JS 策略限制），加载后在当前 VM 内成为单例（若 `global_name != NULL` 挂至 `globalThis[global_name]`，且 JS 可直接按模块名 `import` 复用同一导出对象）。
+- `gum_quick_vm_load_native_module(vm, path, global_name, &err)`：由 C 宿主显式加载（不受 JS 策略限制，同样支持裸名、无后缀路径、`.so` 路径与目录包的 SOABI 自动解析），加载后在当前 VM 内成为单例（若 `global_name != NULL` 挂至 `globalThis[global_name]`，且 JS 可直接按模块名 `import` 复用同一导出对象）。
 
 完整示例见 [`examples/01_native_addon.c`](../examples/01_native_addon.c) 与 [`examples/01_native_addon.js`](../examples/01_native_addon.js)。
 

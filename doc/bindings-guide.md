@@ -151,7 +151,7 @@ _gum_quick_module_operation_schedule (op);
 ### 2.3 Unix 信号 `SignalWatcher`（`bindings/glib/gumquicksignal.c`）
 
 - **挂接点**：`Process.onSignal(sig, cb)`，返回不暴露构造器的 `SignalWatcher` 实例（`isCancelled` 只读属性 + 幂等 `cancel()`）。
-- **实现**：`parse_unix_signal()` 同时支持信号名（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）与数字编号。内部按 6 个支持信号维护固定 `GumQuickSignalSlot` 槽位（同信号多监听器共用 1 个 `g_unix_signal_source_new` 并按注册顺序派发），通过原子 `signal_active_counts`/`signal_dispatch_counts` 同步纳入 `has_pending_activity` 保活与 `gum_quick_vm_has_signal_handler()` 线程安全查询（供 `gqjs` CLI 按 Node.js 语义将 `SIGINT`/`SIGTERM` 让渡给活跃 JS 监听器）；回调严格返回 `false`、调用 `watcher.cancel()` 或 VM `_flush` 时安全解绑。
+- **实现**：`parse_unix_signal()` 同时支持信号名（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）与数字编号。内部按 6 个支持信号维护固定 `GumQuickSignalSlot` 槽位（同信号多监听器共用 1 个 `g_unix_signal_source_new` 并按注册顺序派发），通过原子 `signal_active_counts`/`signal_dispatch_counts` 同步纳入 `has_pending_activity` 保活与 `gum_quick_vm_has_signal_handler()` 线程安全查询；同时支持通过 `gum_quick_vm_set_external_signal()` / `gum_quick_vm_deliver_signal()` 切换为宿主单源投递（供 `gqjs` CLI 无跨线程信号合并竞态地按 Node.js 语义协调 `SIGINT`/`SIGTERM`）；回调严格返回 `false`、调用 `watcher.cancel()` 或 VM `_flush` 时安全解绑。
 
 ### 2.4 `KeyFile` 与 `Xml`（`bindings/glib/gumquickkeyfile.c`、`gumquickxml.c` + `core.js`）
 
@@ -207,7 +207,8 @@ _gum_quick_module_operation_schedule (op);
 
 ### 2.15 原生可加载 `.so` 模块（`GumQuickModuleDef`，`gumqjs/core/gumquickhost.c` + `gumquickesm.c`）
 
-- **挂接点**：`.so` 扩展通过 `GUM_QUICK_MODULE(name, init_fn)` 或 `GUM_QUICK_MODULE_DEFINE(def)` 导出描述符符号 `gum_quick_module_descriptor`（ABI 版本 `GUM_QUICK_MODULE_ABI_VERSION = 1`），由 C 宿主调用 `gum_quick_vm_load_native_module()` 显式装配，或由 JS 通过 `import mod, { fn, Cls } from './addon.so'` / `import mod from 'addon'` 动态导入。
+- **挂接点**：`.so` 扩展通过 `GUM_QUICK_MODULE(name, init_fn)` 或 `GUM_QUICK_MODULE_DEFINE(def)` 导出描述符符号 `gum_quick_module_descriptor`（ABI 版本 `GUM_QUICK_MODULE_ABI_VERSION = 1`），由 C 宿主调用 `gum_quick_vm_load_native_module()` 显式装配，或由 JS 通过 `import mod, { fn, Cls } from './addon'` / `'./addon.so'` / `'addon'` / `'pkg/sub'` 动态导入。
 - **实现**：
-  - **三档安全策略与目录隔离**：嵌入式 VM 默认 `GUM_QUICK_NATIVE_MODULES_DISABLED`（禁止 JS 侧 `dlopen`，C 宿主显式加载不受限）；`ALLOWLIST` 仅放行 `realpath` 严格落在 `gum_quick_vm_add_native_module_dir()` 白名单目录内的 `.so`（对尚不存在的叶目录也会递归解析已存在的父级软链）；`ALLOW_ALL` 供独立 `gqjs` CLI 使用（结合 `GQJS_MODULE_PATH` 搜索）。目录扫描先锁内快照路径列表，文件系统探测全程无锁执行。
+  - **Python PEP 3149 风格 SOABI 多架构解析**：构建期在 `meson.build` 基于 `host_machine` 与目标编译器宏推导 `gqjs-abi<N>-<multiarch>`（支持 `-Dsoabi=` 覆盖并通过 `_Static_assert` 校验与 `GUM_QUICK_MODULE_ABI_VERSION` 一致），对外提供 `gum_quick_get_soabi()` / `gum_quick_get_ext_suffix()`、`Script.soabi` / `Script.extSuffix`、`gqjs --soabi` / `--ext-suffix` 及 `gumqjs.pc` 变量；`gum_quick_resolve_native_candidates()` 统一处理相对/绝对/裸名/子路径/目录包及 C 宿主加载，始终优先匹配 `.<SOABI>.so` 再回退 `.so`，并全部经 `realpath` 规范化保证 ESM 单例语义。
+  - **三档安全策略与目录隔离**：嵌入式 VM 默认 `GUM_QUICK_NATIVE_MODULES_DISABLED`（禁止 JS 侧 `dlopen`，C 宿主显式加载不受限）；`ALLOWLIST` 仅放行 `realpath` 严格落在 `gum_quick_vm_add_native_module_dir()` 白名单目录内的 `.so`（对尚不存在的叶目录也会递归解析已存在的父级软链，裸子路径严格拒绝空段、`.` 与 `..`）；`ALLOW_ALL` 供独立 `gqjs` CLI 使用（结合 `GQJS_MODULE_PATH` 搜索）。目录扫描先锁内快照路径列表，文件系统探测全程无锁执行。
   - **安全加载与按 VM 四阶段隔离**：使用独立 `g_dl_mutex` 保护 `dlopen`/`dlsym`/`dlerror`；先以普通 `dlopen` 校验符号、ABI 版本与必填 `init` 字段，失败即 `dlclose` 不泄漏句柄，校验通过后再以 `RTLD_NODELETE` 驻留全局缓存 `g_native_modules`；每个 `GumQuickVm` 独立调用 `def->init(vm, ctx, exports, &user_data, &err)` 实例化模块并将 `flush`/`dispose`/`finalize`/`has_pending_activity` 接入该 VM 的 `bindings` 列表，若具名导出 `export_names` 绑定失败则自动回滚缓存与四阶段清理，确保多 VM 完全隔离且无半初始化残留。
