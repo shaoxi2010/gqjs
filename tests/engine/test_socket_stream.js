@@ -414,7 +414,7 @@
         '-keyout', keyFile, '-out', certFile, '-days', '1',
         '-subj', '/CN=localhost',
       ]);
-      T.eq(gen.exitCode, 0);
+      T.eq(gen.status, 0);
 
       const tlsListener = await Socket.listen({
         family: 'ipv4', host: '127.0.0.1', port: 0,
@@ -457,7 +457,7 @@
         '-keyout', otherKey, '-out', otherCert, '-days', '1',
         '-subj', '/CN=other',
       ]);
-      T.eq(gen2.exitCode, 0);
+      T.eq(gen2.status, 0);
       const certPem = File.readAllText(certFile);
       const keyPem = File.readAllText(keyFile);
       const otherCertPem = File.readAllText(otherCert);
@@ -499,14 +499,25 @@
       await cliOk.close();
       await srvOk.close();
 
-      const accRej = mtlsListener.accept({ timeout: 2000 }).catch(() => null);
-      await T.rejects(() => Socket.connect({
-        family: 'ipv4', host: '127.0.0.1', port: mtlsListener.port,
-        tls: { ca: certPem, cert: otherCertPem, key: otherKeyPem, serverName: 'localhost' },
-        timeout: 5000,
-      }));
-      const srvRej = await accRej;
-      if (srvRej) await srvRej.close();
+      const accRej = mtlsListener.accept({ timeout: 5000 });
+      const cliRej = (async () => {
+        const cli = await Socket.connect({
+          family: 'ipv4', host: '127.0.0.1', port: mtlsListener.port,
+          tls: { ca: certPem, cert: otherCertPem, key: otherKeyPem, serverName: 'localhost' },
+          timeout: 5000,
+        });
+        /* In TLS 1.3 the client finishes its handshake before the server's
+         * bad_certificate alert arrives; the first read surfaces rejection. */
+        try {
+          const buf = await cli.input.read(1, { timeout: 2000 });
+          if (buf.byteLength === 0)
+            throw new Error('server closed connection after client cert rejection');
+        } finally {
+          await cli.close().catch(() => {});
+        }
+      })();
+      await T.rejects(() => accRej, /certificate/i);
+      await T.rejects(() => cliRej);
       await mtlsListener.close();
     }
   });

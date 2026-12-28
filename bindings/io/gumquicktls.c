@@ -462,6 +462,18 @@ gum_quick_tls_accept_all_certificates (GTlsConnection * conn,
   return TRUE;
 }
 
+static gboolean
+gum_quick_tls_accept_valid_client_certificate (GTlsConnection * conn,
+                                               GTlsCertificate * peer_cert,
+                                               GTlsCertificateFlags errors,
+                                               gpointer user_data)
+{
+  (void) conn;
+  (void) peer_cert;
+  (void) user_data;
+  return errors == 0;
+}
+
 static void
 gum_quick_socket_client_on_event (GSocketClient * client,
                                   GSocketClientEvent event,
@@ -536,6 +548,13 @@ _gum_quick_tls_wrap_server_connection (GSocketConnection * tcp_conn,
   {
     g_signal_connect (tls_conn, "accept-certificate",
         G_CALLBACK (gum_quick_tls_accept_all_certificates), NULL);
+  }
+  else if (cfg->auth_mode != G_TLS_AUTHENTICATION_NONE)
+  {
+    /* GIO GTlsServerConnection always emits accept-certificate (even when
+     * errors == 0) and rejects peer certs unless a handler returns TRUE. */
+    g_signal_connect (tls_conn, "accept-certificate",
+        G_CALLBACK (gum_quick_tls_accept_valid_client_certificate), NULL);
   }
 
   return tls_conn;

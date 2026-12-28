@@ -214,10 +214,10 @@
     kf.setStringList('audio', 'channels', ['left', 'right']);
     kf.setIntegerList('audio', 'rates', [16000, 48000]);
     kf.setComment('audio', 'volume', 'Master volume percentage');
-    kf.setComment('audio', null, 'Audio section header');
+    kf.setComment('display', null, 'Display section header');
     kf.setComment(null, null, 'Top file comment');
     T.match(kf.getComment('audio', 'volume'), /Master volume percentage/);
-    T.match(kf.getComment('audio', null), /Audio section header/);
+    T.match(kf.getComment('display', null), /Display section header/);
     T.match(kf.getComment(null, null), /Top file comment/);
     kf.setString('newgrp', 'hello', '世界');
 
