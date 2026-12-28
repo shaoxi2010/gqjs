@@ -1507,6 +1507,261 @@ _gum_quick_error_new (JSContext * ctx,
   return JS_GetException (ctx);
 }
 
+static const gchar *
+gum_quick_errno_to_code (int errnum)
+{
+  switch (errnum)
+  {
+    case ENOENT:       return "ENOENT";
+    case EACCES:       return "EACCES";
+    case EEXIST:       return "EEXIST";
+    case EISDIR:       return "EISDIR";
+    case ENOTDIR:      return "ENOTDIR";
+#ifdef ENOTEMPTY
+    case ENOTEMPTY:    return "ENOTEMPTY";
+#endif
+    case EXDEV:        return "EXDEV";
+    case EBUSY:        return "EBUSY";
+    case EPERM:        return "EPERM";
+    case EROFS:        return "EROFS";
+    case ENOSPC:       return "ENOSPC";
+    case EINVAL:       return "EINVAL";
+    case ENOMEM:       return "ENOMEM";
+    case EMFILE:       return "EMFILE";
+    case ENFILE:       return "ENFILE";
+    case EBADF:        return "EBADF";
+    case EPIPE:        return "EPIPE";
+    case EAGAIN:       return "EAGAIN";
+#if defined (EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+    case EWOULDBLOCK:  return "EAGAIN";
+#endif
+    case EINTR:        return "EINTR";
+    case EIO:          return "EIO";
+    case ELOOP:        return "ELOOP";
+    case ENAMETOOLONG: return "ENAMETOOLONG";
+    case ENOSYS:       return "ENOSYS";
+    case ENXIO:        return "ENXIO";
+    case ENODEV:       return "ENODEV";
+#ifdef ETXTBSY
+    case ETXTBSY:      return "ETXTBSY";
+#endif
+    case EFAULT:       return "EFAULT";
+#ifdef ETIMEDOUT
+    case ETIMEDOUT:    return "ETIMEDOUT";
+#endif
+#ifdef ECANCELED
+    case ECANCELED:    return "ECANCELED";
+#endif
+#ifdef ECONNREFUSED
+    case ECONNREFUSED: return "ECONNREFUSED";
+#endif
+#ifdef EADDRINUSE
+    case EADDRINUSE:   return "EADDRINUSE";
+#endif
+#ifdef ECONNRESET
+    case ECONNRESET:   return "ECONNRESET";
+#endif
+#ifdef EHOSTUNREACH
+    case EHOSTUNREACH: return "EHOSTUNREACH";
+#endif
+#ifdef ENETUNREACH
+    case ENETUNREACH:  return "ENETUNREACH";
+#endif
+    default:           return NULL;
+  }
+}
+
+static const gchar *
+gum_quick_gerror_to_code (const GError * e)
+{
+  if (e->domain == G_FILE_ERROR)
+  {
+    switch ((GFileError) e->code)
+    {
+      case G_FILE_ERROR_EXIST:       return "EEXIST";
+      case G_FILE_ERROR_ISDIR:       return "EISDIR";
+      case G_FILE_ERROR_ACCES:       return "EACCES";
+      case G_FILE_ERROR_NAMETOOLONG: return "ENAMETOOLONG";
+      case G_FILE_ERROR_NOENT:       return "ENOENT";
+      case G_FILE_ERROR_NOTDIR:      return "ENOTDIR";
+      case G_FILE_ERROR_NXIO:        return "ENXIO";
+      case G_FILE_ERROR_NODEV:       return "ENODEV";
+      case G_FILE_ERROR_ROFS:        return "EROFS";
+      case G_FILE_ERROR_TXTBSY:      return "ETXTBSY";
+      case G_FILE_ERROR_FAULT:       return "EFAULT";
+      case G_FILE_ERROR_LOOP:        return "ELOOP";
+      case G_FILE_ERROR_NOSPC:       return "ENOSPC";
+      case G_FILE_ERROR_NOMEM:       return "ENOMEM";
+      case G_FILE_ERROR_MFILE:       return "EMFILE";
+      case G_FILE_ERROR_NFILE:       return "ENFILE";
+      case G_FILE_ERROR_BADF:        return "EBADF";
+      case G_FILE_ERROR_INVAL:       return "EINVAL";
+      case G_FILE_ERROR_PIPE:        return "EPIPE";
+      case G_FILE_ERROR_AGAIN:       return "EAGAIN";
+      case G_FILE_ERROR_INTR:        return "EINTR";
+      case G_FILE_ERROR_IO:          return "EIO";
+      case G_FILE_ERROR_PERM:        return "EPERM";
+      case G_FILE_ERROR_NOSYS:       return "ENOSYS";
+      default:                       return NULL;
+    }
+  }
+
+  if (e->domain == G_IO_ERROR)
+  {
+    switch ((GIOErrorEnum) e->code)
+    {
+      case G_IO_ERROR_NOT_FOUND:            return "ENOENT";
+      case G_IO_ERROR_EXISTS:               return "EEXIST";
+      case G_IO_ERROR_IS_DIRECTORY:         return "EISDIR";
+      case G_IO_ERROR_NOT_DIRECTORY:        return "ENOTDIR";
+      case G_IO_ERROR_NOT_EMPTY:            return "ENOTEMPTY";
+      case G_IO_ERROR_NOT_REGULAR_FILE:     return "EINVAL";
+      case G_IO_ERROR_NOT_SYMBOLIC_LINK:    return "EINVAL";
+      case G_IO_ERROR_FILENAME_TOO_LONG:    return "ENAMETOOLONG";
+      case G_IO_ERROR_INVALID_ARGUMENT:     return "EINVAL";
+      case G_IO_ERROR_INVALID_FILENAME:     return "EINVAL";
+      case G_IO_ERROR_INVALID_DATA:         return "EINVAL";
+      case G_IO_ERROR_TOO_MANY_LINKS:       return "ELOOP";
+      case G_IO_ERROR_NO_SPACE:             return "ENOSPC";
+      case G_IO_ERROR_PERMISSION_DENIED:    return "EACCES";
+      case G_IO_ERROR_NOT_SUPPORTED:        return "ENOTSUP";
+      case G_IO_ERROR_CANCELLED:            return "ECANCELED";
+      case G_IO_ERROR_TIMED_OUT:            return "ETIMEDOUT";
+      case G_IO_ERROR_WOULD_BLOCK:          return "EAGAIN";
+      case G_IO_ERROR_BUSY:                 return "EBUSY";
+      case G_IO_ERROR_READ_ONLY:            return "EROFS";
+      case G_IO_ERROR_TOO_MANY_OPEN_FILES:  return "EMFILE";
+      case G_IO_ERROR_CONNECTION_REFUSED:   return "ECONNREFUSED";
+      case G_IO_ERROR_BROKEN_PIPE:          return "EPIPE";
+      case G_IO_ERROR_ADDRESS_IN_USE:       return "EADDRINUSE";
+      case G_IO_ERROR_HOST_UNREACHABLE:     return "EHOSTUNREACH";
+      case G_IO_ERROR_NETWORK_UNREACHABLE:  return "ENETUNREACH";
+      case G_IO_ERROR_HOST_NOT_FOUND:       return "ENOTFOUND";
+      case G_IO_ERROR_WOULD_MERGE:          return "EEXIST";
+      case G_IO_ERROR_WOULD_RECURSE:        return "EXDEV";
+      case G_IO_ERROR_CLOSED:               return "EBADF";
+      default:                              return NULL;
+    }
+  }
+
+  if (e->domain == G_KEY_FILE_ERROR)
+  {
+    switch ((GKeyFileError) e->code)
+    {
+      case G_KEY_FILE_ERROR_UNKNOWN_ENCODING: return "UNKNOWN_ENCODING";
+      case G_KEY_FILE_ERROR_PARSE:            return "PARSE";
+      case G_KEY_FILE_ERROR_NOT_FOUND:        return "ENOENT";
+      case G_KEY_FILE_ERROR_KEY_NOT_FOUND:    return "KEY_NOT_FOUND";
+      case G_KEY_FILE_ERROR_GROUP_NOT_FOUND:  return "GROUP_NOT_FOUND";
+      case G_KEY_FILE_ERROR_INVALID_VALUE:    return "INVALID_VALUE";
+      default:                                return NULL;
+    }
+  }
+
+  if (e->domain == G_MARKUP_ERROR)
+  {
+    switch ((GMarkupError) e->code)
+    {
+      case G_MARKUP_ERROR_BAD_UTF8:          return "BAD_UTF8";
+      case G_MARKUP_ERROR_EMPTY:             return "EMPTY";
+      case G_MARKUP_ERROR_PARSE:             return "PARSE";
+      case G_MARKUP_ERROR_UNKNOWN_ELEMENT:   return "UNKNOWN_ELEMENT";
+      case G_MARKUP_ERROR_UNKNOWN_ATTRIBUTE: return "UNKNOWN_ATTRIBUTE";
+      case G_MARKUP_ERROR_INVALID_CONTENT:   return "INVALID_CONTENT";
+      case G_MARKUP_ERROR_MISSING_ATTRIBUTE: return "MISSING_ATTRIBUTE";
+      default:                               return NULL;
+    }
+  }
+
+  if (e->domain == G_VARIANT_PARSE_ERROR)
+    return "PARSE";
+
+  if (e->domain == G_RESOLVER_ERROR)
+  {
+    switch ((GResolverError) e->code)
+    {
+      case G_RESOLVER_ERROR_NOT_FOUND:         return "ENOTFOUND";
+      case G_RESOLVER_ERROR_TEMPORARY_FAILURE: return "EAI_AGAIN";
+      case G_RESOLVER_ERROR_INTERNAL:          return "EAI_FAIL";
+      default:                                 return NULL;
+    }
+  }
+
+  if (e->domain == G_TLS_ERROR)
+  {
+    switch ((GTlsError) e->code)
+    {
+      case G_TLS_ERROR_UNAVAILABLE:          return "TLS_UNAVAILABLE";
+      case G_TLS_ERROR_MISC:                 return "TLS_MISC";
+      case G_TLS_ERROR_BAD_CERTIFICATE:      return "TLS_BAD_CERTIFICATE";
+      case G_TLS_ERROR_NOT_TLS:              return "TLS_NOT_TLS";
+      case G_TLS_ERROR_HANDSHAKE:            return "TLS_HANDSHAKE";
+      case G_TLS_ERROR_CERTIFICATE_REQUIRED: return "TLS_CERTIFICATE_REQUIRED";
+      case G_TLS_ERROR_EOF:                  return "TLS_EOF";
+      default:                               return NULL;
+    }
+  }
+
+  if (e->domain == G_DBUS_ERROR)
+  {
+    switch ((GDBusError) e->code)
+    {
+      case G_DBUS_ERROR_TIMEOUT:
+      case G_DBUS_ERROR_TIMED_OUT:        return "ETIMEDOUT";
+      case G_DBUS_ERROR_DISCONNECTED:     return "ECONNRESET";
+      case G_DBUS_ERROR_ACCESS_DENIED:
+      case G_DBUS_ERROR_AUTH_FAILED:      return "EACCES";
+      case G_DBUS_ERROR_SERVICE_UNKNOWN:
+      case G_DBUS_ERROR_NAME_HAS_NO_OWNER:return "ENOENT";
+      case G_DBUS_ERROR_INVALID_ARGS:     return "EINVAL";
+      case G_DBUS_ERROR_NOT_SUPPORTED:    return "ENOTSUP";
+      case G_DBUS_ERROR_ADDRESS_IN_USE:   return "EADDRINUSE";
+      case G_DBUS_ERROR_NO_MEMORY:        return "ENOMEM";
+      default:                            return NULL;
+    }
+  }
+
+  if (e->domain == GUM_ERROR)
+  {
+    switch ((GumError) e->code)
+    {
+      case GUM_ERROR_NOT_FOUND:         return "ENOENT";
+      case GUM_ERROR_EXISTS:            return "EEXIST";
+      case GUM_ERROR_PERMISSION_DENIED: return "EACCES";
+      case GUM_ERROR_INVALID_ARGUMENT:
+      case GUM_ERROR_INVALID_DATA:      return "EINVAL";
+      case GUM_ERROR_NOT_SUPPORTED:     return "ENOTSUP";
+      default:                          return NULL;
+    }
+  }
+
+  return NULL;
+}
+
+static void
+gum_quick_error_define_str_prop (JSContext * ctx,
+                                 JSValue err_obj,
+                                 const gchar * key,
+                                 const gchar * val)
+{
+  JSValue s;
+
+  if (val == NULL || !JS_IsObject (err_obj))
+    return;
+
+  s = JS_NewString (ctx, val);
+  if (JS_IsException (s))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return;
+  }
+  if (JS_DefinePropertyValueStr (ctx, err_obj, key, s, JS_PROP_C_W_E) < 0 &&
+      JS_HasException (ctx))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+  }
+}
+
 JSValue
 _gum_quick_error_new_take_error (JSContext * ctx,
                                  GError ** error,
@@ -1518,12 +1773,25 @@ _gum_quick_error_new_take_error (JSContext * ctx,
   e = g_steal_pointer (error);
   if (e != NULL)
   {
-    const gchar * raw = (e->message != NULL) ? e->message : "";
-    gsize raw_len = strlen (raw);
+    gchar * remote_dbus_name = NULL;
+    const gchar * domain_name = g_quark_to_string (e->domain);
+    const gchar * code_name = gum_quick_gerror_to_code (e);
+    const gchar * raw;
+    gsize raw_len;
     gchar * owned_valid = NULL;
-    const gchar * m = raw;
+    const gchar * m;
     GString * message;
     gboolean probably_starts_with_acronym;
+
+    if (g_dbus_error_is_remote_error (e))
+    {
+      remote_dbus_name = g_dbus_error_get_remote_error (e);
+      g_dbus_error_strip_remote_error (e);
+    }
+
+    raw = (e->message != NULL) ? e->message : "";
+    raw_len = strlen (raw);
+    m = raw;
 
     if (!_gum_quick_utf8_validate ((const guint8 *) raw, raw_len,
         GUM_UTF8_VALIDATE_NO_NUL, NULL))
@@ -1534,7 +1802,7 @@ _gum_quick_error_new_take_error (JSContext * ctx,
 
     message = g_string_sized_new (strlen (m));
 
-    if (m[0] == '\0')
+    if (m[0] == '\0' || remote_dbus_name != NULL)
     {
       g_string_append (message, m);
     }
@@ -1558,7 +1826,15 @@ _gum_quick_error_new_take_error (JSContext * ctx,
     }
 
     result = _gum_quick_error_new (ctx, message->str, core);
+    if (!JS_IsException (result))
+    {
+      gum_quick_error_define_str_prop (ctx, result, "code", code_name);
+      gum_quick_error_define_str_prop (ctx, result, "domain", domain_name);
+      gum_quick_error_define_str_prop (ctx, result, "dbusName",
+          remote_dbus_name);
+    }
 
+    g_free (remote_dbus_name);
     g_string_free (message, TRUE);
     g_free (owned_valid);
     g_error_free (e);
@@ -1698,6 +1974,155 @@ _gum_quick_throw_error (JSContext * ctx,
 {
   return JS_Throw (ctx,
       _gum_quick_error_new_take_error (ctx, error, JS_GetContextOpaque (ctx)));
+}
+
+JSValue
+_gum_quick_throw_errno (JSContext * ctx,
+                        int errnum,
+                        const gchar * format,
+                        ...)
+{
+  va_list args;
+  gchar * message;
+  JSValue err_obj;
+
+  va_start (args, format);
+  message = g_strdup_vprintf (format, args);
+  va_end (args);
+
+  err_obj = _gum_quick_error_new (ctx, message, JS_GetContextOpaque (ctx));
+  g_free (message);
+
+  if (!JS_IsException (err_obj))
+  {
+    gum_quick_error_define_str_prop (ctx, err_obj, "code",
+        gum_quick_errno_to_code (errnum));
+    gum_quick_error_define_str_prop (ctx, err_obj, "domain",
+        g_quark_to_string (G_FILE_ERROR));
+  }
+
+  return JS_Throw (ctx, err_obj);
+}
+
+gboolean
+_gum_quick_opt_bool (JSContext * ctx,
+                     JSValueConst obj,
+                     const gchar * key,
+                     gboolean * out)
+{
+  JSValue v;
+  gboolean b;
+
+  if (JS_IsNull (obj) || JS_IsUndefined (obj))
+    return TRUE;
+
+  v = JS_GetPropertyStr (ctx, obj, key);
+  if (JS_IsException (v))
+    return FALSE;
+  if (!JS_IsUndefined (v) && !JS_IsNull (v))
+  {
+    if (!_gum_quick_boolean_get (ctx, v, &b))
+    {
+      JS_FreeValue (ctx, v);
+      return FALSE;
+    }
+    *out = b;
+  }
+  JS_FreeValue (ctx, v);
+  return TRUE;
+}
+
+gboolean
+_gum_quick_opt_int (JSContext * ctx,
+                    JSValueConst obj,
+                    const gchar * key,
+                    gint * out,
+                    gboolean * out_present)
+{
+  JSValue v;
+  gint n;
+
+  if (out_present != NULL)
+    *out_present = FALSE;
+  if (JS_IsNull (obj) || JS_IsUndefined (obj))
+    return TRUE;
+
+  v = JS_GetPropertyStr (ctx, obj, key);
+  if (JS_IsException (v))
+    return FALSE;
+  if (!JS_IsUndefined (v) && !JS_IsNull (v))
+  {
+    if (!_gum_quick_int_get (ctx, v, &n))
+    {
+      JS_FreeValue (ctx, v);
+      return FALSE;
+    }
+    *out = n;
+    if (out_present != NULL)
+      *out_present = TRUE;
+  }
+  JS_FreeValue (ctx, v);
+  return TRUE;
+}
+
+gboolean
+_gum_quick_opt_string (JSContext * ctx,
+                       JSValueConst obj,
+                       const gchar * key,
+                       gchar ** out)
+{
+  JSValue v;
+
+  *out = NULL;
+  if (JS_IsNull (obj) || JS_IsUndefined (obj))
+    return TRUE;
+
+  v = JS_GetPropertyStr (ctx, obj, key);
+  if (JS_IsException (v))
+    return FALSE;
+  if (!JS_IsUndefined (v) && !JS_IsNull (v))
+  {
+    const char * s;
+    if (!_gum_quick_string_get (ctx, v, &s))
+    {
+      JS_FreeValue (ctx, v);
+      return FALSE;
+    }
+    *out = g_strdup (s);
+    JS_FreeCString (ctx, s);
+  }
+  JS_FreeValue (ctx, v);
+  return TRUE;
+}
+
+gboolean
+_gum_quick_opt_func (JSContext * ctx,
+                     JSValueConst obj,
+                     const gchar * key,
+                     JSValue * out)
+{
+  JSValue v;
+
+  *out = JS_UNDEFINED;
+  if (JS_IsNull (obj) || JS_IsUndefined (obj))
+    return TRUE;
+
+  v = JS_GetPropertyStr (ctx, obj, key);
+  if (JS_IsException (v))
+    return FALSE;
+  if (JS_IsUndefined (v) || JS_IsNull (v))
+  {
+    JS_FreeValue (ctx, v);
+    return TRUE;
+  }
+  if (!JS_IsFunction (ctx, v))
+  {
+    JS_FreeValue (ctx, v);
+    JS_ThrowTypeError (ctx, "options.%s must be a function", key);
+    return FALSE;
+  }
+  *out = v;
+  return TRUE;
 }
 
 /* RFC 3629 / WHATWG UTF-8 validation with 64-bit SWAR ASCII fast path. */

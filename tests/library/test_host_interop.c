@@ -95,6 +95,31 @@ static JSValue host_echo_variant(GumQuickCall *call, gpointer ud) {
     return v != NULL ? gum_quick_variant_to_js(call->ctx, v) : JS_NULL;
 }
 
+static JSValue host_variant_type(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    GVariant *v = NULL;
+    if (!gum_quick_call_parse_args(call, "G", &v))
+        return JS_EXCEPTION;
+    return JS_NewString(call->ctx, g_variant_get_type_string(v));
+}
+
+static JSValue host_make_variant_obj(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    return gum_quick_variant_new_object(call->ctx,
+                                        g_variant_new("(su)", "from-c", 99u));
+}
+
+static JSValue host_inspect_variant_obj(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    JSValue val = JS_UNDEFINED;
+    if (!gum_quick_call_parse_args(call, "v", &val))
+        return JS_EXCEPTION;
+    GVariant *borrowed = gum_quick_variant_from_object(call->ctx, val);
+    return borrowed != NULL
+        ? JS_NewString(call->ctx, g_variant_get_type_string(borrowed))
+        : JS_NULL;
+}
+
 static JSValue host_xor_bytes(GumQuickCall *call, gpointer ud) {
     (void)ud;
     GBytes *in = NULL;
@@ -146,6 +171,9 @@ static const GumQuickFuncDef k_host_ext_funcs[] = {
     { "mulNum",      host_mul_num,      2 },
     { "concat",      host_concat,       2 },
     { "echoVariant", host_echo_variant, 1 },
+    { "variantType", host_variant_type, 1 },
+    { "makeVariantObj", host_make_variant_obj, 0 },
+    { "inspectVariantObj", host_inspect_variant_obj, 1 },
     { "xorBytes",    host_xor_bytes,    1 },
     { "failWith",    host_fail_with,    1 },
     { "reportDone",  host_report_done,  1 },
@@ -237,6 +265,12 @@ int main(void) {
         "  const gv = HostExt.echoVariant({ k: 'v', big: 9007199254740993n, arr: [1, null, true] });\n"
         "  assert(gv.k === 'v' && gv.big === 9007199254740993n && gv.arr[1] === null, 'host GVariant');\n"
         "  assert(HostExt.echoVariant(null) === null, 'host null GVariant');\n"
+        "  assert(HostExt.variantType(new Variant('u', 80)) === 'u', 'JS Variant -> host G preserves u');\n"
+        "  assert(HostExt.variantType(new Variant('(su)', ['a', 1])) === '(su)', 'JS Variant -> host G preserves tuple');\n"
+        "  assert(HostExt.inspectVariantObj(new Variant('q', 5)) === 'q', 'host borrow Variant');\n"
+        "  assert(HostExt.inspectVariantObj({ plain: 1 }) === null, 'host non-Variant returns null');\n"
+        "  const fromC = HostExt.makeVariantObj();\n"
+        "  assert(fromC instanceof Variant && fromC.type === '(su)' && fromC.getChild(1).type === 'u' && fromC.unpack()[1] === 99, 'host new_object Variant');\n"
         "  const xored = new Uint8Array(HostExt.xorBytes(new Uint8Array([0x10, 0x20, 0x30]).buffer));\n"
         "  assert(xored.length === 3 && xored[0] === 0xef && xored[2] === 0xcf, 'host bytes');\n"
         "  let apiErr = null;\n"
@@ -332,6 +366,13 @@ int main(void) {
     g_assert_nonnull(iso);
     g_assert_true(g_variant_get_boolean(iso));
     g_variant_unref(iso);
+
+    GVariant *typed_u = gum_quick_vm_eval(vm2, "new Variant('u', 1234)", "var.js", &err);
+    g_assert_no_error(err);
+    g_assert_nonnull(typed_u);
+    g_assert_true(g_variant_is_of_type(typed_u, G_VARIANT_TYPE_UINT32));
+    g_assert_cmpuint(g_variant_get_uint32(typed_u), ==, 1234u);
+    g_variant_unref(typed_u);
     gum_quick_vm_close(vm2);
 
     gum_quick_vm_close(vm);

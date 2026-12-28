@@ -13,14 +13,24 @@
 
 G_BEGIN_DECLS
 
+G_GNUC_INTERNAL void _gum_quick_variant_init (GumQuickCore * core,
+    JSValue ns);
+
 /*
  * Typed JS -> GVariant conversion driven by an explicit GVariantType
- * (used by D-Bus marshalling; validates object paths, signatures, UTF-8,
- * arbitrary dictionary key types, tuples, bytestrings, and nested variants).
+ * (used by Variant and D-Bus marshalling; validates object paths, signatures,
+ * UTF-8, arbitrary dictionary key types, tuples, bytestrings, and nested variants).
  */
 G_GNUC_INTERNAL GVariant * _gum_quick_js_to_variant_typed (JSContext * ctx,
     JSValueConst val, const GVariantType * type, GumQuickCore * core,
     GError ** error);
+
+/*
+ * Returns TRUE if @value can be serialized on the D-Bus wire (rejects GVariant
+ * Maybe types 'm*', empty nested tuples '()', etc. recursively inside 'v').
+ */
+G_GNUC_INTERNAL gboolean _gum_quick_variant_is_dbus_compatible (
+    GVariant * value, gboolean allow_empty_top_tuple);
 
 G_END_DECLS
 

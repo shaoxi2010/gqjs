@@ -13,6 +13,7 @@
 #include "gumquickcore.h"
 
 #include "gumquickmacros.h"
+#include "gumquickvariant.h"
 #include "gumquickvm-priv.h"
 
 #include <math.h>
@@ -219,6 +220,8 @@ _gum_quick_core_init (GumQuickCore * self,
       &self->cancellable_class, &proto);
   JS_SetPropertyFunctionList (ctx, proto, gumjs_cancellable_entries,
       G_N_ELEMENTS (gumjs_cancellable_entries));
+
+  _gum_quick_variant_init (self, ns);
 
   self->data_view_class = 0;
   self->shared_array_buffer_class = 0;

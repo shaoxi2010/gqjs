@@ -266,6 +266,16 @@ if ('Fs' in globalThis && 'Dir' in Fs) {
   };
 }
 
+if ('Variant' in globalThis) {
+  Variant.prototype[Symbol.iterator] = function* () {
+    if (!this.isContainer)
+      throw new TypeError(`Variant of type '${this.type}' is not a container`);
+    const n = this.length;
+    for (let i = 0; i < n; i++)
+      yield this.getChild(i);
+  };
+}
+
 if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStream' in globalThis) {
   let _stdinStream = null;
   let _stdoutStream = null;

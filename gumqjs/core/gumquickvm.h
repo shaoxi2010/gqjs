@@ -362,6 +362,12 @@ GUM_API JSValue gum_quick_variant_take_to_js (JSContext * ctx, GVariant * value)
 /* Dynamic JSValue -> (transfer full) GVariant (NULL on null/undefined). */
 GUM_API GVariant * gum_quick_js_to_variant (JSContext * ctx, JSValueConst value,
     GError ** error);
+/* Wraps a GVariant (consuming floating ref, else adding ref) into a JS Variant object. */
+GUM_API JSValue gum_quick_variant_new_object (JSContext * ctx,
+    GVariant * value);
+/* Returns borrowed GVariant* if @value is a JS Variant object, else NULL. */
+GUM_API GVariant * gum_quick_variant_from_object (JSContext * ctx,
+    JSValueConst value);
 
 GUM_API JSValue gum_quick_bytes_to_js (JSContext * ctx, GBytes * bytes);
 GUM_API JSValue gum_quick_bytes_take_to_js (JSContext * ctx, GBytes * bytes);

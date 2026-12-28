@@ -69,6 +69,7 @@ struct _GumQuickCore
   GHashTable * subclasses;
 
   JSClassID cancellable_class;
+  JSClassID variant_class;
   JSClassID data_view_class;
   JSClassID shared_array_buffer_class;
 

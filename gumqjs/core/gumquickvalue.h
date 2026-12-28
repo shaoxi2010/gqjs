@@ -102,6 +102,16 @@ G_GNUC_INTERNAL gboolean _gum_quick_ssize_get (JSContext * ctx,
 G_GNUC_INTERNAL gboolean _gum_quick_float64_get (JSContext * ctx,
     JSValueConst val, gdouble * d);
 
+G_GNUC_INTERNAL gboolean _gum_quick_opt_bool (JSContext * ctx,
+    JSValueConst obj, const gchar * key, gboolean * out);
+G_GNUC_INTERNAL gboolean _gum_quick_opt_int (JSContext * ctx,
+    JSValueConst obj, const gchar * key, gint * out,
+    gboolean * out_present);
+G_GNUC_INTERNAL gboolean _gum_quick_opt_string (JSContext * ctx,
+    JSValueConst obj, const gchar * key, gchar ** out);
+G_GNUC_INTERNAL gboolean _gum_quick_opt_func (JSContext * ctx,
+    JSValueConst obj, const gchar * key, JSValue * out);
+
 G_GNUC_INTERNAL gboolean _gum_quick_array_get_length (JSContext * ctx,
     JSValueConst array, GumQuickCore * core, guint * length);
 G_GNUC_INTERNAL gboolean _gum_quick_js_array_to_strv (JSContext * ctx,
@@ -133,6 +143,8 @@ G_GNUC_INTERNAL JSValue _gum_quick_throw_literal (JSContext * ctx,
     const gchar * message);
 G_GNUC_INTERNAL JSValue _gum_quick_throw_error (JSContext * ctx,
     GError ** error);
+G_GNUC_INTERNAL JSValue _gum_quick_throw_errno (JSContext * ctx,
+    int errnum, const gchar * format, ...) G_GNUC_PRINTF (3, 4);
 
 G_END_DECLS
 

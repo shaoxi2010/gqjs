@@ -340,6 +340,7 @@ if get_option('build_tests')
     ['es_runtime',           'tests/engine/test_es_runtime.js'],
     ['abort_runtime',        'tests/engine/test_abort_runtime.js'],
     ['promise_exceptions',   'tests/engine/test_promise_exceptions.js'],
+    ['variant',              'tests/engine/test_variant.js'],
     ['glib_keyfile_checksum','tests/engine/test_glib_keyfile_checksum.js'],
     ['xml',                  'tests/engine/test_xml.js'],
     ['file_fs',              'tests/engine/test_file_fs.js'],
