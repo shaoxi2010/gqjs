@@ -1,6 +1,6 @@
 project('gqjs', 'c',
   version: '0.2.0',
-  meson_version: '>=1.3.0',
+  meson_version: '>=1.0.0',
   default_options: [
     'c_std=gnu11',
     'warning_level=2',
@@ -287,6 +287,7 @@ gqjs_cli = executable('gqjs',
   c_args: [
     '-D_GNU_SOURCE',
     '-DGQJS_VERSION="' + meson.project_version() + '"',
+    '-DGQJS_DATADIR="' + (get_option('prefix') / get_option('datadir')) + '"',
     '-Wno-unused-parameter',
   ],
   link_args: gqjs_cli_link_args,
@@ -307,7 +308,8 @@ install_headers(
 
 install_data(
   'js/cli.js',
-  install_dir: get_option('datadir') / 'gumqjs/js',
+  'js/dbus.js',
+  install_dir: get_option('datadir') / 'gumqjs',
 )
 
 pkg = import('pkgconfig')
@@ -317,6 +319,7 @@ pkg.generate(gumqjs_lib,
   subdirs: 'gumqjs',
   requires: ['glib-2.0', 'gobject-2.0', 'gio-2.0'],
   variables: [
+    'moddir=${datadir}/gumqjs',
     'abi_version=' + gqjs_module_abi_version,
     'multiarch=' + gqjs_multiarch,
     'soabi=' + gqjs_soabi,

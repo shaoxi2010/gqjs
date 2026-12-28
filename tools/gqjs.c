@@ -249,6 +249,9 @@ int main(int argc, char **argv) {
             }
             g_strfreev(dirs);
         }
+#ifdef GQJS_DATADIR
+        gum_quick_vm_add_native_module_dir(vm, GQJS_DATADIR "/gumqjs");
+#endif
     }
     gum_quick_vm_set_log_handler(vm, on_log, NULL, NULL);
     gum_quick_vm_set_error_handler(vm, on_error, &error_count, NULL);

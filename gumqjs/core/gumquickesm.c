@@ -1009,7 +1009,7 @@ gum_resolve_installed_js_module (const gchar * subpath)
   if (env_dir != NULL && env_dir[0] != '\0')
     dirs[n_dirs++] = env_dir;
 #ifdef GQJS_DATADIR
-  dirs[n_dirs++] = GQJS_DATADIR "/gumqjs/js";
+  dirs[n_dirs++] = GQJS_DATADIR "/gumqjs";
 #endif
 
   for (guint i = 0; i < n_dirs; i++)
