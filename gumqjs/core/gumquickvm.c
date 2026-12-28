@@ -58,6 +58,17 @@ struct _GumErrorHandlerBox
   GDestroyNotify destroy;
 };
 
+struct _GumSignalHandlerBox
+{
+  gint ref_count;
+  GumQuickUnhandledSignalHandler handler;
+  gpointer data;
+  GDestroyNotify destroy;
+};
+
+_Static_assert (GUM_QUICK_VM_SIGNAL_SLOTS == GUM_QUICK_SIGNAL_SLOT_COUNT,
+    "GUM_QUICK_VM_SIGNAL_SLOTS must match GUM_QUICK_SIGNAL_SLOT_COUNT");
+
 struct _GumQuickVmBuiltins
 {
   GumQuickFile file;
@@ -672,6 +683,51 @@ gum_quick_vm_do_start_unload (GumQuickVm * self,
 }
 
 static void
+gum_signal_handler_box_unref (GumSignalHandlerBox * box)
+{
+  if (box == NULL)
+    return;
+  if (!g_atomic_int_dec_and_test (&box->ref_count))
+    return;
+  if (box->destroy != NULL)
+    box->destroy (box->data);
+  g_slice_free (GumSignalHandlerBox, box);
+}
+
+static void
+gum_quick_vm_do_deliver_signal (GumQuickVm * self,
+                                gpointer data)
+{
+  gint signum = GPOINTER_TO_INT (data);
+  gint idx = _gum_quick_glib_signal_slot_index (signum);
+  gboolean handled = FALSE;
+  GumSignalHandlerBox * box = NULL;
+
+  if (idx < 0)
+    return;
+
+  if (_gum_quick_vm_is_live (self) && self->builtins != NULL)
+    handled = _gum_quick_glib_dispatch_signal (&self->builtins->glib, signum);
+
+  g_mutex_lock (&self->state_mutex);
+  if (self->signal_pending_deliveries[idx] > 0)
+    self->signal_pending_deliveries[idx]--;
+  if (!handled && _gum_quick_vm_is_live (self) &&
+      self->signal_unhandled[idx] != NULL)
+  {
+    box = self->signal_unhandled[idx];
+    g_atomic_int_inc (&box->ref_count);
+  }
+  g_mutex_unlock (&self->state_mutex);
+
+  if (box != NULL)
+  {
+    box->handler (self, signum, box->data);
+    gum_signal_handler_box_unref (box);
+  }
+}
+
+static void
 gum_quick_vm_close_internal (GumQuickVm * self)
 {
   GMainContext * js_ctx;
@@ -713,18 +769,29 @@ gum_quick_vm_close_internal (GumQuickVm * self)
     g_atomic_int_set (&self->unloaded, TRUE);
   }
 
-  /* Clear handlers so queued threaded log/error dispatches never fire post-close. */
+  /* Clear handlers so queued threaded log/error/signal dispatches never fire post-close. */
   {
     GumLogHandlerBox * prev_log;
     GumErrorHandlerBox * prev_err;
+    GumSignalHandlerBox * prev_sig[GUM_QUICK_VM_SIGNAL_SLOTS] = { NULL };
 
     g_mutex_lock (&self->handler_mutex);
     prev_log = g_steal_pointer (&self->log_box);
     prev_err = g_steal_pointer (&self->error_box);
     g_mutex_unlock (&self->handler_mutex);
 
+    g_mutex_lock (&self->state_mutex);
+    for (gint i = 0; i < GUM_QUICK_VM_SIGNAL_SLOTS; i++)
+    {
+      prev_sig[i] = g_steal_pointer (&self->signal_unhandled[i]);
+      self->signal_pending_deliveries[i] = 0;
+    }
+    g_mutex_unlock (&self->state_mutex);
+
     gum_log_handler_box_unref (prev_log);
     gum_error_handler_box_unref (prev_err);
+    for (gint i = 0; i < GUM_QUICK_VM_SIGNAL_SLOTS; i++)
+      gum_signal_handler_box_unref (prev_sig[i]);
   }
 
   g_mutex_lock (&self->state_mutex);
@@ -1022,8 +1089,19 @@ gum_quick_vm_has_pending_activity (GumQuickVm * self)
 
   /* Snapshot external activity hooks under state_mutex, then invoke lock-free. */
   g_mutex_lock (&self->state_mutex);
-  if (!g_atomic_int_get (&self->closing) && !g_atomic_int_get (&self->closed) &&
-      self->bindings->len > 0)
+  if (!g_atomic_int_get (&self->closing) && !g_atomic_int_get (&self->closed))
+  {
+    for (gint i = 0; i < GUM_QUICK_VM_SIGNAL_SLOTS; i++)
+    {
+      if (self->signal_pending_deliveries[i] > 0)
+      {
+        active = TRUE;
+        break;
+      }
+    }
+  }
+  if (!active && !g_atomic_int_get (&self->closing) &&
+      !g_atomic_int_get (&self->closed) && self->bindings->len > 0)
   {
     for (guint i = 0; i < self->bindings->len; i++)
     {
@@ -1085,6 +1163,106 @@ gum_quick_vm_has_signal_handler (GumQuickVm * self,
 
   return _gum_quick_glib_has_signal_handler (&self->builtins->glib, signum,
       out_dispatch_count);
+}
+
+gboolean
+gum_quick_vm_set_external_signal (GumQuickVm * self,
+                                  gint signum,
+                                  GumQuickUnhandledSignalHandler unhandled_handler,
+                                  gpointer user_data,
+                                  GDestroyNotify destroy)
+{
+  gint idx;
+  GumSignalHandlerBox * next = NULL;
+  GumSignalHandlerBox * prev = NULL;
+  gboolean ok = FALSE;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
+
+  idx = _gum_quick_glib_signal_slot_index (signum);
+  if (idx < 0 ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    return FALSE;
+  }
+
+  if (unhandled_handler != NULL)
+  {
+    next = g_slice_new (GumSignalHandlerBox);
+    next->ref_count = 1;
+    next->handler = unhandled_handler;
+    next->data = user_data;
+    next->destroy = destroy;
+  }
+  else if (destroy != NULL)
+  {
+    destroy (user_data);
+  }
+
+  g_mutex_lock (&self->state_mutex);
+  if (self->builtins != NULL &&
+      !g_atomic_int_get (&self->closing) &&
+      !g_atomic_int_get (&self->closed))
+  {
+    prev = self->signal_unhandled[idx];
+    self->signal_unhandled[idx] = next;
+    _gum_quick_glib_set_external_signal (&self->builtins->glib, signum,
+        unhandled_handler != NULL);
+    ok = TRUE;
+  }
+  else
+  {
+    prev = next;
+  }
+  g_mutex_unlock (&self->state_mutex);
+
+  gum_signal_handler_box_unref (prev);
+
+  /* Detach or reattach internal GUnixSignalSource outside state_mutex. */
+  if (ok && _gum_quick_vm_is_on_js_thread (self) && _gum_quick_vm_is_live (self))
+    _gum_quick_glib_sync_signal_source (&self->builtins->glib, signum);
+
+  return ok;
+}
+
+gboolean
+gum_quick_vm_deliver_signal (GumQuickVm * self,
+                             gint signum)
+{
+  gint idx;
+  gboolean queued = FALSE;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
+
+  idx = _gum_quick_glib_signal_slot_index (signum);
+  if (idx < 0)
+    return FALSE;
+
+  g_mutex_lock (&self->state_mutex);
+  if (self->builtins != NULL &&
+      g_atomic_int_get (&self->loaded) &&
+      !g_atomic_int_get (&self->unloading) &&
+      !g_atomic_int_get (&self->closing) &&
+      !g_atomic_int_get (&self->closed))
+  {
+    gboolean active = g_atomic_int_get (
+        &self->builtins->glib.signal_active_counts[idx]) > 0;
+    if (active || self->signal_pending_deliveries[idx] > 0)
+    {
+      self->signal_pending_deliveries[idx]++;
+      queued = TRUE;
+    }
+  }
+  g_mutex_unlock (&self->state_mutex);
+
+  if (queued)
+    _gum_quick_vm_post_job (self, gum_quick_vm_do_deliver_signal,
+        GINT_TO_POINTER (signum), NULL);
+
+  return queued;
 }
 
 gboolean

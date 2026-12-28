@@ -58,6 +58,34 @@ _gum_quick_glib_has_signal_handler (GumQuickGlib * self,
   return _gum_quick_signal_has_handler (self, signum, out_dispatch_count);
 }
 
+gint
+_gum_quick_glib_signal_slot_index (gint signum)
+{
+  return _gum_quick_signal_slot_index (signum);
+}
+
+void
+_gum_quick_glib_set_external_signal (GumQuickGlib * self,
+                                     gint signum,
+                                     gboolean external)
+{
+  _gum_quick_signal_set_external (self, signum, external);
+}
+
+void
+_gum_quick_glib_sync_signal_source (GumQuickGlib * self,
+                                    gint signum)
+{
+  _gum_quick_signal_sync_source (self, signum);
+}
+
+gboolean
+_gum_quick_glib_dispatch_signal (GumQuickGlib * self,
+                                 gint signum)
+{
+  return _gum_quick_signal_dispatch (self, signum);
+}
+
 JSValue
 _gum_quick_define_namespace (JSContext * ctx,
                              JSValue ns,

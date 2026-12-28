@@ -15,7 +15,10 @@ G_BEGIN_DECLS
 typedef struct _GumQuickVmBuiltins GumQuickVmBuiltins;
 typedef struct _GumLogHandlerBox GumLogHandlerBox;
 typedef struct _GumErrorHandlerBox GumErrorHandlerBox;
+typedef struct _GumSignalHandlerBox GumSignalHandlerBox;
 typedef struct _GumQuickUserDataBox GumQuickUserDataBox;
+
+#define GUM_QUICK_VM_SIGNAL_SLOTS 6
 typedef struct _GumQuickHostEntry GumQuickHostEntry;
 typedef struct _GumQuickBindingEntry GumQuickBindingEntry;
 
@@ -103,6 +106,8 @@ struct _GumQuickVm
   GCond activity_cond;
   guint active_activity_queries;
   gboolean flushed;               /* protected by state_mutex */
+  GumSignalHandlerBox * signal_unhandled[GUM_QUICK_VM_SIGNAL_SLOTS];
+  guint signal_pending_deliveries[GUM_QUICK_VM_SIGNAL_SLOTS];
   GPtrArray * user_data_boxes;
   GPtrArray * bindings;
   GHashTable * callbacks;

@@ -44,6 +44,8 @@ typedef void (* GumQuickLogHandler) (GumQuickLogLevel level, const gchar * text,
     gpointer user_data);
 typedef void (* GumQuickErrorHandler) (const GumQuickErrorInfo * info,
     gpointer user_data);
+typedef void (* GumQuickUnhandledSignalHandler) (GumQuickVm * vm,
+    gint signum, gpointer user_data);
 
 /*
  * Unified GumJS-style call context passed to every registered host function.
@@ -126,6 +128,22 @@ GUM_API gboolean gum_quick_vm_has_pending_activity (GumQuickVm * self);
  */
 GUM_API gboolean gum_quick_vm_has_signal_handler (GumQuickVm * self,
     gint signum, guint * out_dispatch_count);
+/*
+ * Opt @signum into host-managed delivery so Process.onSignal(@signum, ...)
+ * does not attach a second GUnixSignalSource that could race with a host signal
+ * thread. Pass a non-NULL @unhandled_handler to enable (invoked if a queued
+ * delivery finds no active JS watcher) or NULL to restore internal delivery.
+ * Configure before running scripts or on the VM owner thread.
+ */
+GUM_API gboolean gum_quick_vm_set_external_signal (GumQuickVm * self,
+    gint signum, GumQuickUnhandledSignalHandler unhandled_handler,
+    gpointer user_data, GDestroyNotify destroy);
+/*
+ * Thread-safe delivery of an externally received Unix signal to @self.
+ * Returns TRUE if queued onto the VM loop for JS dispatch, or FALSE immediately
+ * when no JS watcher is active or pending (so the host can interrupt tight JS).
+ */
+GUM_API gboolean gum_quick_vm_deliver_signal (GumQuickVm * self, gint signum);
 GUM_API gboolean gum_quick_vm_pump (GumQuickVm * self, gboolean may_block);
 /* Drive the VM loop on the current thread until quit() or (if exit_when_idle) idle. */
 GUM_API void gum_quick_vm_run (GumQuickVm * self, gboolean exit_when_idle);

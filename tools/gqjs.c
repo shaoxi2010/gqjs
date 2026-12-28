@@ -20,35 +20,32 @@ typedef struct {
     GThread *thread;
     gint stop;      /* atomic */
     gint received;  /* atomic */
-    guint accounted[2]; /* 0 = SIGINT, 1 = SIGTERM */
 } CliSignalWatcher;
 
-/* Node.js semantics: yield SIGINT/SIGTERM to active Process.onSignal() watchers. */
-static gboolean on_cli_signal(CliSignalWatcher *sw, gint signum, int idx) {
-    guint dispatches = 0;
-    gboolean active = gum_quick_vm_has_signal_handler(sw->vm, signum, &dispatches);
-
-    if (dispatches > sw->accounted[idx]) {
-        sw->accounted[idx] = dispatches;
-        return G_SOURCE_CONTINUE;
-    }
-    if (active) {
-        sw->accounted[idx] = dispatches + 1;
-        return G_SOURCE_CONTINUE;
-    }
-
+/* Node.js semantics: route SIGINT/SIGTERM to active Process.onSignal() watchers,
+ * or interrupt & quit immediately when no JS watcher handles the signal. */
+static void on_unhandled_signal(GumQuickVm *vm, gint signum, gpointer ud) {
+    CliSignalWatcher *sw = (CliSignalWatcher *)ud;
+    (void)signum;
     g_atomic_int_set(&sw->received, TRUE);
-    gum_quick_vm_quit(sw->vm);
-    gum_quick_vm_interrupt(sw->vm);
+    gum_quick_vm_quit(vm);
+    gum_quick_vm_interrupt(vm);
+}
+
+static gboolean on_cli_signal(CliSignalWatcher *sw, gint signum) {
+    if (gum_quick_vm_deliver_signal(sw->vm, signum))
+        return G_SOURCE_CONTINUE;
+
+    on_unhandled_signal(sw->vm, signum, sw);
     return G_SOURCE_REMOVE;
 }
 
 static gboolean on_sigint(gpointer ud) {
-    return on_cli_signal((CliSignalWatcher *)ud, SIGINT, 0);
+    return on_cli_signal((CliSignalWatcher *)ud, SIGINT);
 }
 
 static gboolean on_sigterm(gpointer ud) {
-    return on_cli_signal((CliSignalWatcher *)ud, SIGTERM, 1);
+    return on_cli_signal((CliSignalWatcher *)ud, SIGTERM);
 }
 
 static gpointer cli_signal_thread(gpointer ud) {
@@ -64,6 +61,9 @@ static void cli_signal_watcher_start(CliSignalWatcher *sw, GumQuickVm *vm) {
     memset(sw, 0, sizeof(*sw));
     sw->vm = vm;
     sw->ctx = g_main_context_new();
+    /* Single-source routing avoids GLib signal coalescing across threads. */
+    gum_quick_vm_set_external_signal(vm, SIGINT, on_unhandled_signal, sw, NULL);
+    gum_quick_vm_set_external_signal(vm, SIGTERM, on_unhandled_signal, sw, NULL);
     /* Attach sources on main thread before JS runs so early signals are never missed. */
     sw->sigint_src = g_unix_signal_source_new(SIGINT);
     sw->sigterm_src = g_unix_signal_source_new(SIGTERM);
@@ -90,6 +90,10 @@ static void cli_signal_watcher_stop(CliSignalWatcher *sw) {
         g_source_destroy(sw->sigterm_src);
         g_source_unref(sw->sigterm_src);
         sw->sigterm_src = NULL;
+    }
+    if (sw->vm != NULL) {
+        gum_quick_vm_set_external_signal(sw->vm, SIGINT, NULL, NULL, NULL);
+        gum_quick_vm_set_external_signal(sw->vm, SIGTERM, NULL, NULL, NULL);
     }
     g_clear_pointer(&sw->ctx, g_main_context_unref);
 }

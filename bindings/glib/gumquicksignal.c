@@ -252,6 +252,102 @@ _gum_quick_signal_has_handler (GumQuickGlib * self,
   return active;
 }
 
+gint
+_gum_quick_signal_slot_index (gint signum)
+{
+  return gum_quick_signal_to_slot_index (signum);
+}
+
+void
+_gum_quick_signal_set_external (GumQuickGlib * self,
+                                gint signum,
+                                gboolean external)
+{
+  gint idx = gum_quick_signal_to_slot_index (signum);
+  if (self == NULL || idx < 0)
+    return;
+
+  g_atomic_int_set (&self->signal_external[idx], external ? 1 : 0);
+}
+
+static gboolean
+gum_quick_signal_dispatch_slot (GumQuickSignalSlot * slot)
+{
+  GumQuickGlib * parent = slot->parent;
+  GumQuickCore * core;
+  JSContext * ctx;
+  GumQuickScope scope;
+  GPtrArray * snapshot;
+  gboolean dispatched_any = FALSE;
+
+  if (parent == NULL || parent->signal_slots == NULL ||
+      slot->watchers == NULL || slot->watchers->len == 0)
+    return FALSE;
+
+  /* Increment before running JS callbacks so callers querying dispatch counts
+   * observe this delivery even if a callback immediately cancels itself. */
+  g_atomic_int_inc (&parent->signal_dispatch_counts[slot->index]);
+
+  core = parent->core;
+  _gum_quick_scope_enter (&scope, core);
+  ctx = core->ctx;
+
+  snapshot = g_ptr_array_sized_new (slot->watchers->len);
+  for (guint i = 0; i < slot->watchers->len; i++)
+    g_ptr_array_add (snapshot,
+        gum_quick_signal_watcher_ref (g_ptr_array_index (slot->watchers, i)));
+
+  for (guint i = 0; i < snapshot->len; i++)
+  {
+    GumQuickSignalWatcher * w = g_ptr_array_index (snapshot, i);
+    JSValue cb, res;
+    gboolean keep = TRUE;
+
+    if (g_atomic_int_get (&w->cancelled) || w->parent == NULL ||
+        JS_IsNull (w->callback))
+    {
+      gum_quick_signal_watcher_unref (w);
+      continue;
+    }
+
+    dispatched_any = TRUE;
+    cb = JS_DupValue (ctx, w->callback);
+    res = _gum_quick_scope_call (&scope, cb, JS_UNDEFINED, 0, NULL);
+    JS_FreeValue (ctx, cb);
+
+    if (!JS_IsException (res))
+    {
+      if (JS_IsBool (res) && !JS_ToBool (ctx, res))
+        keep = FALSE;
+      JS_FreeValue (ctx, res);
+    }
+
+    if (!keep && !g_atomic_int_get (&w->cancelled))
+      gum_quick_signal_watcher_cancel_internal (w);
+
+    gum_quick_signal_watcher_unref (w);
+  }
+  g_ptr_array_unref (snapshot);
+
+  if (slot->source != NULL &&
+      (slot->watchers == NULL || slot->watchers->len == 0))
+    gum_quick_signal_slot_detach_source (slot);
+
+  _gum_quick_scope_leave (&scope);
+  return dispatched_any;
+}
+
+gboolean
+_gum_quick_signal_dispatch (GumQuickGlib * self,
+                            gint signum)
+{
+  gint idx = gum_quick_signal_to_slot_index (signum);
+  if (self == NULL || self->signal_slots == NULL || idx < 0)
+    return FALSE;
+
+  return gum_quick_signal_dispatch_slot (&self->signal_slots[idx]);
+}
+
 #ifdef G_OS_UNIX
 static gboolean
 parse_unix_signal (JSContext * ctx,
@@ -316,74 +412,61 @@ on_unix_signal_dispatch (gpointer user_data)
 {
   GumQuickSignalSlot * slot = user_data;
   GumQuickGlib * parent = slot->parent;
-  GumQuickCore * core;
-  JSContext * ctx;
-  GumQuickScope scope;
-  GPtrArray * snapshot = NULL;
-  gboolean keep_source;
 
   if (parent == NULL || parent->signal_slots == NULL || slot->source == NULL)
     return G_SOURCE_REMOVE;
 
-  /* Increment before running JS callbacks so external watchers (gqjs CLI)
-   * observe this delivery even if a callback immediately cancels itself. */
-  g_atomic_int_inc (&parent->signal_dispatch_counts[slot->index]);
+  gum_quick_signal_dispatch_slot (slot);
+  return (slot->source != NULL && slot->watchers != NULL &&
+      slot->watchers->len > 0) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
 
-  core = parent->core;
-  _gum_quick_scope_enter (&scope, core);
-  ctx = core->ctx;
+static gboolean
+gum_quick_signal_slot_ensure_source (GumQuickSignalSlot * slot,
+                                     gint signum)
+{
+  GSource * source;
 
-  if (slot->watchers != NULL && slot->watchers->len > 0)
-  {
-    snapshot = g_ptr_array_sized_new (slot->watchers->len);
-    for (guint i = 0; i < slot->watchers->len; i++)
-      g_ptr_array_add (snapshot,
-          gum_quick_signal_watcher_ref (g_ptr_array_index (slot->watchers, i)));
-  }
+  if (slot->source != NULL)
+    return TRUE;
 
-  if (snapshot != NULL)
-  {
-    for (guint i = 0; i < snapshot->len; i++)
-    {
-      GumQuickSignalWatcher * w = g_ptr_array_index (snapshot, i);
-      JSValue cb, res;
-      gboolean keep = TRUE;
+  source = g_unix_signal_source_new (signum);
+  if (source == NULL)
+    return FALSE;
 
-      if (g_atomic_int_get (&w->cancelled) || w->parent == NULL ||
-          JS_IsNull (w->callback))
-      {
-        gum_quick_signal_watcher_unref (w);
-        continue;
-      }
-
-      cb = JS_DupValue (ctx, w->callback);
-      res = _gum_quick_scope_call (&scope, cb, JS_UNDEFINED, 0, NULL);
-      JS_FreeValue (ctx, cb);
-
-      if (!JS_IsException (res))
-      {
-        if (JS_IsBool (res) && !JS_ToBool (ctx, res))
-          keep = FALSE;
-        JS_FreeValue (ctx, res);
-      }
-
-      if (!keep && !g_atomic_int_get (&w->cancelled))
-        gum_quick_signal_watcher_cancel_internal (w);
-
-      gum_quick_signal_watcher_unref (w);
-    }
-    g_ptr_array_unref (snapshot);
-  }
-
-  keep_source = (slot->source != NULL && slot->watchers != NULL &&
-      slot->watchers->len > 0);
-  if (!keep_source)
-    gum_quick_signal_slot_detach_source (slot);
-
-  _gum_quick_scope_leave (&scope);
-  return keep_source ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+  slot->signum = signum;
+  slot->source = source;
+  g_source_set_callback (source, on_unix_signal_dispatch, slot, NULL);
+  g_source_attach (source, slot->parent->core->js_context);
+  return TRUE;
 }
 #endif
+
+void
+_gum_quick_signal_sync_source (GumQuickGlib * self,
+                               gint signum)
+{
+#ifdef G_OS_UNIX
+  gint idx = gum_quick_signal_to_slot_index (signum);
+  GumQuickSignalSlot * slot;
+
+  if (self == NULL || self->signal_slots == NULL || idx < 0)
+    return;
+
+  slot = &self->signal_slots[idx];
+  if (g_atomic_int_get (&self->signal_external[idx]))
+  {
+    gum_quick_signal_slot_detach_source (slot);
+  }
+  else if (slot->watchers != NULL && slot->watchers->len > 0)
+  {
+    gum_quick_signal_slot_ensure_source (slot, signum);
+  }
+#else
+  (void) self;
+  (void) signum;
+#endif
+}
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_on_signal)
 {
@@ -409,18 +492,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_on_signal)
   if (JS_IsException (wrapper))
     return JS_EXCEPTION;
 
-  if (slot->source == NULL)
+  if (!g_atomic_int_get (&parent->signal_external[idx]) &&
+      !gum_quick_signal_slot_ensure_source (slot, signum))
   {
-    GSource * source = g_unix_signal_source_new (signum);
-    if (source == NULL)
-    {
-      JS_FreeValue (ctx, wrapper);
-      return _gum_quick_throw_literal (ctx, "unsupported signal");
-    }
-    slot->signum = signum;
-    slot->source = source;
-    g_source_set_callback (source, on_unix_signal_dispatch, slot, NULL);
-    g_source_attach (source, core->js_context);
+    JS_FreeValue (ctx, wrapper);
+    return _gum_quick_throw_literal (ctx, "unsupported signal");
   }
 
   w = g_new0 (GumQuickSignalWatcher, 1);

@@ -27,6 +27,24 @@ static guint64 test_current_tid(void) {
 #endif
 }
 
+typedef struct {
+    gint unhandled_hits;
+    gint last_signum;
+    gint destroys;
+} ExternalSignalTestState;
+
+static void on_ext_sig_unhandled(GumQuickVm *vm, gint signum, gpointer ud) {
+    ExternalSignalTestState *st = ud;
+    (void)vm;
+    st->unhandled_hits++;
+    st->last_signum = signum;
+}
+
+static void on_ext_sig_destroy(gpointer ud) {
+    ExternalSignalTestState *st = ud;
+    st->destroys++;
+}
+
 static GumQuickVm *new_private_vm(GError **err) {
     GMainContext *ctx = g_main_context_new();
     GumQuickVm *vm = gum_quick_vm_new(ctx, err);
@@ -1754,6 +1772,52 @@ static void test_hardening_regressions(void) {
         g_assert_no_error(err);
         g_assert_true(gum_quick_vm_has_pending_activity(sig_vm));
         gum_quick_vm_close(sig_vm);
+    }
+
+    /* gum_quick_vm_set_external_signal / deliver_signal: single-source queuing & destroy */
+    {
+        ExternalSignalTestState st = { 0 };
+        GumQuickVm *ext_vm = new_private_vm(&err);
+        g_assert_no_error(err);
+
+        /* Unsupported signal returns FALSE and still runs destroy(ud) */
+        g_assert_false(gum_quick_vm_set_external_signal(ext_vm, 99999,
+            on_ext_sig_unhandled, &st, on_ext_sig_destroy));
+        g_assert_cmpint(st.destroys, ==, 1);
+        g_assert_false(gum_quick_vm_deliver_signal(ext_vm, 99999));
+
+        /* Enable external delivery: with no active watcher, deliver_signal returns FALSE */
+        g_assert_true(gum_quick_vm_set_external_signal(ext_vm, SIGTERM,
+            on_ext_sig_unhandled, &st, on_ext_sig_destroy));
+        g_assert_false(gum_quick_vm_deliver_signal(ext_vm, SIGTERM));
+
+        /* Register one-shot JS watcher; queue 2 back-to-back deliveries before pumping */
+        g_assert_true(gum_quick_vm_exec(ext_vm,
+            "globalThis.sigHits = 0;\n"
+            "Process.onSignal('SIGTERM', () => { globalThis.sigHits++; return false; });\n",
+            "ext_sig.js", &err));
+        g_assert_no_error(err);
+
+        g_assert_true(gum_quick_vm_deliver_signal(ext_vm, SIGTERM));
+        g_assert_true(gum_quick_vm_deliver_signal(ext_vm, SIGTERM));
+        gum_quick_vm_run(ext_vm, TRUE);
+
+        /* 1st delivery ran JS callback & auto-cancelled; 2nd triggered unhandled_handler */
+        GVariant *hits = gum_quick_vm_get_global(ext_vm, "sigHits", &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(g_variant_get_int32(hits), ==, 1);
+        g_variant_unref(hits);
+        g_assert_cmpint(st.unhandled_hits, ==, 1);
+        g_assert_cmpint(st.last_signum, ==, SIGTERM);
+        g_assert_false(gum_quick_vm_has_signal_handler(ext_vm, SIGTERM, NULL));
+
+        /* Clearing external signal runs destroy once; re-registering & closing runs destroy again */
+        g_assert_true(gum_quick_vm_set_external_signal(ext_vm, SIGTERM, NULL, NULL, NULL));
+        g_assert_cmpint(st.destroys, ==, 2);
+        g_assert_true(gum_quick_vm_set_external_signal(ext_vm, SIGTERM,
+            on_ext_sig_unhandled, &st, on_ext_sig_destroy));
+        gum_quick_vm_close(ext_vm);
+        g_assert_cmpint(st.destroys, ==, 3);
     }
 
     /* Abandoned Promise in gum_quick_vm_call_async must notify callback with error on GC/close */
