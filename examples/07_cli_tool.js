@@ -7,7 +7,7 @@
  * Showcases gqjs's built-in scripting ergonomics (zero external dependencies):
  *  - Native `#!` shebang execution (`./examples/07_cli_tool.js --help`)
  *  - Standalone ES module `Cli.parse()` (`../js/cli.js`) with subcommands, typed options, choices & auto `--help`/`--version`
- *  - `Process.getArgs()`, `Process.getScriptPath()`, `Process.isTty()`, `Process.exit()`
+ *  - `Process.getArgs()`, `Process.getScriptPath()`, `Os.Unix.isTty()`, `Process.exit()`
  *  - `TextEncoder` / `TextDecoder`, `Process.getStdin()` / `Process.getStdout()`
  *  - `Subprocess.exec(argv, { cwd, env, stdin })` and `sleep(ms)`
  *
@@ -67,8 +67,8 @@ const cli = Cli.parse({
       pid: Process.getPid(),
       host: System.getHostName(),
       cpus: System.getCpuCount(),
-      stdinTty: Process.isTty(0),
-      stdoutTty: Process.isTty(1),
+      stdinTty: Os.Unix.isTty(0),
+      stdoutTty: Os.Unix.isTty(1),
     };
     if (cli.values.json)
       console.log(JSON.stringify(report));

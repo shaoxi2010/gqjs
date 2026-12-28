@@ -306,8 +306,35 @@ if ('File' in globalThis) {
     replaceContents: {
       enumerable: true,
       value: function (path, data, options = null) {
-        const { makeBackup, createFlags } = parseWriteOptions(options);
-        return promisifyCancelable(File._replaceContents, File, options, null, path, data, makeBackup, createFlags);
+        let parsed;
+        try {
+          parsed = parseWriteOptions(options);
+        } catch (e) {
+          return Promise.reject(e);
+        }
+        return promisifyCancelable(File._replaceContents, File, options, null,
+          path, data, parsed.makeBackup, parsed.createFlags);
+      },
+    },
+    openRead: {
+      enumerable: true,
+      value: function (path, options = null) {
+        return promisifyCancelable(File._openRead, File, options, null, path);
+      },
+    },
+    openWrite: {
+      enumerable: true,
+      value: function (path, options = null) {
+        let parsed;
+        let append;
+        try {
+          parsed = parseWriteOptions(options);
+          append = isPlainOptions(options) && Boolean(options.append);
+        } catch (e) {
+          return Promise.reject(e);
+        }
+        return promisifyCancelable(File._openWrite, File, options, null,
+          path, append, parsed.makeBackup, parsed.createFlags);
       },
     },
   });
@@ -334,7 +361,45 @@ if ('Variant' in globalThis) {
   };
 }
 
-if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStream' in globalThis) {
+if ('Os' in globalThis && Os.Unix && typeof Os.Unix.mmap === 'function') {
+  /* Upstream quickjs-ng v0.9.0 ArrayBuffer.prototype.transfer() passes external
+   * buffers to realloc() and clears opaque to NULL on same-length transfer. */
+  const _mmapBuffers = new WeakSet();
+  const _weakSetAdd = WeakSet.prototype.add;
+  const _weakSetHas = WeakSet.prototype.has;
+  const _origMmap = Os.Unix.mmap;
+
+  Object.defineProperty(Os.Unix, 'mmap', {
+    enumerable: true,
+    value: function (path) {
+      const ab = _origMmap.call(this, path);
+      if (ab instanceof ArrayBuffer && ab.byteLength > 0)
+        _weakSetAdd.call(_mmapBuffers, ab);
+      return ab;
+    },
+  });
+
+  for (const method of ['transfer', 'transferToFixedLength']) {
+    const orig = ArrayBuffer.prototype[method];
+    if (typeof orig !== 'function')
+      continue;
+    Object.defineProperty(ArrayBuffer.prototype, method, {
+      configurable: true,
+      writable: true,
+      enumerable: false,
+      value: function (...args) {
+        if (_weakSetHas.call(_mmapBuffers, this))
+          throw new TypeError('cannot transfer an mmap-backed ArrayBuffer');
+        return orig.apply(this, args);
+      },
+    });
+  }
+}
+
+if ('Process' in globalThis && 'Os' in globalThis &&
+    Os.Unix && Os.Unix.InputStream && Os.Unix.OutputStream) {
+  const _UnixInputStream = Os.Unix.InputStream;
+  const _UnixOutputStream = Os.Unix.OutputStream;
   let _stdinStream = null;
   let _stdoutStream = null;
   let _stderrStream = null;
@@ -344,7 +409,7 @@ if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStr
       enumerable: true,
       value: function () {
         if (_stdinStream === null)
-          _stdinStream = new UnixInputStream(0, { autoClose: false });
+          _stdinStream = new _UnixInputStream(0, { autoClose: false });
         return _stdinStream;
       },
     },
@@ -352,7 +417,7 @@ if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStr
       enumerable: true,
       value: function () {
         if (_stdoutStream === null)
-          _stdoutStream = new UnixOutputStream(1, { autoClose: false });
+          _stdoutStream = new _UnixOutputStream(1, { autoClose: false });
         return _stdoutStream;
       },
     },
@@ -360,7 +425,7 @@ if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStr
       enumerable: true,
       value: function () {
         if (_stderrStream === null)
-          _stderrStream = new UnixOutputStream(2, { autoClose: false });
+          _stderrStream = new _UnixOutputStream(2, { autoClose: false });
         return _stderrStream;
       },
     },
@@ -370,8 +435,14 @@ if ('Process' in globalThis && 'UnixInputStream' in globalThis && 'UnixOutputStr
 if ('KeyFile' in globalThis) {
   const _keyFileSave = KeyFile.prototype._save;
   KeyFile.prototype.save = function (path, options = null) {
-    const { makeBackup, createFlags } = parseWriteOptions(options);
-    return promisifyCancelable(_keyFileSave, this, options, null, path, makeBackup, createFlags);
+    let parsed;
+    try {
+      parsed = parseWriteOptions(options);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return promisifyCancelable(_keyFileSave, this, options, null,
+      path, parsed.makeBackup, parsed.createFlags);
   };
 }
 
@@ -547,17 +618,23 @@ if ('Socket' in globalThis) {
       value: function (options = {}) {
         if (options === null || typeof options !== 'object')
           return Promise.reject(new TypeError('options must be an object'));
-        const {
-          family = null,
-          host = null,
-          port = 0,
-          type = null,
-          path = null,
-          backlog = 10,
-          tls = null,
-        } = options;
+        let family, host, port, backlog, tls;
+        try {
+          if ((options.path !== undefined && options.path !== null) ||
+              (options.type !== undefined && options.type !== null))
+            return Promise.reject(new Error('use Os.Unix.Socket for unix domain sockets'));
+          ({
+            family = null,
+            host = null,
+            port = 0,
+            backlog = 10,
+            tls = null,
+          } = options);
+        } catch (e) {
+          return Promise.reject(e);
+        }
         return promisifyCancelable(Socket._listen, Socket, options, null,
-          family, host, port, type, path, backlog, tls);
+          family, host, port, backlog, tls);
       },
     },
     connect: {
@@ -565,17 +642,23 @@ if ('Socket' in globalThis) {
       value: function (options = {}) {
         if (options === null || typeof options !== 'object')
           return Promise.reject(new TypeError('options must be an object'));
-        const {
-          family = null,
-          host = 'localhost',
-          port = 0,
-          type = null,
-          path = null,
-          tls = false,
-          keepAlive = false,
-        } = options;
+        let family, host, port, tls, keepAlive;
+        try {
+          if ((options.path !== undefined && options.path !== null) ||
+              (options.type !== undefined && options.type !== null))
+            return Promise.reject(new Error('use Os.Unix.Socket for unix domain sockets'));
+          ({
+            family = null,
+            host = 'localhost',
+            port = 0,
+            tls = false,
+            keepAlive = false,
+          } = options);
+        } catch (e) {
+          return Promise.reject(e);
+        }
         return promisifyCancelable(Socket._connect, Socket, options, null,
-          family, host, port, type, path, tls, keepAlive);
+          family, host, port, tls, keepAlive);
       },
     },
     bind: {
@@ -583,19 +666,25 @@ if ('Socket' in globalThis) {
       value: function (options = {}) {
         if (options === null || typeof options !== 'object')
           return Promise.reject(new TypeError('options must be an object'));
-        const {
-          family = null,
-          host = null,
-          port = 0,
-          type = null,
-          path = null,
-          reuseAddress = true,
-          broadcast = false,
-          multicastLoopback = true,
-          multicastTtl = 1,
-        } = options;
+        let family, host, port, reuseAddress, broadcast, multicastLoopback, multicastTtl;
+        try {
+          if ((options.path !== undefined && options.path !== null) ||
+              (options.type !== undefined && options.type !== null))
+            return Promise.reject(new Error('use Os.Unix.Socket for unix domain sockets'));
+          ({
+            family = null,
+            host = null,
+            port = 0,
+            reuseAddress = true,
+            broadcast = false,
+            multicastLoopback = true,
+            multicastTtl = 1,
+          } = options);
+        } catch (e) {
+          return Promise.reject(e);
+        }
         return promisifyCancelable(Socket._bind, Socket, options, null,
-          family, host, port, type, path,
+          family, host, port,
           reuseAddress, broadcast, multicastLoopback, multicastTtl);
       },
     },
@@ -603,8 +692,12 @@ if ('Socket' in globalThis) {
       enumerable: true,
       value: function (host, options = null) {
         let family = null;
-        if (isPlainOptions(options) && options.family !== undefined)
-          family = options.family;
+        try {
+          if (isPlainOptions(options) && options.family !== undefined)
+            family = options.family;
+        } catch (e) {
+          return Promise.reject(e);
+        }
         return promisifyCancelable(Socket._resolve, Socket, options, null, host, family);
       },
     },
@@ -612,6 +705,70 @@ if ('Socket' in globalThis) {
       enumerable: true,
       value: function (ip, options = null) {
         return promisifyCancelable(Socket._reverseResolve, Socket, options, null, ip);
+      },
+    },
+  });
+}
+
+if ('Os' in globalThis && Os.Unix && Os.Unix.Socket) {
+  const unixSock = Os.Unix.Socket;
+  Object.defineProperties(unixSock, {
+    listen: {
+      enumerable: true,
+      value: function (options = {}) {
+        if (options === null || typeof options !== 'object')
+          return Promise.reject(new TypeError('options must be an object'));
+        let type, path, backlog, tls;
+        try {
+          ({
+            type = null,
+            path = null,
+            backlog = 10,
+            tls = null,
+          } = options);
+        } catch (e) {
+          return Promise.reject(e);
+        }
+        return promisifyCancelable(unixSock._listen, unixSock, options, null,
+          type, path, backlog, tls);
+      },
+    },
+    connect: {
+      enumerable: true,
+      value: function (options = {}) {
+        if (options === null || typeof options !== 'object')
+          return Promise.reject(new TypeError('options must be an object'));
+        let type, path, tls;
+        try {
+          ({
+            type = null,
+            path = null,
+            tls = false,
+          } = options);
+        } catch (e) {
+          return Promise.reject(e);
+        }
+        return promisifyCancelable(unixSock._connect, unixSock, options, null,
+          type, path, tls);
+      },
+    },
+    bind: {
+      enumerable: true,
+      value: function (options = {}) {
+        if (options === null || typeof options !== 'object')
+          return Promise.reject(new TypeError('options must be an object'));
+        let type, path, reuseAddress;
+        try {
+          ({
+            type = null,
+            path = null,
+            reuseAddress = true,
+          } = options);
+        } catch (e) {
+          return Promise.reject(e);
+        }
+        return promisifyCancelable(unixSock._bind, unixSock, options, null,
+          type, path, reuseAddress);
       },
     },
   });

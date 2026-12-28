@@ -248,23 +248,25 @@ import { Cli } from '../../js/cli.js';
     Process.setExitCode(0);
     T.eq(Process.getExitCode(), 0);
 
-    /* Stdio lazy cached streams & isTty */
-    T.eq(Process.isTty(-1), false);
-    T.eq(typeof Process.isTty(0), 'boolean');
+    /* Stdio lazy cached streams & Os.Unix.isTty */
+    T.eq('UnixInputStream' in globalThis, false);
+    T.eq('UnixOutputStream' in globalThis, false);
+    T.eq(Os.Unix.isTty(-1), false);
+    T.eq(typeof Os.Unix.isTty(0), 'boolean');
     const sIn = Process.getStdin();
     const sOut = Process.getStdout();
     const sErr = Process.getStderr();
-    T.ok(sIn instanceof UnixInputStream && sIn === Process.getStdin());
-    T.ok(sOut instanceof UnixOutputStream && sOut === Process.getStdout());
-    T.ok(sErr instanceof UnixOutputStream && sErr === Process.getStderr());
+    T.ok(sIn instanceof InputStream && sIn instanceof Os.Unix.InputStream && sIn === Process.getStdin());
+    T.ok(sOut instanceof OutputStream && sOut instanceof Os.Unix.OutputStream && sOut === Process.getStdout());
+    T.ok(sErr instanceof OutputStream && sErr instanceof Os.Unix.OutputStream && sErr === Process.getStderr());
 
-    /* P1-6: Process.onSignal strict signal validation */
-    T.throws(() => Process.onSignal(null, () => {}));
-    T.throws(() => Process.onSignal({}, () => {}));
-    T.throws(() => Process.onSignal(true, () => {}));
-    T.throws(() => Process.onSignal(1.5, () => {}));
-    T.throws(() => Process.onSignal(NaN, () => {}));
-    T.throws(() => Process.onSignal(-1, () => {}));
+    /* P1-6: Os.Unix.onSignal strict signal validation */
+    T.throws(() => Os.Unix.onSignal(null, () => {}));
+    T.throws(() => Os.Unix.onSignal({}, () => {}));
+    T.throws(() => Os.Unix.onSignal(true, () => {}));
+    T.throws(() => Os.Unix.onSignal(1.5, () => {}));
+    T.throws(() => Os.Unix.onSignal(NaN, () => {}));
+    T.throws(() => Os.Unix.onSignal(-1, () => {}));
 
     /* P2: Base64.encode preserves embedded NUL & accepts DataView slices */
     T.eq(Base64.encode('a\0b'), 'YQBi');

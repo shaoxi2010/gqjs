@@ -22,9 +22,9 @@ struct _GumQuickStream
   JSClassID io_stream_class;
   JSValue io_stream_proto;
   JSClassID input_stream_class;
+  JSValue input_stream_proto;
   JSClassID output_stream_class;
-  JSClassID native_input_stream_class;
-  JSClassID native_output_stream_class;
+  JSValue output_stream_proto;
   JSAtom cached_input_atom;
   JSAtom cached_output_atom;
 };

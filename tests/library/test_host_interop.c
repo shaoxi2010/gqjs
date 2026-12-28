@@ -4,7 +4,7 @@
  * Library Test Suite 2: Unified GumQuickVm host module registration & arg parsing
  * (native BigInt, GBytes, GVariant, GError, arity checks), sandbox surface
  * verification, UnixStream (autoClose, empty options & EPIPE), Socket fd
- * introspection (TCP/Unix sun_path), and Process.sdNotify.
+ * introspection (TCP/Unix sun_path), and gumqjs/systemd.js sdNotify.
  */
 
 #include <gumquick.h>
@@ -183,7 +183,7 @@ static const GumQuickFuncDef k_host_ext_funcs[] = {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
-    /* 1. Pipes for UnixInputStream/UnixOutputStream (autoClose=true, empty {}, autoClose=false, EPIPE) */
+    /* 1. Pipes for Os.Unix.InputStream/OutputStream (autoClose=true, empty {}, autoClose=false, EPIPE) */
     int pipe_auto[2], pipe_empty[2], pipe_keep[2], pipe_broken[2];
     g_assert_cmpint(pipe(pipe_auto), ==, 0);
     g_assert_cmpint(pipe(pipe_empty), ==, 0);
@@ -219,7 +219,7 @@ int main(void) {
     strncpy(uaddr.sun_path, unix_path, sizeof(uaddr.sun_path) - 1);
     g_assert_cmpint(bind(unix_fd, (struct sockaddr *)&uaddr, sizeof(uaddr)), ==, 0);
 
-    /* 3. Real Unix DGRAM socket for Process.sdNotify */
+    /* 3. Real Unix DGRAM socket for gumqjs/systemd.js sdNotify */
     char notify_path[128];
     snprintf(notify_path, sizeof(notify_path), "/tmp/gqjs_sdnotify_%d.sock", (int)getpid());
     unlink(notify_path);
@@ -250,9 +250,10 @@ int main(void) {
         "    assert(ok, 'expected throw: ' + m);\n"
         "  };\n"
         "\n"
-        "  // 1. Sandbox check: raw FFI/memory primitives must not exist\n"
-        "  for (const g of ['Memory', 'Module', 'NativePointer', 'NativeFunction', 'SystemFunction', 'NativeCallback', 'Int64', 'UInt64', 'hexdump', 'SourceMap'])\n"
+        "  // 1. Sandbox check: raw FFI/memory primitives & ungrouped Unix globals must not exist\n"
+        "  for (const g of ['Memory', 'Module', 'NativePointer', 'NativeFunction', 'SystemFunction', 'NativeCallback', 'Int64', 'UInt64', 'hexdump', 'SourceMap', 'UnixInputStream', 'UnixOutputStream'])\n"
         "    assert(typeof globalThis[g] === 'undefined', 'removed global: ' + g);\n"
+        "  assert(!('sdNotify' in Process) && !('writeSysfs' in File) && !('mmap' in File), 'removed ad-hoc methods');\n"
         "\n"
         "  // 2. Per-VM HostExt module: all types + BigInt + GVariant + GBytes + GError + arity\n"
         "  HostExt.markVoid();\n"
@@ -278,9 +279,9 @@ int main(void) {
         "  assert(apiErr && apiErr.includes('HOST_ERR:badarg'), 'host GError');\n"
         "  mustThrow(() => HostExt.concat('only-one'), 'host arity');\n"
         "\n"
-        "  // 3. UnixInputStream & UnixOutputStream: autoClose=true, empty {}, autoClose=false, EPIPE\n"
-        "  const rx = new UnixInputStream(%d, { autoClose: true });\n"
-        "  const tx = new UnixOutputStream(%d, { autoClose: true });\n"
+        "  // 3. Os.Unix.InputStream & OutputStream: autoClose=true, empty {}, autoClose=false, EPIPE\n"
+        "  const rx = new Os.Unix.InputStream(%d, { autoClose: true });\n"
+        "  const tx = new Os.Unix.OutputStream(%d, { autoClose: true });\n"
         "  const msg = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);\n"
         "  const [w1, r1] = await Promise.all([tx.writeAll(msg.buffer), rx.readAll(8)]);\n"
         "  assert(w1 === 8 && new Uint8Array(r1)[7] === 8, 'UnixStream writeAll/readAll');\n"
@@ -291,40 +292,41 @@ int main(void) {
         "  assert(partial !== null && partial.length === 2 && partial[0] === 0xaa, 'UnixStream EOF partialData');\n"
         "  await rx.close();\n"
         "\n"
-        "  const emptyRx = new UnixInputStream(%d, {});\n"
-        "  const emptyTx = new UnixOutputStream(%d, {});\n"
+        "  const emptyRx = new Os.Unix.InputStream(%d, {});\n"
+        "  const emptyTx = new Os.Unix.OutputStream(%d, {});\n"
         "  await emptyTx.writeAll(new Uint8Array([0x2a]).buffer);\n"
         "  const er = new Uint8Array(await emptyRx.read(1));\n"
         "  assert(er.length === 1 && er[0] === 0x2a, 'UnixStream empty options');\n"
         "  await emptyRx.close();\n"
         "  await emptyTx.close();\n"
         "\n"
-        "  const keepTx = new UnixOutputStream(%d, { autoClose: false });\n"
+        "  const keepTx = new Os.Unix.OutputStream(%d, { autoClose: false });\n"
         "  await keepTx.writeAll([0x41, 0x42]);\n"
         "  await keepTx.close();\n"
-        "  const keepRx = new UnixInputStream(%d, { autoClose: false });\n"
+        "  const keepRx = new Os.Unix.InputStream(%d, { autoClose: false });\n"
         "  const kr = new Uint8Array(await keepRx.readAll(2));\n"
         "  assert(kr[0] === 0x41 && kr[1] === 0x42, 'autoClose:false read');\n"
         "  await keepRx.close();\n"
         "\n"
-        "  const brokenTx = new UnixOutputStream(%d, { autoClose: true });\n"
+        "  const brokenTx = new Os.Unix.OutputStream(%d, { autoClose: true });\n"
         "  let brokenErr = null;\n"
         "  try { await brokenTx.writeAll([1, 2, 3, 4]); } catch (e) { brokenErr = e; }\n"
         "  assert(brokenErr !== null && brokenErr.partialSize === 0, 'broken pipe partialSize');\n"
         "  await brokenTx.close();\n"
         "\n"
-        "  // 4. Socket.type, localAddress, peerAddress on real TCP & bound Unix FDs\n"
-        "  assert(Socket.type(%d) === 'tcp', 'tcp_cli type');\n"
-        "  const loc = Socket.localAddress(%d);\n"
-        "  const peer = Socket.peerAddress(%d);\n"
+        "  // 4. Os.Unix.Socket.type, localAddress, peerAddress on real TCP & bound Unix FDs\n"
+        "  assert(Os.Unix.Socket.type(%d) === 'tcp', 'tcp_cli type');\n"
+        "  const loc = Os.Unix.Socket.localAddress(%d);\n"
+        "  const peer = Os.Unix.Socket.peerAddress(%d);\n"
         "  assert(loc && loc.ip === '127.0.0.1' && loc.port > 0, 'tcp localAddress');\n"
         "  assert(peer && peer.ip === '127.0.0.1' && peer.port === %d, 'tcp peerAddress');\n"
-        "  assert(Socket.type(%d) === 'unix:dgram', 'unix_fd type');\n"
-        "  const uloc = Socket.localAddress(%d);\n"
+        "  assert(Os.Unix.Socket.type(%d) === 'unix:dgram', 'unix_fd type');\n"
+        "  const uloc = Os.Unix.Socket.localAddress(%d);\n"
         "  assert(uloc && uloc.path === '%s', 'unix localAddress path: ' + JSON.stringify(uloc));\n"
         "\n"
-        "  // 5. Real Process.sdNotify over Unix DGRAM NOTIFY_SOCKET\n"
-        "  assert(Process.sdNotify('READY=1\\nSTATUS=gqjs-ok') === true, 'sdNotify');\n"
+        "  // 5. Real gumqjs/systemd.js sdNotify over Unix DGRAM NOTIFY_SOCKET\n"
+        "  const { sdNotify } = await import('gumqjs/systemd.js');\n"
+        "  assert(await sdNotify('READY=1\\nSTATUS=gqjs-ok') === true, 'sdNotify');\n"
         "\n"
         "  HostExt.reportDone('HOST_INTEROP_ALL_OK');\n"
         "})();\n",

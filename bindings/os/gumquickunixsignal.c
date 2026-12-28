@@ -1,11 +1,11 @@
 /*
  * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
  *
- * GumQJS / gqjs — standalone QuickJS-NG + GLib/GIO scripting runtime
+ * GumQJS / gqjs — Unix signal watcher bindings (Os.Unix.onSignal)
  * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
  */
 
-#include "gumquickglib.h"
+#include "gumquickos.h"
 
 #include "gumquickmacros.h"
 
@@ -21,7 +21,7 @@ typedef struct _GumQuickSignalWatcher GumQuickSignalWatcher;
 
 struct _GumQuickSignalSlot
 {
-  GumQuickGlib * parent;
+  GumQuickOs * parent;
   gint index;
   gint signum;
   GSource * source;
@@ -31,13 +31,13 @@ struct _GumQuickSignalSlot
 struct _GumQuickSignalWatcher
 {
   gint ref_count;
-  GumQuickGlib * parent;
+  GumQuickOs * parent;
   gint slot_index;
   JSValue callback;
   gint cancelled;
 };
 
-GUMJS_DECLARE_FUNCTION (gumjs_process_on_signal)
+GUMJS_DECLARE_FUNCTION (gumjs_unix_on_signal)
 GUMJS_DECLARE_FINALIZER (gumjs_signal_watcher_finalize)
 GUMJS_DECLARE_GETTER (gumjs_signal_watcher_get_is_cancelled)
 GUMJS_DECLARE_FUNCTION (gumjs_signal_watcher_cancel)
@@ -76,10 +76,10 @@ gum_quick_signal_to_slot_index (gint signum)
 #endif
 }
 
-static GumQuickGlib *
-gumjs_get_glib_module (GumQuickCore * core)
+static GumQuickOs *
+gumjs_get_os_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "glib");
+  return _gum_quick_core_load_module_data (core, "os");
 }
 
 static GumQuickSignalWatcher *
@@ -110,7 +110,7 @@ gum_quick_signal_slot_detach_source (GumQuickSignalSlot * slot)
 static void
 gum_quick_signal_watcher_cancel_internal (GumQuickSignalWatcher * w)
 {
-  GumQuickGlib * parent;
+  GumQuickOs * parent;
   gint idx;
 
   if (!g_atomic_int_compare_and_exchange (&w->cancelled, FALSE, TRUE))
@@ -149,9 +149,9 @@ gum_quick_signal_watcher_cancel_internal (GumQuickSignalWatcher * w)
 }
 
 void
-_gum_quick_signal_init (GumQuickGlib * self,
-                        JSValue process_obj,
-                        GumQuickCore * core)
+_gum_quick_unix_signal_init (GumQuickOs * self,
+                             JSValue unix_obj,
+                             GumQuickCore * core)
 {
   JSContext * ctx = core->ctx;
   JSValue proto;
@@ -169,13 +169,13 @@ _gum_quick_signal_init (GumQuickGlib * self,
   JS_SetPropertyFunctionList (ctx, proto, gumjs_signal_watcher_entries,
       G_N_ELEMENTS (gumjs_signal_watcher_entries));
 
-  JS_DefinePropertyValueStr (ctx, process_obj, "onSignal",
-      JS_NewCFunction (ctx, gumjs_process_on_signal, "onSignal", 2),
+  JS_DefinePropertyValueStr (ctx, unix_obj, "onSignal",
+      JS_NewCFunction (ctx, gumjs_unix_on_signal, "onSignal", 2),
       JS_PROP_C_W_E);
 }
 
 void
-_gum_quick_signal_flush (GumQuickGlib * self)
+_gum_quick_unix_signal_flush (GumQuickOs * self)
 {
   if (self->signal_slots == NULL)
     return;
@@ -206,7 +206,7 @@ _gum_quick_signal_flush (GumQuickGlib * self)
 }
 
 void
-_gum_quick_signal_finalize (GumQuickGlib * self)
+_gum_quick_unix_signal_finalize (GumQuickOs * self)
 {
   if (self->signal_slots == NULL)
     return;
@@ -221,7 +221,7 @@ _gum_quick_signal_finalize (GumQuickGlib * self)
 }
 
 gboolean
-_gum_quick_signal_has_pending_activity (GumQuickGlib * self)
+_gum_quick_unix_signal_has_pending_activity (GumQuickOs * self)
 {
   for (gint i = 0; i < GUM_QUICK_SIGNAL_SLOT_COUNT; i++)
   {
@@ -232,9 +232,9 @@ _gum_quick_signal_has_pending_activity (GumQuickGlib * self)
 }
 
 gboolean
-_gum_quick_signal_has_handler (GumQuickGlib * self,
-                               gint signum,
-                               guint * out_dispatch_count)
+_gum_quick_unix_signal_has_handler (GumQuickOs * self,
+                                    gint signum,
+                                    guint * out_dispatch_count)
 {
   gint idx = gum_quick_signal_to_slot_index (signum);
   if (self == NULL || idx < 0)
@@ -253,15 +253,15 @@ _gum_quick_signal_has_handler (GumQuickGlib * self,
 }
 
 gint
-_gum_quick_signal_slot_index (gint signum)
+_gum_quick_unix_signal_slot_index (gint signum)
 {
   return gum_quick_signal_to_slot_index (signum);
 }
 
 void
-_gum_quick_signal_set_external (GumQuickGlib * self,
-                                gint signum,
-                                gboolean external)
+_gum_quick_unix_signal_set_external (GumQuickOs * self,
+                                     gint signum,
+                                     gboolean external)
 {
   gint idx = gum_quick_signal_to_slot_index (signum);
   if (self == NULL || idx < 0)
@@ -273,7 +273,7 @@ _gum_quick_signal_set_external (GumQuickGlib * self,
 static gboolean
 gum_quick_signal_dispatch_slot (GumQuickSignalSlot * slot)
 {
-  GumQuickGlib * parent = slot->parent;
+  GumQuickOs * parent = slot->parent;
   GumQuickCore * core;
   JSContext * ctx;
   GumQuickScope scope;
@@ -326,6 +326,13 @@ gum_quick_signal_dispatch_slot (GumQuickSignalSlot * slot)
       gum_quick_signal_watcher_cancel_internal (w);
 
     gum_quick_signal_watcher_unref (w);
+
+    if (core->vm != NULL && _gum_quick_vm_is_exit_requested (core->vm))
+    {
+      for (guint j = i + 1; j < snapshot->len; j++)
+        gum_quick_signal_watcher_unref (g_ptr_array_index (snapshot, j));
+      break;
+    }
   }
   g_ptr_array_unref (snapshot);
 
@@ -338,8 +345,8 @@ gum_quick_signal_dispatch_slot (GumQuickSignalSlot * slot)
 }
 
 gboolean
-_gum_quick_signal_dispatch (GumQuickGlib * self,
-                            gint signum)
+_gum_quick_unix_signal_dispatch (GumQuickOs * self,
+                                 gint signum)
 {
   gint idx = gum_quick_signal_to_slot_index (signum);
   if (self == NULL || self->signal_slots == NULL || idx < 0)
@@ -358,24 +365,28 @@ parse_unix_signal (JSContext * ctx,
 
   if (JS_IsString (val))
   {
-    const char * name = JS_ToCString (ctx, val);
+    size_t name_len = 0;
+    const char * name = JS_ToCStringLen (ctx, &name_len, val);
     if (name == NULL)
       return FALSE;
 
-    if (strcmp (name, "SIGHUP") == 0)
-      signum = SIGHUP;
-    else if (strcmp (name, "SIGINT") == 0)
-      signum = SIGINT;
-    else if (strcmp (name, "SIGTERM") == 0)
-      signum = SIGTERM;
-    else if (strcmp (name, "SIGUSR1") == 0)
-      signum = SIGUSR1;
-    else if (strcmp (name, "SIGUSR2") == 0)
-      signum = SIGUSR2;
+    if (memchr (name, '\0', name_len) == NULL)
+    {
+      if (strcmp (name, "SIGHUP") == 0)
+        signum = SIGHUP;
+      else if (strcmp (name, "SIGINT") == 0)
+        signum = SIGINT;
+      else if (strcmp (name, "SIGTERM") == 0)
+        signum = SIGTERM;
+      else if (strcmp (name, "SIGUSR1") == 0)
+        signum = SIGUSR1;
+      else if (strcmp (name, "SIGUSR2") == 0)
+        signum = SIGUSR2;
 #ifdef SIGWINCH
-    else if (strcmp (name, "SIGWINCH") == 0)
-      signum = SIGWINCH;
+      else if (strcmp (name, "SIGWINCH") == 0)
+        signum = SIGWINCH;
 #endif
+    }
 
     JS_FreeCString (ctx, name);
   }
@@ -411,7 +422,7 @@ static gboolean
 on_unix_signal_dispatch (gpointer user_data)
 {
   GumQuickSignalSlot * slot = user_data;
-  GumQuickGlib * parent = slot->parent;
+  GumQuickOs * parent = slot->parent;
 
   if (parent == NULL || parent->signal_slots == NULL || slot->source == NULL)
     return G_SOURCE_REMOVE;
@@ -443,8 +454,8 @@ gum_quick_signal_slot_ensure_source (GumQuickSignalSlot * slot,
 #endif
 
 void
-_gum_quick_signal_sync_source (GumQuickGlib * self,
-                               gint signum)
+_gum_quick_unix_signal_sync_source (GumQuickOs * self,
+                                    gint signum)
 {
 #ifdef G_OS_UNIX
   gint idx = gum_quick_signal_to_slot_index (signum);
@@ -468,10 +479,10 @@ _gum_quick_signal_sync_source (GumQuickGlib * self,
 #endif
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_process_on_signal)
+GUMJS_DEFINE_FUNCTION (gumjs_unix_on_signal)
 {
 #ifdef G_OS_UNIX
-  GumQuickGlib * parent = gumjs_get_glib_module (core);
+  GumQuickOs * parent = gumjs_get_os_module (core);
   JSValue sig_val, callback;
   gint signum = 0;
   gint idx;
@@ -513,7 +524,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_on_signal)
   JS_SetOpaque (wrapper, w);
   return wrapper;
 #else
-  return _gum_quick_throw_literal (ctx, "Process.onSignal requires UNIX");
+  return _gum_quick_throw_literal (ctx, "Os.Unix.onSignal requires UNIX");
 #endif
 }
 
@@ -526,7 +537,7 @@ GUMJS_DEFINE_FINALIZER (gumjs_signal_watcher_finalize)
 
 GUMJS_DEFINE_GETTER (gumjs_signal_watcher_get_is_cancelled)
 {
-  GumQuickGlib * parent = gumjs_get_glib_module (core);
+  GumQuickOs * parent = gumjs_get_os_module (core);
   GumQuickSignalWatcher * w;
 
   if (!_gum_quick_unwrap (ctx, this_val, parent->signal_watcher_class, core,
@@ -538,7 +549,7 @@ GUMJS_DEFINE_GETTER (gumjs_signal_watcher_get_is_cancelled)
 
 GUMJS_DEFINE_FUNCTION (gumjs_signal_watcher_cancel)
 {
-  GumQuickGlib * parent = gumjs_get_glib_module (core);
+  GumQuickOs * parent = gumjs_get_os_module (core);
   GumQuickSignalWatcher * w;
 
   if (!_gum_quick_unwrap (ctx, this_val, parent->signal_watcher_class, core,

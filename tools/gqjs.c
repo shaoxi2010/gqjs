@@ -22,7 +22,7 @@ typedef struct {
     gint received;  /* atomic */
 } CliSignalWatcher;
 
-/* Node.js semantics: route SIGINT/SIGTERM to active Process.onSignal() watchers,
+/* Node.js semantics: route SIGINT/SIGTERM to active Os.Unix.onSignal() watchers,
  * or interrupt & quit immediately when no JS watcher handles the signal. */
 static void on_unhandled_signal(GumQuickVm *vm, gint signum, gpointer ud) {
     CliSignalWatcher *sw = (CliSignalWatcher *)ud;

@@ -67,12 +67,12 @@ def main():
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "WATCH_KEEPALIVE_OK"
 
-    # 8. Process.onSignal keepalive exits once signal handled & auto-cancelled
+    # 8. Os.Unix.onSignal keepalive exits once signal handled & auto-cancelled
     proc_sig = subprocess.Popen(
         [
             GQJS,
             "eval",
-            'Process.onSignal("SIGUSR1", () => { console.log("USR1_OK"); return false; }); '
+            'Os.Unix.onSignal("SIGUSR1", () => { console.log("USR1_OK"); return false; }); '
             'console.log("SIG_ARMED");',
         ],
         stdout=subprocess.PIPE,
@@ -369,15 +369,17 @@ def main():
     # 24. Bare `gumqjs/cli.js` import & path traversal rejection
     r = run_gqjs("eval", 'import { Cli } from "gumqjs/cli.js"; console.log(typeof Cli.parse);')
     assert r.returncode == 0 and r.stdout.strip() == "function", (r.returncode, r.stdout, r.stderr)
+    r = run_gqjs("eval", 'import { sdNotify } from "gumqjs/systemd.js"; console.log(typeof sdNotify);')
+    assert r.returncode == 0 and r.stdout.strip() == "function", (r.returncode, r.stdout, r.stderr)
     r = run_gqjs("eval", 'import "gumqjs/../README.md";')
     assert r.returncode != 0
 
-    # 25. Node.js-style SIGTERM coordination: yields to Process.onSignal, resumes default once cancelled
+    # 25. Node.js-style SIGTERM coordination: yields to Os.Unix.onSignal, resumes default once cancelled
     proc_grace = subprocess.Popen(
         [
             GQJS,
             "eval",
-            'Process.onSignal("SIGTERM", () => {'
+            'Os.Unix.onSignal("SIGTERM", () => {'
             '  console.log("GRACE_START");'
             '  setTimeout(() => { console.log("GRACE_DONE"); Process.exit(0); }, 30);'
             '  return false;'
@@ -403,7 +405,7 @@ def main():
             GQJS,
             "eval",
             'setInterval(() => {}, 100);'
-            'Process.onSignal("SIGTERM", () => { console.log("ONE_SHOT"); return false; });'
+            'Os.Unix.onSignal("SIGTERM", () => { console.log("ONE_SHOT"); return false; });'
             'console.log("SECOND_READY");',
         ],
         stdout=subprocess.PIPE,

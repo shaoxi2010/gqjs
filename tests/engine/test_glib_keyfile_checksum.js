@@ -44,10 +44,12 @@
 
     T.ok(Process.getPid() > 0);
     T.ok(Process.getTid() > 0);
-    T.ok(Number.isInteger(Process.getUid()) && Process.getUid() >= 0);
-    T.ok(Number.isInteger(Process.getEuid()) && Process.getEuid() >= 0);
-    T.ok(Number.isInteger(Process.getGid()) && Process.getGid() >= 0);
-    T.ok(Number.isInteger(Process.getEgid()) && Process.getEgid() >= 0);
+    for (const removed of ['getUid', 'getEuid', 'getGid', 'getEgid', 'isTty', 'onSignal', 'sdNotify'])
+      T.eq(removed in Process, false, `Process.${removed} must be moved out of core Process`);
+    T.ok(Number.isInteger(Os.Unix.getUid()) && Os.Unix.getUid() >= 0);
+    T.ok(Number.isInteger(Os.Unix.getEuid()) && Os.Unix.getEuid() >= 0);
+    T.ok(Number.isInteger(Os.Unix.getGid()) && Os.Unix.getGid() >= 0);
+    T.ok(Number.isInteger(Os.Unix.getEgid()) && Os.Unix.getEgid() >= 0);
     T.ok(System.getHostName().length > 0);
     T.ok(System.getUserName().length > 0);
     T.eq(typeof System.getRealName(), 'string');
@@ -114,13 +116,13 @@
     T.throws(() => Subprocess.parseArgv('unterminated "quote'));
   });
 
-  T.test('Process.onSignal: string/number signal, auto-cancel, re-entrant cancel & invalid args', async () => {
+  T.test('Os.Unix.onSignal: string/number signal, auto-cancel, re-entrant cancel & invalid args', async () => {
     let count = 0;
 
     let onSig;
     const sigPromise = new Promise(resolve => { onSig = resolve; });
 
-    const watcher = Process.onSignal('SIGUSR1', () => {
+    const watcher = Os.Unix.onSignal('SIGUSR1', () => {
       count++;
       onSig();
       return false; // auto-cancel after first delivery
@@ -147,7 +149,7 @@
     let onReentrant;
     const reentrantP = new Promise(resolve => { onReentrant = resolve; });
     let w2 = null;
-    w2 = Process.onSignal(10, () => {
+    w2 = Os.Unix.onSignal(10, () => {
       w2.cancel();
       onReentrant(w2.isCancelled);
       return true;
@@ -162,19 +164,41 @@
     T.eq(w2.isCancelled, true);
 
     /* Validation errors */
-    T.throws(() => Process.onSignal(0, () => false));
-    T.throws(() => Process.onSignal(-1, () => false));
-    T.throws(() => Process.onSignal(999, () => false));
-    T.throws(() => Process.onSignal('SIGKILL', () => false));
-    T.throws(() => Process.onSignal('NO_SUCH_SIG', () => false));
+    T.throws(() => Os.Unix.onSignal(0, () => false));
+    T.throws(() => Os.Unix.onSignal(-1, () => false));
+    T.throws(() => Os.Unix.onSignal(999, () => false));
+    T.throws(() => Os.Unix.onSignal('SIGKILL', () => false));
+    T.throws(() => Os.Unix.onSignal('NO_SUCH_SIG', () => false));
   });
 
-  T.test('Process.sdNotify returns false without NOTIFY_SOCKET', () => {
+  T.test('gumqjs/systemd.js sdNotify: false without NOTIFY_SOCKET and real Unix DGRAM round-trip', async () => {
+    const { sdNotify } = await import('gumqjs/systemd.js');
     const prev = Process.getenv('NOTIFY_SOCKET');
-    Process.unsetenv('NOTIFY_SOCKET');
-    T.eq(Process.sdNotify('READY=1'), false);
-    if (prev !== null)
-      Process.setenv('NOTIFY_SOCKET', prev, true);
+    const tmpDir = Fs.mkdtemp('gqjs-systemd-XXXXXX');
+    const sockPath = Path.join(tmpDir, 'notify.sock');
+    let receiver = null;
+    try {
+      Process.unsetenv('NOTIFY_SOCKET');
+      T.eq(await sdNotify('READY=1'), false);
+      await T.rejects(() => sdNotify(123));
+
+      receiver = await Os.Unix.Socket.bind({ path: sockPath });
+      Process.setenv('NOTIFY_SOCKET', sockPath, true);
+      const recvP = receiver.receive(256, { timeout: 2000 });
+      T.eq(await sdNotify('READY=1\nSTATUS=ok'), true);
+      const pkt = await recvP;
+      T.eq(new TextDecoder().decode(pkt.data), 'READY=1\nSTATUS=ok');
+    } finally {
+      if (receiver !== null)
+        await receiver.close();
+      if (Fs.exists(sockPath))
+        Fs.unlink(sockPath);
+      Fs.rmdir(tmpDir);
+      if (prev !== null)
+        Process.setenv('NOTIFY_SOCKET', prev, true);
+      else
+        Process.unsetenv('NOTIFY_SOCKET');
+    }
   });
 
   T.test('KeyFile loadFromData, all types (String/Int/Double/Bool/StringList/IntList/Comment), defaults & errors', () => {
@@ -356,8 +380,8 @@
     /* Strict Path / Process argument validation */
     T.ok(T.throws(() => Path.join(null)) instanceof TypeError);
     T.throws(() => Path.join('a\0b', 'c'));
-    T.throws(() => Process.isTty(NaN));
-    T.throws(() => Process.isTty(1.5));
+    T.throws(() => Os.Unix.isTty(NaN));
+    T.throws(() => Os.Unix.isTty(1.5));
     T.throws(() => Process.setenv('K\0', 'v'));
   });
 

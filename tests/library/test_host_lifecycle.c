@@ -918,7 +918,7 @@ static void test_hotplug_50x_and_midflight_cancel(void) {
         "  const p = Subprocess.spawn(['sleep', '30']);\n"
         "  Subprocess.exec(['sleep', '30']).catch(() => {});\n"
         "  Fs.watch(Path.getTmpDir(), () => {});\n"
-        "  Process.onSignal('SIGUSR1', () => true);\n"
+        "  Os.Unix.onSignal('SIGUSR1', () => true);\n"
         "  markArmed();\n"
         "  l.accept().catch(() => {});\n"
         "  p.wait().catch(() => {});\n"
@@ -1869,7 +1869,7 @@ static void test_hardening_regressions(void) {
         g_assert_cmpint(code, ==, 17);
     }
 
-    /* gum_quick_vm_has_signal_handler tracks Process.onSignal registration and cancellation */
+    /* gum_quick_vm_has_signal_handler tracks Os.Unix.onSignal registration and cancellation */
     {
         GumQuickVm *sig_vm = gum_quick_vm_new(NULL, &err);
         g_assert_no_error(err);
@@ -1877,7 +1877,7 @@ static void test_hardening_regressions(void) {
         g_assert_false(gum_quick_vm_has_signal_handler(sig_vm, SIGUSR1, &dispatches));
         g_assert_cmpuint(dispatches, ==, 0);
         g_assert_true(gum_quick_vm_exec(sig_vm,
-            "globalThis.__sw = Process.onSignal('SIGUSR1', () => {});",
+            "globalThis.__sw = Os.Unix.onSignal('SIGUSR1', () => {});",
             "sig.js", &err));
         g_assert_no_error(err);
         g_assert_true(gum_quick_vm_has_signal_handler(sig_vm, SIGUSR1, &dispatches));
@@ -1911,7 +1911,7 @@ static void test_hardening_regressions(void) {
         /* Register one-shot JS watcher; queue 2 back-to-back deliveries before pumping */
         g_assert_true(gum_quick_vm_exec(ext_vm,
             "globalThis.sigHits = 0;\n"
-            "Process.onSignal('SIGTERM', () => { globalThis.sigHits++; return false; });\n",
+            "Os.Unix.onSignal('SIGTERM', () => { globalThis.sigHits++; return false; });\n",
             "ext_sig.js", &err));
         g_assert_no_error(err);
 

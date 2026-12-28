@@ -184,7 +184,6 @@ bindings_glib_sources = files(
   'bindings/glib/gumquicksystem.c',
   'bindings/glib/gumquickpath.c',
   'bindings/glib/gumquickencoding.c',
-  'bindings/glib/gumquicksignal.c',
   'bindings/glib/gumquickkeyfile.c',
   'bindings/glib/gumquickxml.c',
   'bindings/glib/gumquicksubprocess.c',
@@ -199,6 +198,13 @@ bindings_io_sources = files(
   'bindings/io/gumquicksocket.c',
   'bindings/io/gumquicktls.c',
   'bindings/io/gumquickdatagram.c',
+)
+
+bindings_os_sources = files(
+  'bindings/os/gumquickos.c',
+  'bindings/os/gumquickunix.c',
+  'bindings/os/gumquickunixsignal.c',
+  'bindings/os/gumquickunixsocket.c',
 )
 
 bindings_dbus_sources = files(
@@ -217,6 +223,7 @@ gumqjs_sources = [
   gumqjs_core_sources,
   bindings_glib_sources,
   bindings_io_sources,
+  bindings_os_sources,
   bindings_dbus_sources,
   bindings_storage_sources,
   gumqjs_runtime,
@@ -228,6 +235,7 @@ gumqjs_inc = include_directories(
   'gumqjs/quickjs',
   'bindings/glib',
   'bindings/io',
+  'bindings/os',
   'bindings/dbus',
   'bindings/storage',
 )
@@ -313,6 +321,7 @@ install_headers(
 install_data(
   'js/cli.js',
   'js/dbus.js',
+  'js/systemd.js',
   install_dir: get_option('datadir') / 'gumqjs',
 )
 
@@ -391,7 +400,10 @@ if get_option('build_tests')
     c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
     dependencies: [gumqjs_dep],
   )
-  test('host_interop', test_host_interop, suite: 'library')
+  test('host_interop', test_host_interop,
+    env: {'GQJS_JS_DIR': meson.current_source_dir() / 'js'},
+    suite: 'library',
+  )
 
   test_addon_ok = shared_module('test_addon_ok',
     'tests/library/test_native_addon.c',

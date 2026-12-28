@@ -16,6 +16,7 @@
 #include "gumquickfilemonitor.h"
 #include "gumquickfs.h"
 #include "gumquickglib.h"
+#include "gumquickos.h"
 #include "gumquicksocket.h"
 #include "gumquickstream.h"
 #include "gumquicksubprocess.h"
@@ -83,6 +84,7 @@ struct _GumQuickVmBuiltins
   GumQuickGlib glib;
   GumQuickSubprocess subprocess;
   GumQuickDBus dbus;
+  GumQuickOs os;
 };
 
 G_DEFINE_TYPE (GumQuickVm, gum_quick_vm, G_TYPE_OBJECT)
@@ -565,6 +567,7 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
     _gum_quick_host_flush_state (self);
     _gum_quick_host_dispose_bindings (self);
 
+    _gum_quick_os_dispose (&self->builtins->os);
     _gum_quick_dbus_dispose (&self->builtins->dbus);
     _gum_quick_subprocess_dispose (&self->builtins->subprocess);
     _gum_quick_file_monitor_dispose (&self->builtins->file_monitor);
@@ -574,9 +577,9 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
     _gum_quick_database_dispose (&self->builtins->database);
 #endif
     _gum_quick_socket_dispose (&self->builtins->socket);
+    _gum_quick_file_dispose (&self->builtins->file);
     _gum_quick_stream_dispose (&self->builtins->stream);
     _gum_quick_checksum_dispose (&self->builtins->checksum);
-    _gum_quick_file_dispose (&self->builtins->file);
     _gum_quick_core_dispose (core);
 
     _gum_quick_scope_leave (&scope);
@@ -606,6 +609,7 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
     g_rec_mutex_unlock (&self->scope_mutex);
   }
 
+  _gum_quick_os_finalize (&self->builtins->os);
   _gum_quick_dbus_finalize (&self->builtins->dbus);
   _gum_quick_subprocess_finalize (&self->builtins->subprocess);
   _gum_quick_file_monitor_finalize (&self->builtins->file_monitor);
@@ -615,9 +619,9 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
   _gum_quick_database_finalize (&self->builtins->database);
 #endif
   _gum_quick_socket_finalize (&self->builtins->socket);
+  _gum_quick_file_finalize (&self->builtins->file);
   _gum_quick_stream_finalize (&self->builtins->stream);
   _gum_quick_checksum_finalize (&self->builtins->checksum);
-  _gum_quick_file_finalize (&self->builtins->file);
   _gum_quick_core_finalize (core);
 }
 
@@ -644,13 +648,14 @@ gum_quick_vm_try_unload (GumQuickVm * self)
 
   _gum_quick_host_flush_state (self);
 
+  _gum_quick_os_flush (&self->builtins->os);
   _gum_quick_dbus_flush (&self->builtins->dbus);
   _gum_quick_subprocess_flush (&self->builtins->subprocess);
   _gum_quick_file_monitor_flush (&self->builtins->file_monitor);
   _gum_quick_glib_flush (&self->builtins->glib);
   _gum_quick_socket_flush (&self->builtins->socket);
-  _gum_quick_stream_flush (&self->builtins->stream);
   _gum_quick_file_flush (&self->builtins->file);
+  _gum_quick_stream_flush (&self->builtins->stream);
   success = _gum_quick_core_flush (&self->core,
       (GumQuickFlushNotify) gum_quick_vm_try_unload,
       g_object_ref (self), g_object_unref);
@@ -695,11 +700,21 @@ gum_signal_handler_box_unref (GumSignalHandlerBox * box)
 }
 
 static void
+gum_quick_vm_do_sync_signal_source (GumQuickVm * self,
+                                    gpointer data)
+{
+  gint signum = GPOINTER_TO_INT (data);
+
+  if (_gum_quick_vm_is_live (self))
+    _gum_quick_os_sync_signal_source (&self->builtins->os, signum);
+}
+
+static void
 gum_quick_vm_do_deliver_signal (GumQuickVm * self,
                                 gpointer data)
 {
   gint signum = GPOINTER_TO_INT (data);
-  gint idx = _gum_quick_glib_signal_slot_index (signum);
+  gint idx = _gum_quick_os_signal_slot_index (signum);
   gboolean handled = FALSE;
   GumSignalHandlerBox * box = NULL;
 
@@ -707,7 +722,7 @@ gum_quick_vm_do_deliver_signal (GumQuickVm * self,
     return;
 
   if (_gum_quick_vm_is_live (self) && self->builtins != NULL)
-    handled = _gum_quick_glib_dispatch_signal (&self->builtins->glib, signum);
+    handled = _gum_quick_os_dispatch_signal (&self->builtins->os, signum);
 
   g_mutex_lock (&self->state_mutex);
   if (self->signal_pending_deliveries[idx] > 0)
@@ -944,9 +959,9 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
 
   core->current_scope = &init_scope;
 
-  _gum_quick_file_init (&self->builtins->file, global_obj, core);
   _gum_quick_checksum_init (&self->builtins->checksum, global_obj, core);
   _gum_quick_stream_init (&self->builtins->stream, global_obj, core);
+  _gum_quick_file_init (&self->builtins->file, global_obj, core);
   _gum_quick_socket_init (&self->builtins->socket, global_obj, &self->builtins->stream, core);
 #ifdef HAVE_SQLITE
   _gum_quick_database_init (&self->builtins->database, global_obj, core);
@@ -956,6 +971,8 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   _gum_quick_file_monitor_init (&self->builtins->file_monitor, global_obj, core);
   _gum_quick_subprocess_init (&self->builtins->subprocess, global_obj, core);
   _gum_quick_dbus_init (&self->builtins->dbus, global_obj, core);
+  _gum_quick_os_init (&self->builtins->os, global_obj, &self->builtins->stream,
+      &self->builtins->socket, core);
 
   _gum_quick_core_store_module_data (core, "vm", self);
 
@@ -1075,7 +1092,7 @@ gum_quick_vm_has_pending_activity (GumQuickVm * self)
         core->active_keepalive_timers > 0 ||
         _gum_quick_dbus_has_pending_activity (&self->builtins->dbus) ||
         _gum_quick_file_monitor_has_pending_activity (&self->builtins->file_monitor) ||
-        _gum_quick_glib_has_pending_activity (&self->builtins->glib) ||
+        _gum_quick_os_has_pending_activity (&self->builtins->os) ||
         (self->rt != NULL && JS_IsJobPending (self->rt)) ||
         !g_queue_is_empty (&core->deferred_tick_callbacks))
     {
@@ -1161,7 +1178,7 @@ gum_quick_vm_has_signal_handler (GumQuickVm * self,
     return FALSE;
   }
 
-  return _gum_quick_glib_has_signal_handler (&self->builtins->glib, signum,
+  return _gum_quick_os_has_signal_handler (&self->builtins->os, signum,
       out_dispatch_count);
 }
 
@@ -1179,7 +1196,7 @@ gum_quick_vm_set_external_signal (GumQuickVm * self,
 
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
 
-  idx = _gum_quick_glib_signal_slot_index (signum);
+  idx = _gum_quick_os_signal_slot_index (signum);
   if (idx < 0 ||
       g_atomic_int_get (&self->closing) ||
       g_atomic_int_get (&self->closed))
@@ -1209,7 +1226,7 @@ gum_quick_vm_set_external_signal (GumQuickVm * self,
   {
     prev = self->signal_unhandled[idx];
     self->signal_unhandled[idx] = next;
-    _gum_quick_glib_set_external_signal (&self->builtins->glib, signum,
+    _gum_quick_os_set_external_signal (&self->builtins->os, signum,
         unhandled_handler != NULL);
     ok = TRUE;
   }
@@ -1222,8 +1239,19 @@ gum_quick_vm_set_external_signal (GumQuickVm * self,
   gum_signal_handler_box_unref (prev);
 
   /* Detach or reattach internal GUnixSignalSource outside state_mutex. */
-  if (ok && _gum_quick_vm_is_on_js_thread (self) && _gum_quick_vm_is_live (self))
-    _gum_quick_glib_sync_signal_source (&self->builtins->glib, signum);
+  if (ok)
+  {
+    if (_gum_quick_vm_is_on_js_thread (self))
+    {
+      if (_gum_quick_vm_is_live (self))
+        _gum_quick_os_sync_signal_source (&self->builtins->os, signum);
+    }
+    else
+    {
+      _gum_quick_vm_post_job (self, gum_quick_vm_do_sync_signal_source,
+          GINT_TO_POINTER (signum), NULL);
+    }
+  }
 
   return ok;
 }
@@ -1237,7 +1265,7 @@ gum_quick_vm_deliver_signal (GumQuickVm * self,
 
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
 
-  idx = _gum_quick_glib_signal_slot_index (signum);
+  idx = _gum_quick_os_signal_slot_index (signum);
   if (idx < 0)
     return FALSE;
 
@@ -1249,7 +1277,7 @@ gum_quick_vm_deliver_signal (GumQuickVm * self,
       !g_atomic_int_get (&self->closed))
   {
     gboolean active = g_atomic_int_get (
-        &self->builtins->glib.signal_active_counts[idx]) > 0;
+        &self->builtins->os.signal_active_counts[idx]) > 0;
     if (active || self->signal_pending_deliveries[idx] > 0)
     {
       self->signal_pending_deliveries[idx]++;

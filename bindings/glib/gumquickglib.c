@@ -27,63 +27,19 @@ _gum_quick_glib_init (GumQuickGlib * self,
 void
 _gum_quick_glib_flush (GumQuickGlib * self)
 {
-  _gum_quick_signal_flush (self);
   _gum_quick_object_manager_flush (&self->objects);
 }
 
 void
 _gum_quick_glib_dispose (GumQuickGlib * self)
 {
-  _gum_quick_signal_flush (self);
+  _gum_quick_object_manager_free (&self->objects);
 }
 
 void
 _gum_quick_glib_finalize (GumQuickGlib * self)
 {
-  _gum_quick_signal_finalize (self);
-  _gum_quick_object_manager_free (&self->objects);
-}
-
-gboolean
-_gum_quick_glib_has_pending_activity (GumQuickGlib * self)
-{
-  return _gum_quick_signal_has_pending_activity (self);
-}
-
-gboolean
-_gum_quick_glib_has_signal_handler (GumQuickGlib * self,
-                                    gint signum,
-                                    guint * out_dispatch_count)
-{
-  return _gum_quick_signal_has_handler (self, signum, out_dispatch_count);
-}
-
-gint
-_gum_quick_glib_signal_slot_index (gint signum)
-{
-  return _gum_quick_signal_slot_index (signum);
-}
-
-void
-_gum_quick_glib_set_external_signal (GumQuickGlib * self,
-                                     gint signum,
-                                     gboolean external)
-{
-  _gum_quick_signal_set_external (self, signum, external);
-}
-
-void
-_gum_quick_glib_sync_signal_source (GumQuickGlib * self,
-                                    gint signum)
-{
-  _gum_quick_signal_sync_source (self, signum);
-}
-
-gboolean
-_gum_quick_glib_dispatch_signal (GumQuickGlib * self,
-                                 gint signum)
-{
-  return _gum_quick_signal_dispatch (self, signum);
+  (void) self;
 }
 
 JSValue

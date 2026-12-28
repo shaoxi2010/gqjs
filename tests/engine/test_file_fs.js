@@ -33,9 +33,12 @@
     T.throws(() => File.writeAllBytes('/nonexistent_dir_gqjs_xyz/a', [1]));
   });
 
-  T.test('File.replaceContents atomic async write, writeSysfs direct write, and File.mmap zero-copy', async () => {
+  T.test('File.replaceContents, async File.openRead/openWrite chunked streams, and Os.Unix.mmap', async () => {
     const fAtomic = Path.join(workDir, 'atomic.dat');
-    const fSysfs = Path.join(workDir, 'sysfs.val');
+    const fStreamed = Path.join(workDir, 'chunked.bin');
+
+    T.eq('writeSysfs' in File, false, 'File.writeSysfs must not be exposed on core File');
+    T.eq('mmap' in File, false, 'File.mmap must not be exposed on core File');
 
     await File.replaceContents(fAtomic, 'FIRST_VERSION_LONG');
     T.eq(File.readAllText(fAtomic), 'FIRST_VERSION_LONG');
@@ -44,17 +47,60 @@
 
     const payload = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]);
     await File.replaceContents(fAtomic, payload.buffer);
-    const mapped = File.mmap(fAtomic);
-    T.bufEq(mapped, payload);
+    T.bufEq(Os.Unix.mmap(fAtomic), payload);
 
-    T.eq(File.writeSysfs(fSysfs, '128'), 3);
-    T.eq(File.readAllText(fSysfs), '128');
-    T.eq(File.writeSysfs(fSysfs, new Uint8Array([0x39, 0x39]).buffer), 2);
-    T.eq(File.readAllText(fSysfs), '99');
+    /* Async chunked stream write + append + chunked read via standard InputStream/OutputStream */
+    const out = await File.openWrite(fStreamed, { private: true });
+    T.ok(out instanceof OutputStream);
+    try {
+      await out.writeAll(new Uint8Array([1, 2, 3, 4]));
+      await out.writeAll(new Uint8Array([5, 6, 7, 8]));
+    } finally {
+      await out.close();
+    }
+    T.eq(Fs.stat(fStreamed).mode & 0o777, 0o600);
+
+    const app = await File.openWrite(fStreamed, { append: true });
+    try {
+      await app.writeAll(new Uint8Array([9, 10]));
+    } finally {
+      await app.close();
+    }
+
+    const inp = await File.openRead(fStreamed);
+    T.ok(inp instanceof InputStream);
+    const collected = [];
+    try {
+      while (true) {
+        const chunk = await inp.read(3);
+        if (chunk.byteLength === 0)
+          break;
+        collected.push(...new Uint8Array(chunk));
+      }
+    } finally {
+      await inp.close();
+    }
+    T.deepEq(collected, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    /* openRead/openWrite backup, cancellation & structured error codes */
+    const bakOut = await File.openWrite(fStreamed, { makeBackup: true });
+    try {
+      await bakOut.writeAll(new Uint8Array([0xaa]));
+    } finally {
+      await bakOut.close();
+    }
+    T.eq(Fs.exists(fStreamed + '~'), true);
+    T.bufEq(File.readAllBytes(fStreamed), [0xaa]);
+
+    const openNoent = await T.rejects(() => File.openRead('/nonexistent_gqjs_open_xyz'));
+    T.eq(openNoent.code, 'ENOENT');
+    const openDir = await T.rejects(() => File.openRead(workDir));
+    T.eq(openDir.code, 'EISDIR');
+    const openAborted = await T.rejects(() => File.openRead(fStreamed, { signal: AbortSignal.abort('stop-open') }));
+    T.eq(openAborted, 'stop-open');
 
     await T.rejects(() => File.replaceContents('/nonexistent_dir_gqjs_xyz/f', 'x'));
-    T.throws(() => File.writeSysfs('/nonexistent_dir_gqjs_xyz/brightness', '1'));
-    T.throws(() => File.mmap('/nonexistent_gqjs_mmap_xyz'));
+    T.throws(() => Os.Unix.mmap('/nonexistent_gqjs_mmap_xyz'));
   });
 
   T.test('Streaming new File(): write/flush/seek/tell, >256B readLine, readBytes/Text remainder, UTF-8 rewind, closed errors', () => {
@@ -284,21 +330,24 @@
 
     const emptyPath = Path.join(workDir, 'empty_mmap.bin');
     File.writeAllBytes(emptyPath, new ArrayBuffer(0));
-    const emptyBuf = File.mmap(emptyPath);
-    T.eq(emptyBuf.byteLength, 0);
+    T.eq(Os.Unix.mmap(emptyPath).byteLength, 0);
 
     const roPath = Path.join(workDir, 'readonly_mmap.bin');
     File.writeAllText(roPath, 'ABCD');
     Fs.chmod(roPath, 0o444);
     try {
-      const roBuf = File.mmap(roPath);
+      const roBuf = Os.Unix.mmap(roPath);
       const view = new Uint8Array(roBuf);
       T.eq(view.length, 4);
       view[0] = 0x5a;
       T.eq(view[0], 0x5a);
+      T.eq(File.readAllText(roPath), 'ABCD');
     } finally {
       Fs.chmod(roPath, 0o644);
     }
+
+    /* Os.Unix.mmap rejects non-regular files (/dev/null & unconnected FIFO) with EINVAL without blocking */
+    T.eq(T.throws(() => Os.Unix.mmap('/dev/null')).code, 'EINVAL');
   });
 
   T.test('RFC 3629 UTF-8 SWAR validation: procfs NUL files, writeAllText symmetry, and invalid offsets', () => {
@@ -356,12 +405,12 @@
       procFile.close();
     }
 
-    /* File.mmap on read-only file produces writable COW ArrayBuffer without altering disk */
+    /* Os.Unix.mmap (O_RDONLY COW) keeps disk immutable and never blocks on FIFO */
     const roPath = Path.join(workDir, 'ro_mmap.bin');
     File.writeAllText(roPath, 'ABCD');
     Fs.chmod(roPath, 0o444);
     try {
-      const mapped = File.mmap(roPath);
+      const mapped = Os.Unix.mmap(roPath);
       const u8 = new Uint8Array(mapped);
       T.eq(u8.length, 4);
       u8[0] = 0x5A; /* 'Z' in private COW mapping */
@@ -421,7 +470,15 @@
     T.eq(T.throws(() => Fs.stat(Path.join(workDir, 'nope'))).code, 'ENOENT');
     T.eq(T.throws(() => File.readAllText(Path.join(workDir, 'nope'))).code, 'ENOENT');
     T.eq(T.throws(() => new File(Path.join(workDir, 'nope'), 'rb')).code, 'ENOENT');
-    T.eq(T.throws(() => File.mmap(workDir)).code, 'EISDIR');
+    T.eq(T.throws(() => Os.Unix.mmap(workDir)).code, 'EISDIR');
+    const fifoPath = Path.join(workDir, 'test_mmap.fifo');
+    const mkfifoRes = await Subprocess.exec(['mkfifo', fifoPath]);
+    T.eq(mkfifoRes.status, 0);
+    try {
+      T.eq(T.throws(() => Os.Unix.mmap(fifoPath)).code, 'EINVAL');
+    } finally {
+      Fs.unlink(fifoPath);
+    }
     T.eq(T.throws(() => Fs.rmdir(workDir)).code, 'ENOTEMPTY');
     T.eq(T.throws(() => Process.chdir(Path.join(workDir, 'nope'))).code, 'ENOENT');
 
@@ -434,12 +491,33 @@
       roHandle.close();
     }
 
+    /* Regression: Os.Unix.mmap ArrayBuffer blocks QuickJS transfer() UAF/leak,
+     * while normal heap ArrayBuffer & 0-byte mmap transfer cleanly. */
+    const mappedAb = Os.Unix.mmap(fAsync);
+    T.ok(mappedAb.byteLength > 0);
+    T.throws(() => mappedAb.transfer(), /cannot transfer an mmap-backed ArrayBuffer/);
+    T.throws(() => mappedAb.transfer(mappedAb.byteLength + 64), /cannot transfer an mmap-backed ArrayBuffer/);
+    T.throws(() => mappedAb.transferToFixedLength(), /cannot transfer an mmap-backed ArrayBuffer/);
+    T.throws(() => ArrayBuffer.prototype.transfer.call(mappedAb, 64), /cannot transfer an mmap-backed ArrayBuffer/);
+
+    const copiedAb = File.readAllBytes(fAsync);
+    const xferred = copiedAb.transfer();
+    T.eq(xferred.byteLength, mappedAb.byteLength);
+
+    /* Regression: File.openWrite rejects append + makeBackup and catches throwing getters */
+    await T.rejects(() => File.openWrite(fAsync, { append: true, makeBackup: true }), /makeBackup/);
+    const getterErr = await T.rejects(() => File.openWrite(fAsync, {
+      get append() { throw new Error('getter_boom'); },
+    }));
+    T.match(getterErr.message, /getter_boom/);
+
     /* Regression: File.readContents handles empty file & rejects invalid UTF-8 cleanly */
     const fEmpty = Path.join(workDir, 'empty_async.bin');
     File.writeAllBytes(fEmpty, new ArrayBuffer(0));
     const emptyBin = await File.readContents(fEmpty);
     T.ok(emptyBin instanceof ArrayBuffer && emptyBin.byteLength === 0);
     T.eq(await File.readContents(fEmpty, 'utf8'), '');
+    T.eq(Os.Unix.mmap(fEmpty).transfer(8).byteLength, 8);
 
     const fBadUtf8 = Path.join(workDir, 'bad_utf8_async.bin');
     File.writeAllBytes(fBadUtf8, new Uint8Array([0xff, 0xfe]));

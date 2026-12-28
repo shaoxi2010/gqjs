@@ -123,13 +123,13 @@ GUM_API void gum_quick_vm_bind_current_thread (GumQuickVm * self);
 
 GUM_API gboolean gum_quick_vm_has_pending_activity (GumQuickVm * self);
 /*
- * Thread-safe check whether JS currently watches @signum via Process.onSignal().
+ * Thread-safe check whether JS currently watches @signum via Os.Unix.onSignal().
  * Optional @out_dispatch_count receives the cumulative JS dispatch count for @signum.
  */
 GUM_API gboolean gum_quick_vm_has_signal_handler (GumQuickVm * self,
     gint signum, guint * out_dispatch_count);
 /*
- * Opt @signum into host-managed delivery so Process.onSignal(@signum, ...)
+ * Opt @signum into host-managed delivery so Os.Unix.onSignal(@signum, ...)
  * does not attach a second GUnixSignalSource that could race with a host signal
  * thread. Pass a non-NULL @unhandled_handler to enable (invoked if a queued
  * delivery finds no active JS watcher) or NULL to restore internal delivery.

@@ -4,11 +4,11 @@
  * Example 05: All-in-one Linux edge / system agent script (zero npm / zero native addons)
  *
  * Showcases gqjs's clean functional JS standard library working together:
- *  - System / Process / Path : host info, clocks, PID, UNIX signal watcher (Process.onSignal)
+ *  - System / Process / Path / Os.Unix : host info, clocks, PID, UNIX signal watcher (Os.Unix.onSignal)
  *  - KeyFile + Fs.watch      : INI config + live inotify hot-reload
  *  - File.replaceContents    : crash-safe atomic snapshot persistence
  *  - SqliteDatabase          : local persistent SQLite telemetry store & SQL aggregation
- *  - Socket (Unix domain)    : async local RPC server & client over GIO streams
+ *  - Os.Unix.Socket          : async local RPC server & client over GIO streams
  *  - Subprocess              : async command execution + shellQuote / parseArgv
  *  - Crypto / Base64 / Fs.Dir: UUIDv4, SHA-256 integrity hash, Base64, directory iteration
  *
@@ -156,7 +156,7 @@ function removeTree(dirPath) {
       throw new Error(`probe failed: ${JSON.stringify(probe)}`);
 
     /* 4. Serve status over an async Unix-domain Socket + query it as a client */
-    listener = await Socket.listen({ family: 'unix', path: sockPath });
+    listener = await Os.Unix.Socket.listen({ path: sockPath });
 
     const serverTask = (async () => {
       const conn = await listener.accept();
@@ -175,7 +175,7 @@ function removeTree(dirPath) {
       }
     })();
 
-    const cli = await Socket.connect({ family: 'unix', path: sockPath });
+    const cli = await Os.Unix.Socket.connect({ path: sockPath });
     let rpcReply;
     try {
       await cli.output.writeAll(utf8Encoder.encode('STATUS\n'));
@@ -188,7 +188,7 @@ function removeTree(dirPath) {
     if (rpcReply.req !== 'STATUS' || rpcReply.threshold !== 65 || rpcReply.cpuAvg !== 45)
       throw new Error(`unexpected socket RPC reply: ${JSON.stringify(rpcReply)}`);
 
-    /* 5. Atomic snapshot + SHA-256 integrity hash + Base64 token + Process.onSignal */
+    /* 5. Atomic snapshot + SHA-256 integrity hash + Base64 token + Os.Unix.onSignal */
     const snapText = JSON.stringify(rpcReply, null, 2);
     await File.replaceContents(snapPath, snapText);
     const snapHash = Crypto.hash('sha256', File.readAllBytes(snapPath));
@@ -200,7 +200,7 @@ function removeTree(dirPath) {
     let sigReceived = false;
     let onSig;
     const sigDone = new Promise(resolve => { onSig = resolve; });
-    sigWatcher = Process.onSignal('SIGUSR1', () => {
+    sigWatcher = Os.Unix.onSignal('SIGUSR1', () => {
       sigReceived = true;
       onSig();
       return false; // auto-cancel after handling once
@@ -208,7 +208,7 @@ function removeTree(dirPath) {
     await Subprocess.exec(['kill', '-USR1', String(Process.getPid())]);
     await withTimeout(sigDone, 3000, 'SIGUSR1 delivery');
     if (!sigReceived || !sigWatcher.isCancelled)
-      throw new Error('Process.onSignal check failed');
+      throw new Error('Os.Unix.onSignal check failed');
 
     /* 6. Iterate workspace directory using Fs.openDir() + for..of + Fs.stat() */
     const files = [];

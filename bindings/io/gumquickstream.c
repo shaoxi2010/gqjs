@@ -8,9 +8,6 @@
 
 #include "gumquickmacros.h"
 
-#include <gio/gunixinputstream.h>
-#include <gio/gunixoutputstream.h>
-
 typedef struct _GumQuickCloseIOStreamOperation GumQuickCloseIOStreamOperation;
 
 typedef struct _GumQuickCloseInputOperation GumQuickCloseInputOperation;
@@ -107,12 +104,6 @@ static void gum_quick_write_operation_start (GumQuickWriteOperation * self);
 static void gum_quick_write_operation_finish (GOutputStream * stream,
     GAsyncResult * result, GumQuickWriteOperation * self);
 
-GUMJS_DECLARE_CONSTRUCTOR (gumjs_unix_input_stream_construct)
-GUMJS_DECLARE_CONSTRUCTOR (gumjs_unix_output_stream_construct)
-
-static gboolean gum_quick_unix_stream_ctor_args_parse (GumQuickArgs * args,
-    gint * fd, gboolean * auto_close);
-
 static const JSClassDef gumjs_io_stream_def =
 {
   .class_name = "IOStream",
@@ -152,25 +143,13 @@ static const JSCFunctionListEntry gumjs_output_stream_entries[] =
   JS_CFUNC_DEF ("_writeAll", 0, gumjs_output_stream_write_all),
 };
 
-static const JSClassDef gumjs_unix_input_stream_def =
-{
-  .class_name = "UnixInputStream",
-  .finalizer = _gum_quick_object_finalize,
-};
-
-static const JSClassDef gumjs_unix_output_stream_def =
-{
-  .class_name = "UnixOutputStream",
-  .finalizer = _gum_quick_object_finalize,
-};
-
 void
 _gum_quick_stream_init (GumQuickStream * self,
                         JSValue ns,
                         GumQuickCore * core)
 {
   JSContext * ctx = core->ctx;
-  JSValue proto, ctor, input_stream_proto, output_stream_proto;
+  JSValue proto, ctor;
 
   self->core = core;
 
@@ -189,7 +168,7 @@ _gum_quick_stream_init (GumQuickStream * self,
 
   _gum_quick_create_class (ctx, &gumjs_input_stream_def, core,
       &self->input_stream_class, &proto);
-  input_stream_proto = proto;
+  self->input_stream_proto = JS_DupValue (ctx, proto);
   ctor = JS_NewCFunction2 (ctx, gumjs_input_stream_construct,
       gumjs_input_stream_def.class_name, 0, JS_CFUNC_constructor, 0);
   JS_SetConstructor (ctx, ctor, proto);
@@ -200,7 +179,7 @@ _gum_quick_stream_init (GumQuickStream * self,
 
   _gum_quick_create_class (ctx, &gumjs_output_stream_def, core,
       &self->output_stream_class, &proto);
-  output_stream_proto = proto;
+  self->output_stream_proto = JS_DupValue (ctx, proto);
   ctor = JS_NewCFunction2 (ctx, gumjs_output_stream_construct,
       gumjs_output_stream_def.class_name, 0, JS_CFUNC_constructor, 0);
   JS_SetConstructor (ctx, ctor, proto);
@@ -208,24 +187,6 @@ _gum_quick_stream_init (GumQuickStream * self,
       G_N_ELEMENTS (gumjs_output_stream_entries));
   JS_DefinePropertyValueStr (ctx, ns, gumjs_output_stream_def.class_name, ctor,
       JS_PROP_C_W_E);
-
-  _gum_quick_create_subclass (ctx, &gumjs_unix_input_stream_def,
-      self->input_stream_class, input_stream_proto, core,
-      &self->native_input_stream_class, &proto);
-  ctor = JS_NewCFunction2 (ctx, gumjs_unix_input_stream_construct,
-      gumjs_unix_input_stream_def.class_name, 1, JS_CFUNC_constructor, 0);
-  JS_SetConstructor (ctx, ctor, proto);
-  JS_DefinePropertyValueStr (ctx, ns, gumjs_unix_input_stream_def.class_name,
-      ctor, JS_PROP_C_W_E);
-
-  _gum_quick_create_subclass (ctx, &gumjs_unix_output_stream_def,
-      self->output_stream_class, output_stream_proto, core,
-      &self->native_output_stream_class, &proto);
-  ctor = JS_NewCFunction2 (ctx, gumjs_unix_output_stream_construct,
-      gumjs_unix_output_stream_def.class_name, 1, JS_CFUNC_constructor, 0);
-  JS_SetConstructor (ctx, ctor, proto);
-  JS_DefinePropertyValueStr (ctx, ns, gumjs_unix_output_stream_def.class_name,
-      ctor, JS_PROP_C_W_E);
 
   {
     JSValue sym_in = JS_NewSymbol (ctx, "gumqjs.cachedInput", false);
@@ -266,6 +227,8 @@ _gum_quick_stream_dispose (GumQuickStream * self)
   }
 
   JS_FreeValue (ctx, self->io_stream_proto);
+  JS_FreeValue (ctx, self->input_stream_proto);
+  JS_FreeValue (ctx, self->output_stream_proto);
 }
 
 void
@@ -916,86 +879,4 @@ gum_quick_write_operation_finish (GOutputStream * stream,
   _gum_quick_scope_leave (&scope);
 
   _gum_quick_object_operation_finish (op);
-}
-
-static JSValue
-gum_quick_unix_stream_construct (JSContext * ctx,
-                                 JSValueConst new_target,
-                                 GumQuickArgs * args,
-                                 GumQuickCore * core,
-                                 gboolean is_output)
-{
-  GumQuickStream * parent = gumjs_get_parent_module (core);
-  JSValue wrapper, proto;
-  gint fd;
-  gboolean auto_close;
-  gpointer stream;
-
-  if (!gum_quick_unix_stream_ctor_args_parse (args, &fd, &auto_close))
-    return JS_EXCEPTION;
-
-  proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
-  if (JS_IsException (proto))
-    return JS_EXCEPTION;
-  wrapper = JS_NewObjectProtoClass (ctx, proto, is_output
-      ? parent->native_output_stream_class
-      : parent->native_input_stream_class);
-  JS_FreeValue (ctx, proto);
-  if (JS_IsException (wrapper))
-    return JS_EXCEPTION;
-
-  stream = is_output
-      ? (gpointer) g_unix_output_stream_new (fd, auto_close)
-      : (gpointer) g_unix_input_stream_new (fd, auto_close);
-  _gum_quick_object_manager_add (&parent->objects, ctx, wrapper, stream);
-
-  return wrapper;
-}
-
-GUMJS_DEFINE_CONSTRUCTOR (gumjs_unix_input_stream_construct)
-{
-  return gum_quick_unix_stream_construct (ctx, new_target, args, core, FALSE);
-}
-
-GUMJS_DEFINE_CONSTRUCTOR (gumjs_unix_output_stream_construct)
-{
-  return gum_quick_unix_stream_construct (ctx, new_target, args, core, TRUE);
-}
-
-static gboolean
-gum_quick_unix_stream_ctor_args_parse (GumQuickArgs * args,
-                                       gint * fd,
-                                       gboolean * auto_close)
-{
-  JSValue options = JS_NULL;
-
-  if (!_gum_quick_args_parse (args, "i|O?", fd, &options))
-    return FALSE;
-  if (*fd < 0)
-  {
-    _gum_quick_throw_literal (args->ctx, "invalid file descriptor");
-    return FALSE;
-  }
-
-  *auto_close = FALSE;
-  if (!JS_IsNull (options))
-  {
-    JSContext * ctx = args->ctx;
-    GumQuickCore * core = args->core;
-    JSValue val;
-    gboolean valid = TRUE;
-
-    val = JS_GetProperty (ctx, options, GUM_QUICK_CORE_ATOM (core, autoClose));
-    if (JS_IsException (val))
-      return FALSE;
-    if (!JS_IsUndefined (val))
-      valid = _gum_quick_boolean_get (ctx, val, auto_close);
-    JS_FreeValue (ctx, val);
-
-    if (!valid)
-      return FALSE;
-  }
-
-  return TRUE;
 }

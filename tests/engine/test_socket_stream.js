@@ -112,9 +112,9 @@
     }
   });
 
-  T.test('Unix domain sockets: filesystem path & Linux abstract namespace + 8 concurrent clients', async () => {
+  T.test('Os.Unix.Socket: filesystem path & Linux abstract namespace + 8 concurrent clients', async () => {
     const sockPath = Path.join(workDir, 'test.sock');
-    const listener = await Socket.listen({ family: 'unix', path: sockPath });
+    const listener = await Os.Unix.Socket.listen({ path: sockPath });
     T.eq(listener.path, sockPath);
 
     const serverTask = (async () => {
@@ -128,7 +128,7 @@
     })();
 
     const results = await Promise.all([0, 1, 2, 3, 4, 5, 6, 7].map(async idx => {
-      const c = await Socket.connect({ family: 'unix', path: sockPath });
+      const c = await Os.Unix.Socket.connect({ path: sockPath });
       await c.output.writeAll([idx, idx + 1, idx + 2, idx + 3]);
       const got = new Uint8Array(await c.input.readAll(4));
       await c.close();
@@ -142,9 +142,9 @@
 
     /* Linux abstract UNIX socket namespace */
     const absName = `gqjs_abs_${Process.getPid()}_${System.getMonotonicTime()}`;
-    const absListener = await Socket.listen({ family: 'unix', type: 'abstract', path: absName });
+    const absListener = await Os.Unix.Socket.listen({ type: 'abstract', path: absName });
     const absAcc = absListener.accept();
-    const absCli = await Socket.connect({ family: 'unix', type: 'abstract', path: absName });
+    const absCli = await Os.Unix.Socket.connect({ type: 'abstract', path: absName });
     const absSrv = await absAcc;
     const [aw, ar] = await Promise.all([
       absCli.output.writeAll([0xca, 0xfe, 0xba, 0xbe]),
@@ -186,10 +186,29 @@
 
   T.test('Socket error & exception paths: bad options, refused port, closed listener accept', async () => {
     await T.rejects(() => Socket.listen({ family: 'bogus-family' }), /invalid/i);
+    await T.rejects(() => Socket.listen({ family: 'unix', path: '/tmp/x' }), /Os\.Unix\.Socket/);
+    await T.rejects(() => Socket.connect({ family: 'unix', path: '/tmp/x' }), /Os\.Unix\.Socket/);
+    await T.rejects(() => Socket.bind({ family: 'unix', path: '/tmp/x' }), /Os\.Unix\.Socket/);
+    await T.rejects(() => Socket.listen({ path: '/tmp/x' }), /Os\.Unix\.Socket/);
+    await T.rejects(() => Socket.listen({ type: 'anonymous' }), /Os\.Unix\.Socket/);
+    await T.rejects(() => Socket.connect({ type: 'abstract' }), /Os\.Unix\.Socket/);
+    await T.rejects(() => Socket.bind({ type: 'anonymous' }), /Os\.Unix\.Socket/);
     await T.rejects(() => Socket.listen({ family: 'ipv4', host: '999.999.999.999', port: 0 }), /invalid host/i);
-    await T.rejects(() => Socket.listen({ family: 'unix', type: 'bogus-unix-type', path: '/tmp/x' }), /invalid/i);
+    await T.rejects(() => Os.Unix.Socket.listen({ type: 'bogus-unix-type', path: '/tmp/x' }), /invalid/i);
+    await T.rejects(() => Os.Unix.Socket.listen({ type: 'path\0junk', path: '/tmp/x' }), /invalid/i);
+    await T.rejects(() => Os.Unix.Socket.listen({ path: '/tmp/' + 'a'.repeat(120) }), /too long/i);
+    await T.rejects(() => Os.Unix.Socket.listen({ type: 'anonymous', path: 'foo' }), /anonymous/i);
+    await T.rejects(() => Os.Unix.Socket.connect({ type: 'anonymous' }), /anonymous/i);
+    await T.rejects(() => Os.Unix.Socket.listen({ path: '' }), /non-empty path/i);
+    T.throws(() => Os.Unix.onSignal('SIGTERM\0junk', () => {}), /unsupported signal/i);
+    const badProtoStream = Reflect.construct(
+      Os.Unix.InputStream,
+      [0, { autoClose: false }],
+      Object.assign(function () {}, { prototype: 42 }),
+    );
+    T.eq(typeof badProtoStream.read, 'function');
     await T.rejects(() => Socket.connect({ family: 'bogus-family', host: '127.0.0.1', port: 80 }), /invalid/i);
-    await T.rejects(() => Socket.connect({ family: 'unix', path: Path.join(workDir, 'does_not_exist.sock') }));
+    await T.rejects(() => Os.Unix.Socket.connect({ path: Path.join(workDir, 'does_not_exist.sock') }));
 
     /* Connect to a port we just bound and closed -> ECONNREFUSED */
     const temp = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
@@ -205,14 +224,17 @@
     await acceptRejected;
   });
 
-  T.test('Socket.type(), localAddress(), peerAddress() on real FDs & invalid FDs', async () => {
-    /* Invalid FD returns null without throwing */
-    T.eq(Socket.type(-1), null);
-    T.eq(Socket.type(99999), null);
-    T.eq(Socket.localAddress(-1), null);
-    T.eq(Socket.peerAddress(-1), null);
+  T.test('Os.Unix.Socket.type(), localAddress(), peerAddress() on real FDs & invalid FDs', async () => {
+    for (const removed of ['type', 'localAddress', 'peerAddress'])
+      T.eq(removed in Socket, false, `Socket.${removed} must live on Os.Unix.Socket`);
 
-    /* Create real TCP, UDP, and Unix sockets via Socket APIs to verify fd introspection */
+    /* Invalid FD returns null without throwing */
+    T.eq(Os.Unix.Socket.type(-1), null);
+    T.eq(Os.Unix.Socket.type(99999), null);
+    T.eq(Os.Unix.Socket.localAddress(-1), null);
+    T.eq(Os.Unix.Socket.peerAddress(-1), null);
+
+    /* Create real TCP, UDP, and Unix sockets to verify fd introspection */
     const tcpListener = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
     const accP = tcpListener.accept();
     const tcpClient = await Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: tcpListener.port });
@@ -220,16 +242,16 @@
     const udpSock = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
     const uSockPath = `/tmp/gqjs_introspect_${Process.getPid()}.sock`;
     if (Fs.exists(uSockPath)) Fs.remove(uSockPath);
-    const unixListener = await Socket.listen({ family: 'unix', path: uSockPath });
+    const unixListener = await Os.Unix.Socket.listen({ path: uSockPath });
     const uAccP = unixListener.accept();
-    const unixClient = await Socket.connect({ family: 'unix', path: uSockPath });
+    const unixClient = await Os.Unix.Socket.connect({ path: uSockPath });
     const unixServer = await uAccP;
 
     try {
-      T.eq(Socket.type(tcpClient.fd), 'tcp');
-      T.eq(Socket.type(udpSock.fd), 'udp');
-      T.eq(Socket.type(unixServer.fd), 'unix:stream');
-      const uAddr = Socket.localAddress(unixServer.fd);
+      T.eq(Os.Unix.Socket.type(tcpClient.fd), 'tcp');
+      T.eq(Os.Unix.Socket.type(udpSock.fd), 'udp');
+      T.eq(Os.Unix.Socket.type(unixServer.fd), 'unix:stream');
+      const uAddr = Os.Unix.Socket.localAddress(unixServer.fd);
       T.ok(uAddr !== null && uAddr.path === uSockPath);
     } finally {
       await unixClient.close();
@@ -244,13 +266,13 @@
   });
 
   T.test('Socket & Stream hardening regressions (UnixStream options, unix family, port bounds)', async () => {
-    /* UnixInputStream/UnixOutputStream over connected socket fd with autoClose:false */
+    /* Os.Unix.InputStream/OutputStream over connected socket fd with autoClose:false */
     const l = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
     const ap = l.accept();
     const c = await Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: l.port });
     const s = await ap;
-    const inp = new UnixInputStream(s.fd, { autoClose: false });
-    const out = new UnixOutputStream(c.fd, { autoClose: false });
+    const inp = new Os.Unix.InputStream(s.fd, { autoClose: false });
+    const out = new Os.Unix.OutputStream(c.fd, { autoClose: false });
     await out.writeAll(new Uint8Array([0x2a]).buffer);
     const got = await inp.read(1);
     T.bufEq(got, [0x2a]);
@@ -260,10 +282,11 @@
     await s.close();
     await l.close();
 
-    /* P1-24: family:'unix' without path must reject (never bind IPv6 ::) */
-    await T.rejects(() => Socket.listen({ family: 'unix' }));
+    /* P1-24: Os.Unix.Socket without path must reject (never bind IPv6 ::) */
+    await T.rejects(() => Os.Unix.Socket.listen({}));
     await T.rejects(() => Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 70000 }));
-    await T.rejects(() => Socket.connect({ family: 'unix' }));
+    await T.rejects(() => Os.Unix.Socket.connect({}));
+    await T.rejects(() => Os.Unix.Socket.bind({}));
   });
 
   T.test('SocketConnection metadata/options & per-operation AbortSignal/timeout isolation', async () => {
@@ -377,11 +400,11 @@
     await rxCancelled;
     await a.close();
 
-    /* Unix domain datagram socket */
+    /* Unix domain datagram socket via Os.Unix.Socket.bind */
     const uPathA = Path.join(workDir, 'dgram_a.sock');
     const uPathB = Path.join(workDir, 'dgram_b.sock');
-    const ua = await Socket.bind({ family: 'unix', path: uPathA });
-    const ub = await Socket.bind({ family: 'unix', path: uPathB });
+    const ua = await Os.Unix.Socket.bind({ path: uPathA });
+    const ub = await Os.Unix.Socket.bind({ path: uPathB });
     T.eq(ua.path, uPathA);
     T.eq(ua.port, null);
     const urxP = ub.receive(256, { timeout: 1000 });
@@ -536,15 +559,18 @@
     await T.rejects(() => Socket.bind({ family: 'ipv4', host: '::1', port: 0 }));
 
     /* Unix anonymous listener does not crash or cast to GInetSocketAddress */
-    const anon = await Socket.listen({ family: 'unix', type: 'anonymous' });
+    const anon = await Os.Unix.Socket.listen({ type: 'anonymous' });
     T.ok(!Object.getOwnPropertyNames(anon).includes('$r'));
     await anon.close();
+    await T.rejects(() => Os.Unix.Socket.listen(null));
+    await T.rejects(() => Os.Unix.Socket.connect(null));
+    await T.rejects(() => Os.Unix.Socket.bind(null));
 
-    /* UnixInputStream / UnixOutputStream fd >= 0 guard and optional null options */
-    T.throws(() => new UnixInputStream(-1));
-    T.throws(() => new UnixOutputStream(-1));
-    T.throws(() => new UnixInputStream(NaN));
-    const stdinWrap = new UnixInputStream(0, null);
+    /* Os.Unix.InputStream / OutputStream fd >= 0 guard and optional null options */
+    T.throws(() => new Os.Unix.InputStream(-1));
+    T.throws(() => new Os.Unix.OutputStream(-1));
+    T.throws(() => new Os.Unix.InputStream(NaN));
+    const stdinWrap = new Os.Unix.InputStream(0, null);
     T.ok(!Object.getOwnPropertyNames(stdinWrap).includes('$r'));
 
     /* IOStream caches substreams via private symbols (no $i / $o / $r string props) */

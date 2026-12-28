@@ -7,19 +7,32 @@
 #include "gumquickfile.h"
 
 #include "gumquickmacros.h"
+#include "gumquickstream.h"
 
 #include <errno.h>
-#include <fcntl.h>
+#include <glib/gstdio.h>
 #include <limits.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#ifdef G_OS_UNIX
+# include <fcntl.h>
+#endif
+
+#ifdef _MSC_VER
+typedef __int64 GumFileOffset;
+# define gum_ftello(fp) _ftelli64 (fp)
+# define gum_fseeko(fp, off, whence) _fseeki64 ((fp), (off), (whence))
+#else
+typedef off_t GumFileOffset;
+# define gum_ftello(fp) ftello (fp)
+# define gum_fseeko(fp, off, whence) fseeko ((fp), (off), (whence))
+#endif
 
 typedef struct _GumFile GumFile;
 typedef struct _GumQuickReadContentsOperation GumQuickReadContentsOperation;
 typedef struct _GumQuickReplaceContentsOperation
     GumQuickReplaceContentsOperation;
+typedef struct _GumQuickOpenReadOperation GumQuickOpenReadOperation;
+typedef struct _GumQuickOpenWriteOperation GumQuickOpenWriteOperation;
 
 struct _GumFile
 {
@@ -42,6 +55,21 @@ struct _GumQuickReplaceContentsOperation
   GFileCreateFlags create_flags;
 };
 
+struct _GumQuickOpenReadOperation
+{
+  GumQuickModuleOperation operation;
+  gchar * path;
+};
+
+struct _GumQuickOpenWriteOperation
+{
+  GumQuickModuleOperation operation;
+  gchar * path;
+  gboolean append;
+  gboolean make_backup;
+  GFileCreateFlags create_flags;
+};
+
 GUMJS_DECLARE_FUNCTION (gumjs_file_read_all_bytes)
 GUMJS_DECLARE_FUNCTION (gumjs_file_read_all_text)
 GUMJS_DECLARE_FUNCTION (gumjs_file_read_contents)
@@ -60,9 +88,16 @@ static void gum_quick_replace_contents_op_start (
     GumQuickReplaceContentsOperation * self);
 static void gum_quick_replace_contents_op_finish (GObject * source,
     GAsyncResult * result, GumQuickReplaceContentsOperation * self);
-GUMJS_DECLARE_FUNCTION (gumjs_file_write_sysfs)
-GUMJS_DECLARE_FUNCTION (gumjs_file_mmap)
-static void gum_quick_mmap_ab_free (JSRuntime * rt, void * opaque, void * ptr);
+GUMJS_DECLARE_FUNCTION (gumjs_file_open_read)
+static void gum_quick_open_read_op_dispose (GumQuickOpenReadOperation * self);
+static void gum_quick_open_read_op_start (GumQuickOpenReadOperation * self);
+static void gum_quick_open_read_op_finish (GObject * source,
+    GAsyncResult * result, GumQuickOpenReadOperation * self);
+GUMJS_DECLARE_FUNCTION (gumjs_file_open_write)
+static void gum_quick_open_write_op_dispose (GumQuickOpenWriteOperation * self);
+static void gum_quick_open_write_op_start (GumQuickOpenWriteOperation * self);
+static void gum_quick_open_write_op_finish (GObject * source,
+    GAsyncResult * result, GumQuickOpenWriteOperation * self);
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_file_construct)
 GUMJS_DECLARE_FINALIZER (gumjs_file_finalize)
@@ -97,8 +132,8 @@ static const JSCFunctionListEntry gumjs_file_module_entries[] =
   JS_CFUNC_DEF ("writeAllBytes", 2, gumjs_file_write_all_bytes),
   JS_CFUNC_DEF ("writeAllText", 2, gumjs_file_write_all_text),
   JS_CFUNC_DEF ("_replaceContents", 5, gumjs_file_replace_contents),
-  JS_CFUNC_DEF ("writeSysfs", 2, gumjs_file_write_sysfs),
-  JS_CFUNC_DEF ("mmap", 1, gumjs_file_mmap),
+  JS_CFUNC_DEF ("_openRead", 2, gumjs_file_open_read),
+  JS_CFUNC_DEF ("_openWrite", 5, gumjs_file_open_write),
 };
 
 static const JSCFunctionListEntry gumjs_file_entries[] =
@@ -319,10 +354,11 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_file_construct)
   if (JS_IsException (wrapper))
     goto propagate_exception;
 
-  handle = fopen (filename, mode);
+  handle = g_fopen (filename, mode);
   if (handle == NULL)
     goto fopen_failed;
 
+#ifdef FD_CLOEXEC
   {
     int fd = fileno (handle);
     if (fd >= 0)
@@ -332,6 +368,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_file_construct)
         fcntl (fd, F_SETFD, flags | FD_CLOEXEC);
     }
   }
+#endif
 
   file = gum_file_new (handle);
 
@@ -367,12 +404,12 @@ GUMJS_DEFINE_FINALIZER (gumjs_file_finalize)
 GUMJS_DEFINE_FUNCTION (gumjs_file_tell)
 {
   GumFile * self;
-  off_t pos;
+  GumFileOffset pos;
 
   if (!gum_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  pos = ftello (self->handle);
+  pos = gum_ftello (self->handle);
   if (pos < 0)
   {
     int saved = errno;
@@ -395,7 +432,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_seek)
   if (!_gum_quick_args_parse (args, "z|i", &offset, &whence))
     return JS_EXCEPTION;
 
-  if (fseeko (self->handle, (off_t) offset, whence) == -1)
+  if (gum_fseeko (self->handle, (GumFileOffset) offset, whence) == -1)
   {
     int saved = errno;
     return _gum_quick_throw_errno (ctx, saved, "%s", g_strerror (saved));
@@ -550,7 +587,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_text)
   GumFile * self;
   gboolean read_all;
   gsize n = 0;
-  off_t start_pos;
+  GumFileOffset start_pos;
   guint8 * data = NULL;
   gsize len = 0, cap = 0;
   int err = 0;
@@ -567,7 +604,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_text)
       return _gum_quick_throw_literal (ctx, "read size too large");
   }
 
-  start_pos = ftello (self->handle);
+  start_pos = gum_ftello (self->handle);
   if (!gum_file_read_data (self, read_all, n, &data, &len, &cap, &err))
     return _gum_quick_throw_errno (ctx, err, "%s",
         err == ENOMEM ? "out of memory" : g_strerror (err));
@@ -580,7 +617,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_text)
 
   result = gum_file_bytes_to_utf8_string (ctx, (const gchar *) data, len);
   if (JS_IsException (result) && start_pos >= 0)
-    fseeko (self->handle, start_pos, SEEK_SET);
+    gum_fseeko (self->handle, start_pos, SEEK_SET);
 
   g_free (data);
   return result;
@@ -590,7 +627,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_line)
 {
   JSValue result;
   GumFile * self;
-  off_t start_pos;
+  GumFileOffset start_pos;
   gsize offset = 0, capacity = 256;
   gchar * buffer;
 
@@ -601,7 +638,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_line)
   if (buffer == NULL)
     return _gum_quick_throw_literal (ctx, "out of memory");
 
-  start_pos = ftello (self->handle);
+  start_pos = gum_ftello (self->handle);
   clearerr (self->handle);
 
   while (TRUE)
@@ -656,7 +693,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_line)
 
   result = gum_file_bytes_to_utf8_string (ctx, buffer, offset);
   if (JS_IsException (result) && start_pos >= 0)
-    fseeko (self->handle, start_pos, SEEK_SET);
+    gum_fseeko (self->handle, start_pos, SEEK_SET);
 
   g_free (buffer);
   return result;
@@ -741,16 +778,16 @@ static gsize
 gum_file_query_num_bytes_available (GumFile * self)
 {
   FILE * handle = self->handle;
-  off_t offset, size;
+  GumFileOffset offset, size;
 
-  offset = ftello (handle);
+  offset = gum_ftello (handle);
   if (offset < 0)
     return 0;
 
-  if (fseeko (handle, 0, SEEK_END) != 0)
+  if (gum_fseeko (handle, 0, SEEK_END) != 0)
     return 0;
-  size = ftello (handle);
-  fseeko (handle, offset, SEEK_SET);
+  size = gum_ftello (handle);
+  gum_fseeko (handle, offset, SEEK_SET);
 
   if (size < 0 || size <= offset)
     return 0;
@@ -961,133 +998,212 @@ gum_quick_replace_contents_op_finish (GObject * source,
   _gum_quick_module_operation_finish (op);
 }
 
-/* Direct write without temp-file rename so /sys and /proc attributes succeed */
-GUMJS_DEFINE_FUNCTION (gumjs_file_write_sysfs)
+GUMJS_DEFINE_FUNCTION (gumjs_file_open_read)
 {
+  GumQuickFile * self = gumjs_get_parent_module (core);
   const gchar * path;
-  GBytes * bytes;
-  const guint8 * data;
-  gsize len, off = 0;
-  int fd;
+  JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
+  GumQuickOpenReadOperation * op;
 
-  if (!_gum_quick_args_parse (args, "sB~", &path, &bytes))
+  if (!_gum_quick_args_parse (args, "sF|V?", &path, &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
 
-  fd = open (path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd < 0 && (errno == EACCES || errno == EPERM || errno == EROFS ||
-      errno == EINVAL))
-    fd = open (path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0)
-  {
-    int saved = errno;
-    return _gum_quick_throw_errno (ctx, saved, "open '%s' failed: %s", path,
-        g_strerror (saved));
-  }
+  op = _gum_quick_module_operation_new (GumQuickOpenReadOperation, self,
+      callback, gum_quick_open_read_op_start, gum_quick_open_read_op_dispose);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
+  op->path = g_strdup (path);
+  _gum_quick_module_operation_schedule (op);
 
-  data = g_bytes_get_data (bytes, &len);
-  while (off < len)
-  {
-    ssize_t n = write (fd, data + off, len - off);
-    if (n < 0)
-    {
-      if (errno == EINTR)
-        continue;
-      int saved = errno;
-      close (fd);
-      return _gum_quick_throw_errno (ctx, saved, "write '%s' failed: %s", path,
-          g_strerror (saved));
-    }
-    if (n == 0)
-    {
-      close (fd);
-      return _gum_quick_throw (ctx, "write '%s' failed: short write", path);
-    }
-    off += (gsize) n;
-  }
-
-  if (close (fd) != 0)
-  {
-    int saved = errno;
-    return _gum_quick_throw_errno (ctx, saved, "close '%s' failed: %s", path,
-        g_strerror (saved));
-  }
-  return JS_NewInt64 (ctx, (int64_t) off);
+  return JS_UNDEFINED;
 }
 
 static void
-gum_quick_mmap_ab_free (JSRuntime * rt,
-                        void * opaque,
-                        void * ptr)
+gum_quick_open_read_op_dispose (GumQuickOpenReadOperation * self)
 {
-  (void) rt;
-  if (ptr != NULL)
-    munmap (ptr, GPOINTER_TO_SIZE (opaque));
+  g_free (self->path);
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_file_mmap)
+static void
+gum_quick_open_read_op_start (GumQuickOpenReadOperation * self)
 {
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+  GFile * file;
+
+  file = g_file_new_for_path (self->path);
+  g_file_read_async (file, G_PRIORITY_DEFAULT, op->cancellable,
+      (GAsyncReadyCallback) gum_quick_open_read_op_finish, self);
+  g_object_unref (file);
+}
+
+static void
+gum_quick_open_read_op_finish (GObject * source,
+                               GAsyncResult * result,
+                               GumQuickOpenReadOperation * self)
+{
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+  GumQuickCore * core = op->core;
+  JSContext * ctx = core->ctx;
+  GError * error = NULL;
+  GFileInputStream * fis;
+  GumQuickScope scope;
+  JSValue argv[2];
+
+  fis = g_file_read_finish (G_FILE (source), result, &error);
+
+  _gum_quick_scope_enter (&scope, core);
+
+  if (error != NULL)
+  {
+    g_clear_object (&fis);
+    argv[0] = _gum_quick_error_new_take_error (ctx, &error, core);
+    argv[1] = JS_NULL;
+  }
+  else
+  {
+    argv[1] = _gum_quick_stream_wrap_input (core, G_INPUT_STREAM (fis));
+    g_object_unref (fis);
+    if (JS_IsException (argv[1]))
+    {
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
+    else
+    {
+      argv[0] = JS_NULL;
+    }
+  }
+
+  _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED, 2, argv);
+  JS_FreeValue (ctx, argv[1]);
+  JS_FreeValue (ctx, argv[0]);
+
+  _gum_quick_scope_leave (&scope);
+
+  _gum_quick_module_operation_finish (op);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_file_open_write)
+{
+  GumQuickFile * self = gumjs_get_parent_module (core);
   const gchar * path;
-  int fd;
-  struct stat st;
-  size_t len;
-  void * mapped;
-  JSValue ab;
+  gboolean append = FALSE;
+  gboolean make_backup = FALSE;
+  guint flags_mask = 0;
+  JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
+  GFileCreateFlags create_flags;
+  GumQuickOpenWriteOperation * op;
 
-  if (!_gum_quick_args_parse (args, "s", &path))
+  if (!_gum_quick_args_parse (args, "sttuF|V?", &path, &append, &make_backup,
+      &flags_mask, &callback, &cancel_val))
     return JS_EXCEPTION;
-
-  fd = open (path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0)
-  {
-    int saved = errno;
-    return _gum_quick_throw_errno (ctx, saved, "mmap '%s' failed: %s", path,
-        g_strerror (saved));
-  }
-
-  if (fstat (fd, &st) != 0)
-  {
-    int saved = errno;
-    close (fd);
-    return _gum_quick_throw_errno (ctx, saved, "mmap '%s' failed: %s", path,
-        g_strerror (saved));
-  }
-
-  if (S_ISDIR (st.st_mode))
-  {
-    close (fd);
-    return _gum_quick_throw_errno (ctx, EISDIR, "mmap '%s' failed: %s", path,
-        g_strerror (EISDIR));
-  }
-
-  if (st.st_size <= 0)
-  {
-    close (fd);
-    return JS_NewArrayBufferCopy (ctx, NULL, 0);
-  }
-
-  if ((uint64_t) st.st_size > (uint64_t) G_MAXINT32)
-  {
-    close (fd);
-    return _gum_quick_throw_literal (ctx, "file too large to mmap");
-  }
-
-  len = (size_t) st.st_size;
-  /* MAP_PRIVATE COW avoids IN_CLOSE_WRITE/ETXTBSY and safely isolates writes. */
-  mapped = mmap (NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-  close (fd);
-  if (mapped == MAP_FAILED)
-  {
-    int saved = errno;
-    return _gum_quick_throw_errno (ctx, saved, "mmap '%s' failed: %s", path,
-        g_strerror (saved));
-  }
-
-  ab = JS_NewArrayBuffer (ctx, (uint8_t *) mapped, len,
-      gum_quick_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE);
-  if (JS_IsException (ab))
-  {
-    munmap (mapped, len);
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
+  if (append && make_backup)
+  {
+    g_clear_object (&user_cancellable);
+    return _gum_quick_throw_literal (ctx,
+        "append mode does not support makeBackup");
   }
-  return ab;
+
+  create_flags = append
+      ? G_FILE_CREATE_NONE
+      : G_FILE_CREATE_REPLACE_DESTINATION;
+  if ((flags_mask & 1u) != 0)
+    create_flags |= G_FILE_CREATE_PRIVATE;
+
+  op = _gum_quick_module_operation_new (GumQuickOpenWriteOperation, self,
+      callback, gum_quick_open_write_op_start, gum_quick_open_write_op_dispose);
+  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
+      user_cancellable);
+  op->path = g_strdup (path);
+  op->append = append;
+  op->make_backup = make_backup;
+  op->create_flags = create_flags;
+  _gum_quick_module_operation_schedule (op);
+
+  return JS_UNDEFINED;
+}
+
+static void
+gum_quick_open_write_op_dispose (GumQuickOpenWriteOperation * self)
+{
+  g_free (self->path);
+}
+
+static void
+gum_quick_open_write_op_start (GumQuickOpenWriteOperation * self)
+{
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+  GFile * file;
+
+  file = g_file_new_for_path (self->path);
+  if (self->append)
+  {
+    g_file_append_to_async (file, self->create_flags, G_PRIORITY_DEFAULT,
+        op->cancellable, (GAsyncReadyCallback) gum_quick_open_write_op_finish,
+        self);
+  }
+  else
+  {
+    g_file_replace_async (file, NULL, self->make_backup, self->create_flags,
+        G_PRIORITY_DEFAULT, op->cancellable,
+        (GAsyncReadyCallback) gum_quick_open_write_op_finish, self);
+  }
+  g_object_unref (file);
+}
+
+static void
+gum_quick_open_write_op_finish (GObject * source,
+                                GAsyncResult * result,
+                                GumQuickOpenWriteOperation * self)
+{
+  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
+  GumQuickCore * core = op->core;
+  JSContext * ctx = core->ctx;
+  GError * error = NULL;
+  GFileOutputStream * fos;
+  GumQuickScope scope;
+  JSValue argv[2];
+
+  fos = self->append
+      ? g_file_append_to_finish (G_FILE (source), result, &error)
+      : g_file_replace_finish (G_FILE (source), result, &error);
+
+  _gum_quick_scope_enter (&scope, core);
+
+  if (error != NULL)
+  {
+    g_clear_object (&fos);
+    argv[0] = _gum_quick_error_new_take_error (ctx, &error, core);
+    argv[1] = JS_NULL;
+  }
+  else
+  {
+    argv[1] = _gum_quick_stream_wrap_output (core, G_OUTPUT_STREAM (fos));
+    g_object_unref (fos);
+    if (JS_IsException (argv[1]))
+    {
+      argv[0] = JS_GetException (ctx);
+      argv[1] = JS_NULL;
+    }
+    else
+    {
+      argv[0] = JS_NULL;
+    }
+  }
+
+  _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED, 2, argv);
+  JS_FreeValue (ctx, argv[1]);
+  JS_FreeValue (ctx, argv[0]);
+
+  _gum_quick_scope_leave (&scope);
+
+  _gum_quick_module_operation_finish (op);
 }

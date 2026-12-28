@@ -25,6 +25,7 @@
  */
 
 import { Cli } from '../../js/cli.js';
+import { sdNotify } from '../../js/systemd.js';
 
 const BASE_PATH = '/org/gumqjs/Daemon';
 const DAEMON_IFACE = 'org.gumqjs.Daemon1';
@@ -180,8 +181,8 @@ function waitForShutdownSignal() {
       sigInt.cancel();
       resolve(sig);
     };
-    const sigTerm = Process.onSignal('SIGTERM', () => finish('SIGTERM'));
-    const sigInt = Process.onSignal('SIGINT', () => finish('SIGINT'));
+    const sigTerm = Os.Unix.onSignal('SIGTERM', () => finish('SIGTERM'));
+    const sigInt = Os.Unix.onSignal('SIGINT', () => finish('SIGINT'));
   });
 }
 
@@ -993,7 +994,7 @@ try {
     supervisor.watchDirectory(activeServicesDir);
 
   if (cli.values.serve) {
-    Process.sdNotify('READY=1');
+    await sdNotify('READY=1');
     console.log(
       `[08_modular_daemon] serving ${busName} ` +
       `(${supervisor.listRunning().join(', ')}) on ${cli.values.bus} bus`

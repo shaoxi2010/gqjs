@@ -9,7 +9,6 @@
 
 #include "gumquickmacros.h"
 
-#include <gio/gnetworking.h>
 #include <string.h>
 
 typedef struct _GumQuickBindOperation GumQuickBindOperation;
@@ -142,85 +141,18 @@ _gum_quick_datagram_init (GumQuickSocket * self,
 
 /* ── Socket.bind ─────────────────────────────────────────────────────────── */
 
-GUMJS_DEFINE_FUNCTION (gumjs_socket_bind)
+void
+_gum_quick_datagram_schedule_bind (GumQuickSocket * parent,
+                                   GSocketFamily family,
+                                   GSocketAddress * address,
+                                   gboolean reuse_address,
+                                   gboolean broadcast,
+                                   gboolean multicast_loopback,
+                                   gint multicast_ttl,
+                                   JSValue callback,
+                                   GCancellable * user_cancellable)
 {
-  GumQuickSocket * parent = _gum_quick_socket_get_module (core);
-  JSValue family_value, type_val;
-  GSocketFamily family;
-  GUnixSocketAddressType unix_type;
-  const gchar * host, * path;
-  guint port;
-  gboolean reuse_address, broadcast, multicast_loopback;
-  guint multicast_ttl;
-  JSValue callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
-  GSocketAddress * address = NULL;
   GumQuickBindOperation * op;
-
-  if (!_gum_quick_args_parse (args, "V?s?uV?s?tttuF|V?",
-      &family_value, &host, &port, &type_val, &path,
-      &reuse_address, &broadcast, &multicast_loopback, &multicast_ttl,
-      &callback, &cancel_val))
-    return JS_EXCEPTION;
-  if (!_gum_quick_socket_family_get (ctx, family_value, &family))
-    return JS_EXCEPTION;
-  if (!_gum_quick_unix_socket_address_type_get (ctx, type_val, &unix_type))
-    return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
-    return JS_EXCEPTION;
-
-  if (port > G_MAXUINT16)
-    return _gum_quick_throw_literal (ctx, "invalid port");
-  if (multicast_ttl > 255)
-    return _gum_quick_throw_literal (ctx, "multicastTtl must be in [0, 255]");
-
-  if (family == G_SOCKET_FAMILY_UNIX ||
-      (family == G_SOCKET_FAMILY_INVALID && path != NULL))
-  {
-    family = G_SOCKET_FAMILY_UNIX;
-    if (host != NULL)
-      return _gum_quick_throw_literal (ctx, "unix socket cannot specify host");
-    if (path != NULL)
-      address = g_unix_socket_address_new_with_type (path, -1, unix_type);
-    else if (unix_type == G_UNIX_SOCKET_ADDRESS_ANONYMOUS)
-      address = g_unix_socket_address_new_with_type ("", 0, unix_type);
-    else
-      return _gum_quick_throw_literal (ctx,
-          "unix datagram socket requires path");
-  }
-  else
-  {
-    if (path != NULL)
-      return _gum_quick_throw_literal (ctx, "path requires unix family");
-    if (host != NULL)
-    {
-      GSocketFamily addr_family;
-
-      address = g_inet_socket_address_new_from_string (host, (guint16) port);
-      if (address == NULL)
-        return _gum_quick_throw_literal (ctx, "invalid host");
-      addr_family = g_socket_address_get_family (address);
-      if (family == G_SOCKET_FAMILY_INVALID)
-      {
-        family = addr_family;
-      }
-      else if (addr_family != family)
-      {
-        g_object_unref (address);
-        return _gum_quick_throw_literal (ctx,
-            "host does not match socket family");
-      }
-    }
-    else
-    {
-      if (family == G_SOCKET_FAMILY_INVALID)
-        family = G_SOCKET_FAMILY_IPV4;
-      address = g_inet_socket_address_new_from_string (
-          (family == G_SOCKET_FAMILY_IPV6) ? "::" : "0.0.0.0", (guint16) port);
-      g_assert (address != NULL);
-    }
-  }
 
   op = _gum_quick_module_operation_new (GumQuickBindOperation, parent,
       callback, gum_quick_bind_operation_perform,
@@ -232,9 +164,70 @@ GUMJS_DEFINE_FUNCTION (gumjs_socket_bind)
   op->reuse_address = reuse_address;
   op->broadcast = broadcast;
   op->multicast_loopback = multicast_loopback;
-  op->multicast_ttl = (gint) multicast_ttl;
+  op->multicast_ttl = multicast_ttl;
   _gum_quick_module_operation_schedule (op);
+}
 
+GUMJS_DEFINE_FUNCTION (gumjs_socket_bind)
+{
+  GumQuickSocket * parent = _gum_quick_socket_get_module (core);
+  JSValue family_value;
+  GSocketFamily family;
+  const gchar * host;
+  guint port;
+  gboolean reuse_address, broadcast, multicast_loopback;
+  guint multicast_ttl;
+  JSValue callback;
+  JSValue cancel_val = JS_NULL;
+  GCancellable * user_cancellable = NULL;
+  GSocketAddress * address = NULL;
+
+  if (!_gum_quick_args_parse (args, "V?s?utttuF|V?",
+      &family_value, &host, &port,
+      &reuse_address, &broadcast, &multicast_loopback, &multicast_ttl,
+      &callback, &cancel_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_socket_family_get (ctx, family_value, &family))
+    return JS_EXCEPTION;
+  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+    return JS_EXCEPTION;
+
+  if (port > G_MAXUINT16)
+    return _gum_quick_throw_literal (ctx, "invalid port");
+  if (multicast_ttl > 255)
+    return _gum_quick_throw_literal (ctx, "multicastTtl must be in [0, 255]");
+
+  if (host != NULL)
+  {
+    GSocketFamily addr_family;
+
+    address = g_inet_socket_address_new_from_string (host, (guint16) port);
+    if (address == NULL)
+      return _gum_quick_throw_literal (ctx, "invalid host");
+    addr_family = g_socket_address_get_family (address);
+    if (family == G_SOCKET_FAMILY_INVALID)
+    {
+      family = addr_family;
+    }
+    else if (addr_family != family)
+    {
+      g_object_unref (address);
+      return _gum_quick_throw_literal (ctx,
+          "host does not match socket family");
+    }
+  }
+  else
+  {
+    if (family == G_SOCKET_FAMILY_INVALID)
+      family = G_SOCKET_FAMILY_IPV4;
+    address = g_inet_socket_address_new_from_string (
+        (family == G_SOCKET_FAMILY_IPV6) ? "::" : "0.0.0.0", (guint16) port);
+    g_assert (address != NULL);
+  }
+
+  _gum_quick_datagram_schedule_bind (parent, family, address, reuse_address,
+      broadcast, multicast_loopback, (gint) multicast_ttl, callback,
+      user_cancellable);
   return JS_UNDEFINED;
 }
 
@@ -367,20 +360,18 @@ GUMJS_DEFINE_GETTER (gumjs_datagram_socket_get_port)
 GUMJS_DEFINE_GETTER (gumjs_datagram_socket_get_path)
 {
   GumQuickObject * self;
+  GumQuickSocket * parent;
   GSocketAddress * addr;
   JSValue res = JS_NULL;
 
   if (!gum_quick_datagram_socket_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
+  parent = _gum_quick_socket_get_module (core);
   addr = g_socket_get_local_address (G_SOCKET (self->handle), NULL);
   if (addr != NULL)
   {
-    if (G_IS_UNIX_SOCKET_ADDRESS (addr))
-    {
-      GUnixSocketAddress * uaddr = G_UNIX_SOCKET_ADDRESS (addr);
-      res = JS_NewStringLen (ctx, g_unix_socket_address_get_path (uaddr),
-          g_unix_socket_address_get_path_len (uaddr));
-    }
+    if (parent != NULL && parent->unix_ops != NULL)
+      res = parent->unix_ops->address_to_path (ctx, addr);
     g_object_unref (addr);
   }
   return res;
@@ -433,12 +424,12 @@ gum_quick_close_datagram_operation_perform (
 GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_send)
 {
   GumQuickObject * self;
+  GumQuickSocket * parent = _gum_quick_socket_get_module (core);
   GBytes * bytes;
   const gchar * host, * path;
   guint port;
   JSValue type_val, callback;
   JSValue cancel_val = JS_NULL;
-  GUnixSocketAddressType unix_type;
   GCancellable * user_cancellable = NULL;
   GSocketAddress * target = NULL;
   GSocketFamily sock_family;
@@ -449,8 +440,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_send)
   if (!_gum_quick_args_parse (args, "B~s?uV?s?F|V?", &bytes, &host, &port,
       &type_val, &path, &callback, &cancel_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_unix_socket_address_type_get (ctx, type_val, &unix_type))
-    return JS_EXCEPTION;
   if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
   if (port > G_MAXUINT16)
@@ -459,10 +448,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_datagram_socket_send)
   sock_family = g_socket_get_family (G_SOCKET (self->handle));
   if (sock_family == G_SOCKET_FAMILY_UNIX)
   {
-    if (path == NULL)
-      return _gum_quick_throw_literal (ctx,
-          "unix datagram socket requires target path");
-    target = g_unix_socket_address_new_with_type (path, -1, unix_type);
+    if (parent == NULL || parent->unix_ops == NULL)
+      return _gum_quick_throw_literal (ctx, "unix sockets are not supported");
+    target = parent->unix_ops->parse_target (ctx, path, type_val);
+    if (target == NULL)
+      return JS_EXCEPTION;
   }
   else
   {
