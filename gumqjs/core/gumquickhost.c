@@ -7,6 +7,7 @@
 
 #include "gumquickvm-priv.h"
 
+#include "gumquickasync.h"
 #include "gumquickvalue.h"
 
 #include <gmodule.h>
@@ -60,6 +61,7 @@ _gum_quick_host_flush_state (GumQuickVm * self)
   GumQuickCore * core = &self->core;
   GArray * cb_vals = NULL;
   GArray * promise_vals = NULL;
+  GPtrArray * cancel_links = NULL;
   guint promise_count = 0;
   GHashTableIter iter;
   gpointer key;
@@ -125,6 +127,7 @@ _gum_quick_host_flush_state (GumQuickVm * self)
   {
     promise_vals = g_array_sized_new (FALSE, FALSE, sizeof (JSValue),
         promise_count * 2);
+    cancel_links = g_ptr_array_new ();
     g_hash_table_iter_init (&iter, self->promises);
     while (g_hash_table_iter_next (&iter, &key, NULL))
     {
@@ -135,6 +138,11 @@ _gum_quick_host_flush_state (GumQuickVm * self)
       p->reject_fn = JS_UNDEFINED;
       g_array_append_val (promise_vals, rf);
       g_array_append_val (promise_vals, jf);
+      if (p->cancel_link != NULL)
+      {
+        g_ptr_array_add (cancel_links, p->cancel_link);
+        p->cancel_link = NULL;
+      }
     }
     g_hash_table_remove_all (self->promises);
 
@@ -144,11 +152,29 @@ _gum_quick_host_flush_state (GumQuickVm * self)
           self->deferred_abandoned_promises, GumAbandonedPromiseEntry, i);
       g_array_append_val (promise_vals, e->resolve_fn);
       g_array_append_val (promise_vals, e->reject_fn);
+      if (e->cancel_link != NULL)
+      {
+        g_ptr_array_add (cancel_links, e->cancel_link);
+        e->cancel_link = NULL;
+      }
     }
     g_array_set_size (self->deferred_abandoned_promises, 0);
   }
 
   g_mutex_unlock (&self->state_mutex);
+
+  if (cancel_links != NULL)
+  {
+    for (guint i = 0; i < cancel_links->len; i++)
+    {
+      GumQuickCancelLink * link = g_ptr_array_index (cancel_links, i);
+      if (link->cancellable != NULL)
+        g_cancellable_cancel (link->cancellable);
+      _gum_quick_cancel_link_clear (link, ctx, &self->core);
+      g_slice_free (GumQuickCancelLink, link);
+    }
+    g_ptr_array_unref (cancel_links);
+  }
 
   if (cb_vals != NULL)
   {
@@ -862,6 +888,69 @@ gum_quick_call_new_promise (GumQuickCall * call,
 }
 
 JSValue
+gum_quick_call_new_cancellable_promise (GumQuickCall * call,
+                                        JSValueConst options,
+                                        GumQuickPromise ** out_promise,
+                                        GCancellable ** out_cancellable)
+{
+  GumQuickVm * vm;
+  GumQuickCore * core;
+  GumQuickAsyncCancel cancel;
+  GumQuickCancelLink * link;
+  JSValue funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
+  JSValue js_promise;
+  GumQuickPromise * p;
+
+  if (out_promise != NULL)
+    *out_promise = NULL;
+  if (out_cancellable != NULL)
+    *out_cancellable = NULL;
+
+  g_return_val_if_fail (call != NULL && call->vm != NULL && out_promise != NULL,
+      JS_EXCEPTION);
+
+  vm = call->vm;
+  if (!_gum_quick_vm_is_live (vm))
+  {
+    _gum_quick_throw_literal (call->ctx, "VM is unloading");
+    return _gum_quick_promise_reject_current_exception (call->ctx);
+  }
+  core = &vm->core;
+
+  if (!_gum_quick_cancel_options_parse (call->ctx, options, core, &cancel))
+    return _gum_quick_promise_reject_current_exception (call->ctx);
+
+  js_promise = JS_NewPromiseCapability (call->ctx, funcs);
+  if (JS_IsException (js_promise))
+  {
+    _gum_quick_cancel_options_clear (call->ctx, core, &cancel);
+    return JS_EXCEPTION;
+  }
+
+  link = g_slice_new0 (GumQuickCancelLink);
+  _gum_quick_cancel_link_init (link, NULL);
+  _gum_quick_cancel_link_attach_async (link, core, &cancel);
+
+  p = g_new0 (GumQuickPromise, 1);
+  p->ref_count = 1;
+  g_weak_ref_init (&p->vm_ref, vm);
+  p->resolve_fn = funcs[0];
+  p->reject_fn = funcs[1];
+  p->cancel_link = link;
+
+  _gum_quick_core_pin (core);
+
+  g_mutex_lock (&vm->state_mutex);
+  g_hash_table_add (vm->promises, p);
+  g_mutex_unlock (&vm->state_mutex);
+
+  *out_promise = p;
+  if (out_cancellable != NULL)
+    *out_cancellable = g_object_ref (link->cancellable);
+  return js_promise;
+}
+
+JSValue
 gum_quick_call_throw (GumQuickCall * call,
                     const gchar * format,
                     ...)
@@ -972,9 +1061,25 @@ gum_quick_drain_deferred_op (GumQuickVm * vm,
         {
           JSValue err = _gum_quick_error_new (core->ctx,
               "async host function abandoned Promise without resolving", core);
+          if (JS_IsException (err))
+          {
+            err = JS_GetException (core->ctx);
+            if (JS_IsUninitialized (err))
+              err = JS_UNDEFINED;
+          }
+          if (e->cancel_link != NULL)
+            err = _gum_quick_cancel_link_resolve_error (e->cancel_link,
+                core->ctx, core, err);
           _gum_quick_scope_call_void (&scope, e->reject_fn, JS_UNDEFINED, 1,
               &err);
           JS_FreeValue (core->ctx, err);
+        }
+        if (e->cancel_link != NULL)
+        {
+          if (e->cancel_link->cancellable != NULL)
+            g_cancellable_cancel (e->cancel_link->cancellable);
+          _gum_quick_cancel_link_clear (e->cancel_link, core->ctx, core);
+          g_slice_free (GumQuickCancelLink, e->cancel_link);
         }
         JS_FreeValue (core->ctx, e->resolve_fn);
         JS_FreeValue (core->ctx, e->reject_fn);
@@ -1136,6 +1241,8 @@ typedef struct
 {
   GumQuickPromise * promise;
   gboolean is_resolve;
+  gboolean has_js_value;
+  JSValue js_value;
   GVariant * value;
   GBytes * bytes;
   gchar * error_message;
@@ -1162,10 +1269,19 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
   JSContext * ctx;
   JSValue resolve_fn = JS_UNDEFINED;
   JSValue reject_fn = JS_UNDEFINED;
+  GumQuickCancelLink * cancel_link = NULL;
   gboolean active;
 
   if (!_gum_quick_vm_is_live (vm))
+  {
+    if (job->has_js_value && !g_atomic_int_get (&vm->unloaded) && vm->ctx != NULL)
+    {
+      _gum_quick_scope_enter (&scope, &vm->core);
+      JS_FreeValue (vm->ctx, job->js_value);
+      _gum_quick_scope_leave (&scope);
+    }
     return;
+  }
 
   core = &vm->core;
   _gum_quick_scope_enter (&scope, core);
@@ -1177,8 +1293,10 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
   {
     resolve_fn = p->resolve_fn;
     reject_fn = p->reject_fn;
+    cancel_link = p->cancel_link;
     p->resolve_fn = JS_UNDEFINED;
     p->reject_fn = JS_UNDEFINED;
+    p->cancel_link = NULL;
   }
   g_mutex_unlock (&vm->state_mutex);
 
@@ -1188,7 +1306,9 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
 
     if (job->is_resolve)
     {
-      if (job->bytes != NULL)
+      if (job->has_js_value)
+        arg = job->js_value;
+      else if (job->bytes != NULL)
         arg = gum_quick_bytes_to_js (ctx, job->bytes);
       else if (job->value != NULL)
         arg = gum_quick_variant_to_js (ctx, job->value);
@@ -1198,6 +1318,8 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
       if (JS_IsException (arg))
       {
         arg = JS_GetException (ctx);
+        if (JS_IsUninitialized (arg))
+          arg = JS_UNDEFINED;
         _gum_quick_scope_call_void (&scope, reject_fn, JS_UNDEFINED, 1, &arg);
       }
       else
@@ -1210,13 +1332,37 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
       arg = _gum_quick_error_new (ctx,
           job->error_message != NULL ? job->error_message : "operation failed",
           core);
+      if (JS_IsException (arg))
+      {
+        arg = JS_GetException (ctx);
+        if (JS_IsUninitialized (arg))
+          arg = JS_UNDEFINED;
+      }
+      if (cancel_link != NULL)
+        arg = _gum_quick_cancel_link_resolve_error (cancel_link, ctx, core, arg);
+      if (JS_IsException (arg))
+      {
+        arg = JS_GetException (ctx);
+        if (JS_IsUninitialized (arg))
+          arg = JS_UNDEFINED;
+      }
       _gum_quick_scope_call_void (&scope, reject_fn, JS_UNDEFINED, 1, &arg);
+    }
+
+    if (cancel_link != NULL)
+    {
+      _gum_quick_cancel_link_clear (cancel_link, ctx, core);
+      g_slice_free (GumQuickCancelLink, cancel_link);
     }
 
     JS_FreeValue (ctx, arg);
     JS_FreeValue (ctx, resolve_fn);
     JS_FreeValue (ctx, reject_fn);
     _gum_quick_core_unpin (core);
+  }
+  else if (job->has_js_value)
+  {
+    JS_FreeValue (ctx, job->js_value);
   }
 
   _gum_quick_scope_leave (&scope);
@@ -1304,9 +1450,14 @@ gum_quick_promise_unref (GumQuickPromise * self)
     g_mutex_lock (&vm->state_mutex);
     if (g_hash_table_remove (vm->promises, self))
     {
-      GumAbandonedPromiseEntry entry = { self->resolve_fn, self->reject_fn };
+      GumAbandonedPromiseEntry entry = {
+        self->resolve_fn,
+        self->reject_fn,
+        self->cancel_link,
+      };
       self->resolve_fn = JS_UNDEFINED;
       self->reject_fn = JS_UNDEFINED;
+      self->cancel_link = NULL;
       if (!vm->flushed)
       {
         g_array_append_val (vm->deferred_abandoned_promises, entry);
@@ -1342,6 +1493,44 @@ gum_quick_promise_resolve_bytes (GumQuickPromise * self,
                                GBytes * value)
 {
   gum_quick_promise_schedule_settle (self, TRUE, NULL, value, NULL);
+}
+
+void
+gum_quick_promise_resolve_js (GumQuickPromise * self,
+                              JSValue value)
+{
+  GumQuickVm * vm;
+
+  if (self == NULL)
+    return;
+
+  vm = g_weak_ref_get (&self->vm_ref);
+  if (vm == NULL)
+    return;
+
+  if (!_gum_quick_vm_is_on_js_thread (vm))
+  {
+    g_object_unref (vm);
+    g_critical ("gum_quick_promise_resolve_js() must be called on the VM JS thread");
+    return;
+  }
+
+  if (!g_atomic_int_get (&vm->closed) && vm->js_context != NULL)
+  {
+    GumPromiseSettleJob stack_job = {
+      .promise = self,
+      .is_resolve = TRUE,
+      .has_js_value = TRUE,
+      .js_value = value,
+    };
+    GMainContext * js_ctx = g_main_context_ref (vm->js_context);
+    g_main_context_push_thread_default (js_ctx);
+    gum_quick_promise_do_settle (vm, &stack_job);
+    g_main_context_pop_thread_default (js_ctx);
+    g_main_context_unref (js_ctx);
+  }
+
+  g_object_unref (vm);
 }
 
 void

@@ -348,6 +348,14 @@ GUM_API GumQuickCallback * gum_quick_call_dup_callback (GumQuickCall * call,
     JSValueConst func);
 GUM_API JSValue gum_quick_call_new_promise (GumQuickCall * call,
     GumQuickPromise ** out_promise);
+/* Creates a Promise wired to JS AbortSignal / { signal, timeout } options.
+ * On success, @out_promise and @out_cancellable (optional) receive owned
+ * references (transfer full: unref with gum_quick_promise_unref / g_object_unref).
+ * On invalid options or pre-aborted signal, sets both out pointers to NULL
+ * and returns an already-rejected JS Promise. */
+GUM_API JSValue gum_quick_call_new_cancellable_promise (GumQuickCall * call,
+    JSValueConst options, GumQuickPromise ** out_promise,
+    GCancellable ** out_cancellable);
 
 GUM_API JSValue gum_quick_call_throw (GumQuickCall * call,
     const gchar * format, ...) G_GNUC_PRINTF (2, 3);
@@ -395,6 +403,9 @@ GUM_API void gum_quick_promise_unref (GumQuickPromise * self);
 GUM_API void gum_quick_promise_resolve (GumQuickPromise * self, GVariant * value);
 GUM_API void gum_quick_promise_resolve_bytes (GumQuickPromise * self,
     GBytes * value);
+/* JS-thread only: consumes ownership of @value and resolves @self directly. */
+GUM_API void gum_quick_promise_resolve_js (GumQuickPromise * self,
+    JSValue value);
 GUM_API void gum_quick_promise_reject (GumQuickPromise * self,
     const GError * error);
 GUM_API void gum_quick_promise_reject_literal (GumQuickPromise * self,

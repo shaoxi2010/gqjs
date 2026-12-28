@@ -21,6 +21,7 @@ typedef struct _GumQuickUserDataBox GumQuickUserDataBox;
 #define GUM_QUICK_VM_SIGNAL_SLOTS 6
 typedef struct _GumQuickHostEntry GumQuickHostEntry;
 typedef struct _GumQuickBindingEntry GumQuickBindingEntry;
+typedef struct _GumQuickCancelLink GumQuickCancelLink;
 
 typedef void (* GumVmOpFunc) (GumQuickVm * vm, gpointer data);
 
@@ -59,12 +60,14 @@ struct _GumQuickPromise
   GWeakRef vm_ref;
   JSValue resolve_fn;
   JSValue reject_fn;
+  GumQuickCancelLink * cancel_link;
 };
 
 typedef struct
 {
   JSValue resolve_fn;
   JSValue reject_fn;
+  GumQuickCancelLink * cancel_link;
 } GumAbandonedPromiseEntry;
 
 struct _GumQuickVm

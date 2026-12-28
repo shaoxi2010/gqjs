@@ -29,6 +29,7 @@ typedef struct {
     gchar *result;
     int error_count;
     gchar *last_error;
+    GPtrArray *threads;
 } InteropState;
 
 static JSValue host_mark_void(GumQuickCall *call, gpointer ud) {
@@ -143,6 +144,71 @@ static JSValue host_fail_with(GumQuickCall *call, gpointer ud) {
     return gum_quick_call_throw_error(call, &err);
 }
 
+typedef struct {
+    GumQuickPromise *promise;
+    GCancellable *cancellable;
+    guint delay_ms;
+} CancellableWorkJob;
+
+static gpointer cancellable_work_thread(gpointer ud) {
+    CancellableWorkJob *job = ud;
+    guint elapsed = 0;
+
+    while (elapsed < job->delay_ms) {
+        if (g_cancellable_is_cancelled(job->cancellable)) {
+            GError *cancel_err = g_error_new_literal(G_IO_ERROR,
+                G_IO_ERROR_CANCELLED, "worker cancelled");
+            gum_quick_promise_reject(job->promise, cancel_err);
+            g_error_free(cancel_err);
+            g_object_unref(job->cancellable);
+            gum_quick_promise_unref(job->promise);
+            g_free(job);
+            return NULL;
+        }
+        g_usleep(5 * 1000);
+        elapsed += 5;
+    }
+
+    gum_quick_promise_resolve(job->promise,
+        g_variant_new_string("worker-ok"));
+
+    g_object_unref(job->cancellable);
+    gum_quick_promise_unref(job->promise);
+    g_free(job);
+    return NULL;
+}
+
+static JSValue host_cancellable_work(GumQuickCall *call, gpointer ud) {
+    InteropState *st = ud;
+    guint delay_ms = 0;
+    JSValue opts = JS_UNDEFINED;
+    GumQuickPromise *promise = NULL;
+    GCancellable *cancellable = NULL;
+
+    if (!gum_quick_call_parse_args(call, "u|v", &delay_ms, &opts))
+        return JS_EXCEPTION;
+
+    JSValue js_p = gum_quick_call_new_cancellable_promise(call, opts,
+        &promise, &cancellable);
+    if (promise == NULL)
+        return js_p; /* Pre-aborted or error -> already a rejected Promise */
+
+    if (delay_ms == 0) {
+        gum_quick_promise_resolve_js(promise, JS_NewString(call->ctx, "sync-js-ok"));
+        g_object_unref(cancellable);
+        gum_quick_promise_unref(promise);
+        return js_p;
+    }
+
+    CancellableWorkJob *job = g_new0(CancellableWorkJob, 1);
+    job->promise = promise;
+    job->cancellable = cancellable;
+    job->delay_ms = delay_ms;
+    g_ptr_array_add(st->threads,
+        g_thread_new("cancellable-work", cancellable_work_thread, job));
+    return js_p;
+}
+
 static JSValue host_report_done(GumQuickCall *call, gpointer ud) {
     InteropState *st = ud;
     const gchar *tag = NULL;
@@ -176,6 +242,7 @@ static const GumQuickFuncDef k_host_ext_funcs[] = {
     { "inspectVariantObj", host_inspect_variant_obj, 1 },
     { "xorBytes",    host_xor_bytes,    1 },
     { "failWith",    host_fail_with,    1 },
+    { "cancellableWork", host_cancellable_work, 1 },
     { "reportDone",  host_report_done,  1 },
     { NULL, NULL, 0 }
 };
@@ -235,6 +302,7 @@ int main(void) {
     GMainContext *ctx = g_main_context_new();
     GError *err = NULL;
     InteropState st = { 0 };
+    st.threads = g_ptr_array_new();
     GumQuickVm *vm = gum_quick_vm_new(ctx, &err);
     g_assert_no_error(err);
     gum_quick_vm_set_error_handler(vm, on_js_error, &st, NULL);
@@ -328,6 +396,29 @@ int main(void) {
         "  const { sdNotify } = await import('gumqjs/systemd.js');\n"
         "  assert(await sdNotify('READY=1\\nSTATUS=gqjs-ok') === true, 'sdNotify');\n"
         "\n"
+        "  // 6. Public C host gum_quick_call_new_cancellable_promise + resolve_js\n"
+        "  assert(await HostExt.cancellableWork(0) === 'sync-js-ok', 'resolve_js');\n"
+        "  assert(await HostExt.cancellableWork(0, null) === 'sync-js-ok', 'null opts sync');\n"
+        "  assert(await HostExt.cancellableWork(10) === 'worker-ok', 'worker resolve');\n"
+        "  assert(await HostExt.cancellableWork(10, null) === 'worker-ok', 'null opts worker');\n"
+        "  let badNumErr = null;\n"
+        "  try { await HostExt.cancellableWork(10, 123); } catch (e) { badNumErr = e; }\n"
+        "  assert(badNumErr instanceof TypeError, 'host invalid number opts TypeError');\n"
+        "  let badFnErr = null;\n"
+        "  try { await HostExt.cancellableWork(10, () => {}); } catch (e) { badFnErr = e; }\n"
+        "  assert(badFnErr instanceof TypeError, 'host invalid fn opts TypeError');\n"
+        "  let preErr = null;\n"
+        "  try { await HostExt.cancellableWork(5000, AbortSignal.abort('pre-host')); } catch (e) { preErr = e; }\n"
+        "  assert(preErr === 'pre-host', 'host pre-aborted');\n"
+        "  const hac = new AbortController();\n"
+        "  setTimeout(() => hac.abort('worker-abort'), 15);\n"
+        "  let abortErr = null;\n"
+        "  try { await HostExt.cancellableWork(5000, { signal: hac.signal }); } catch (e) { abortErr = e; }\n"
+        "  assert(abortErr === 'worker-abort', 'host live AbortSignal');\n"
+        "  let toErr = null;\n"
+        "  try { await HostExt.cancellableWork(5000, { timeout: 25 }); } catch (e) { toErr = e; }\n"
+        "  assert(toErr && toErr.name === 'TimeoutError' && toErr.code === 'TIMEOUT_ERR', 'host timeout sugar');\n"
+        "\n"
         "  HostExt.reportDone('HOST_INTEROP_ALL_OK');\n"
         "})();\n",
         pipe_auto[0], pipe_auto[1],
@@ -378,6 +469,9 @@ int main(void) {
     gum_quick_vm_close(vm2);
 
     gum_quick_vm_close(vm);
+    for (guint i = 0; i < st.threads->len; i++)
+        g_thread_join(g_ptr_array_index(st.threads, i));
+    g_ptr_array_free(st.threads, TRUE);
     g_main_context_unref(ctx);
     g_free(st.result);
     g_free(st.last_error);
