@@ -33,6 +33,8 @@ file for the full license text and binary distribution exception.
     `console.js`)
   - `bindings/io/` (`gumquickfile.{h,c}`, `gumquickstream.{h,c}`,
     `gumquicksocket.{h,c}`)
+  - `bindings/os/` (`gumquickunix.c`, `gumquickunixsocket.c`, split from
+    `gumquickstream.c` and `gumquicksocket.c`)
   - `bindings/glib/gumquickchecksum.{h,c}`
   - `bindings/storage/` (`gummemoryvfs.{h,c}`, `gumquickdatabase.{h,c}`)
 - Original copyright holders (preserved in individual file headers):
@@ -80,12 +82,13 @@ file for the full license text and binary distribution exception.
 Licensed under the wxWindows Library Licence, Version 3.1 (see `LICENSE`):
 - `gumqjs/core/{gumdefs.h,gumquick.h,gumquickvm.h,gumquickvm-priv.h,gumquickvm.c,
   gumquickeval.c,gumquickhost.c,gumquickvariant.h,gumquickvariant.c}`
-- `gumqjs/runtime/{abort.js,runtime.gresource.xml}`, `js/cli.js`
+- `gumqjs/runtime/{abort.js,runtime.gresource.xml}`, `js/{cli.js,dbus.js,systemd.js}`
 - `bindings/glib/{gumquickglib.h,gumquickglib.c,gumquickprocess.c,
-  gumquicksystem.c,gumquickpath.c,gumquickencoding.c,gumquicksignal.c,
+  gumquicksystem.c,gumquickpath.c,gumquickencoding.c,
   gumquickkeyfile.c,gumquickxml.c,gumquicksubprocess.h,gumquicksubprocess.c}`
 - `bindings/io/{gumquickfs.h,gumquickfs.c,gumquickfilemonitor.h,
   gumquickfilemonitor.c,gumquicktls.c,gumquickdatagram.c}`
+- `bindings/os/{gumquickos.h,gumquickos.c,gumquickunixsignal.c}`
 - `bindings/dbus/{gumquickdbus.h,gumquickdbus.c}`
 - `tools/gqjs.c`, `meson.build`, `meson.options`, `libgumqjs.map`,
   `examples/`, `tests/`, `doc/`

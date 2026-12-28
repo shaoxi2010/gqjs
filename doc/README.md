@@ -7,7 +7,7 @@
 | 文档 | 目标读者 | 核心内容 |
 | :--- | :--- | :--- |
 | [项目总览 (README)](../README.md) | 所有用户 | 项目简介、核心优势、构建安装、7 组示例矩阵、快速上手、许可与致谢 |
-| [JavaScript API 参考手册](./js-api-reference.md) | 脚本开发者 | **按功能域组织的完整 JS 手册**（含 `[async]`/`[sync]`/`[callback]` 速查、`AbortController`/`TextEncoder`/`TextDecoder`/`sleep`/磁盘 ESM/`Fs`/`File`/`Path`/`Process`/`System`/`Subprocess`/`KeyFile`/`Xml`/`Base64`/`Crypto`/`Checksum`/`Socket`/`Stream`/`DBus`/`SqliteDatabase` 与独立模块 `js/cli.js`） |
+| [JavaScript API 参考手册](./js-api-reference.md) | 脚本开发者 | **按功能域组织的完整 JS 手册**（含 `[async]`/`[sync]`/`[callback]` 速查、`AbortController`/`TextEncoder`/`TextDecoder`/`sleep`/磁盘 ESM/`Fs`/`File`/`Path`/`Process`/`Os.Unix`/`System`/`Subprocess`/`KeyFile`/`Xml`/`Variant`/`Base64`/`Crypto`/`Checksum`/`Socket`/`Stream`/`DBus`/`SqliteDatabase` 与独立模块 `js/{cli,dbus,systemd}.js`） |
 | [GumQJS 使用与外部集成指南](./gumqjs-usage.md) | 宿主应用与 CLI 开发者 | 构建安装（含 `-Dsqlite`）、`gqjs` CLI（含 Node.js 信号协同与单文件 ESM 字节码）、单一 `gum_quick_vm_new(ctx, &err)` 循环接入、统一 `GumQuickCall`/`GumQuickFuncDef`、四阶段 `GumQuickBindingDef` 原生 C 类、原生 `.so` 模块（`GumQuickModuleDef`）、多线程并发 VM 与 `GVariant` 映射 |
 | [Binding 编程规划与实现详解](./bindings-guide.md) | 运行时与绑定开发者 | Binding 目录分层、生命周期四阶段、宏与共享参数解析/GVariant 引擎、原生 `JSClassDef.finalizer` 对象托管与异步 `GumQuickOperation` 模型、新增 Binding 检查清单，以及全部 15 个模块实现剖析 |
 
@@ -24,10 +24,11 @@ flowchart TD
     Core --> RuntimeJS["gumqjs/runtime/*.js (GLib GResource 压缩内嵌)"]
     PublicAPI --> Bindings["原生功能绑定 bindings/"]
 
-    Bindings --> B1["glib: Process (+SignalWatcher), System, Path, TextEncoder/TextDecoder, Base64, KeyFile, Xml, Subprocess, Checksum/Crypto"]
+    Bindings --> B1["glib: Process, System, Path, TextEncoder/TextDecoder, Base64, KeyFile, Xml, Subprocess, Checksum/Crypto"]
     Bindings --> B2["io: File, Fs (+Fs.Dir, Fs.watch), Stream, Socket (+MemoryTlsDatabase TLS, DatagramSocket)"]
-    Bindings --> B3["dbus: DBus, DBusConnection (共享 GumQuickVariant)"]
-    Bindings --> B4["storage: SqliteDatabase, SqliteStatement, GumMemoryVfs (可选)"]
+    Bindings --> B3["os: Os.Unix (凭证, isTty, mmap, onSignal, Socket, InputStream/OutputStream)"]
+    Bindings --> B4["dbus: DBus, DBusConnection (共享 GumQuickVariant)"]
+    Bindings --> B5["storage: SqliteDatabase, SqliteStatement, GumMemoryVfs (可选)"]
 ```
 
 ## 目录结构速览
@@ -37,9 +38,10 @@ flowchart TD
 | `gumqjs/quickjs/` | 未修改的上游 `quickjs-ng v0.9.0`（见 `UPSTREAM.md`） |
 | `gumqjs/core/` | 引擎核心：`GumQuickVm` 公开 API 与四阶段生命周期、`gumquickeval`、`gumquickhost`（宿主桥与原生 `.so` 模块）、`gumquickesm`（磁盘 ESM/TLA/`#!`/`gumqjs/*`/字节码）、共享 `gumquickcore`/`gumquickvalue`/`gumquickvariant`/`gumquickobject` |
 | `gumqjs/runtime/` | 内建 JS 运行时层（`promisifyCancelable` 封装、`AbortController`/`AbortSignal`、`sleep`、`console`、错误堆栈格式化） |
-| `js/` | 独立可选纯 JS ES 模块（`js/cli.js`、`js/dbus.js`，安装至 `<prefix>/share/gumqjs/`，不注入 `globalThis`，支持 `gumqjs/cli.js` / `gumqjs/dbus.js` 裸导入） |
-| `bindings/glib/` | `Process`（含 6 槽位 `SignalWatcher`）、`System`、`Path`、`Base64`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
-| `bindings/io/` | `File`、`Fs`（含 `Fs.Dir` 与 `Fs.watch`）、异步 `Stream` 与 `Socket`（含内存 CA 库 TLS 与 `DatagramSocket`） |
+| `js/` | 独立可选纯 JS ES 模块（`js/cli.js`、`js/dbus.js`、`js/systemd.js`，安装至 `<prefix>/share/gumqjs/`，不注入 `globalThis`，支持 `gumqjs/*.js` 裸导入） |
+| `bindings/glib/` | `Process`、`System`、`Path`、`Base64`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
+| `bindings/io/` | `File`（含异步 `openRead`/`openWrite`）、`Fs`（含 `Fs.Dir` 与 `Fs.watch`）、异步 `Stream` 与纯 IPv4/IPv6 `Socket`（含内存 CA 库 TLS 与 `DatagramSocket`） |
+| `bindings/os/` | OS 专属组件：`Os.Unix`（凭证、`isTty`、`mmap`、6 槽位 `onSignal`、`Socket`、`InputStream`/`OutputStream`），全仓唯一依赖 `gio-unix` |
 | `bindings/dbus/` | 基于 `GDBusConnection` 与共享 `gumquickvariant` 的 D-Bus 客户端/服务端/信号 |
 | `bindings/storage/` | `SqliteDatabase`、`SqliteStatement` 与加锁内存 VFS（`-Dsqlite=auto|enabled|disabled` 可选编译） |
 | `tools/gqjs.c` | 独立 CLI（`run` / `eval` / `compile` / `#!/usr/bin/env gqjs` 直跑、参数透传与 Node.js 风格信号协调） |

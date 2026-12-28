@@ -12,7 +12,7 @@
 
 | 依赖 | Meson `pkg-config` 名称 | 必需 | 用途 |
 | :--- | :--- | :---: | :--- |
-| GLib / GObject / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、异步 I/O、进程、D-Bus、文件监控、`GKeyFile`、`GMarkup` XML、`GVariant` 与 `GResource`（`glib-compile-resources`） |
+| GLib / GObject / GModule / GIO | `glib-2.0 >= 2.66`, `gobject-2.0`, `gmodule-no-export-2.0`, `gio-2.0`, `gio-unix-2.0` | 是 | 事件循环、动态模块加载（`GModule`）、异步 I/O、进程、D-Bus、文件监控、`GKeyFile`、`GMarkup` XML、`GVariant` 与 `GResource`（`glib-compile-resources`） |
 | SQLite3 | `sqlite3` | 否 | 可选启用 `SqliteDatabase` 与内存 VFS（`-DHAVE_SQLITE`） |
 | Meson | `meson >= 1.0.0` | 构建期 | 构建与编译内嵌运行时 `GResource`（`python3` 仅测试期 `cli_e2e` 可选） |
 
@@ -43,13 +43,13 @@ meson install -C build --destdir=/path/to/staging
 - 公开头文件：`<prefix>/include/gumqjs/{gumquick.h,gumquickvm.h,gumdefs.h,quickjs.h}`
 - `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`，同时导出 `datadir`/`moddir`/`abi_version`/`multiarch`/`soabi`/`ext_suffix` 变量）
 - 命令行工具：`<prefix>/bin/gqjs`（默认也将 `<prefix>/share/gumqjs` 追加到原生 `.so` 模块搜索目录）
-- 独立可选纯 JS 模块：`<prefix>/share/gumqjs/{cli.js,dbus.js}`（支持裸导入 `import { Cli } from 'gumqjs/cli.js'` 与 `import { DBusProxy } from 'gumqjs/dbus.js'`，开发期可通过 `GQJS_JS_DIR` 覆盖搜索目录）
+- 独立可选纯 JS 模块：`<prefix>/share/gumqjs/{cli.js,dbus.js,systemd.js}`（支持裸导入 `import { Cli } from 'gumqjs/cli.js'`、`import { DBusProxy } from 'gumqjs/dbus.js'` 与 `import { sdNotify } from 'gumqjs/systemd.js'`，开发期可通过 `GQJS_JS_DIR` 覆盖搜索目录）
 
 ---
 
 ## 二、独立 CLI (`gqjs`) 使用说明
 
-源码位于 [`tools/gqjs.c`](../tools/gqjs.c)，直接基于 `gum_quick_vm_new(NULL, &err)` 与 `gum_quick_vm_run(vm, TRUE)` 驱动脚本事件循环，并在执行前挂载独立的轻量级 `SIGINT`/`SIGTERM` 信号监听线程（采用与 Node.js 一致的信号语义：当脚本存在活跃 `Process.onSignal('SIGINT'|'SIGTERM', ...)` 监听器时自动让渡给 JS 处理；无监听器时立即触发 `gum_quick_vm_quit` + `gum_quick_vm_interrupt`，既无早到信号竞态也能即时打断同步死循环）。
+源码位于 [`tools/gqjs.c`](../tools/gqjs.c)，直接基于 `gum_quick_vm_new(NULL, &err)` 与 `gum_quick_vm_run(vm, TRUE)` 驱动脚本事件循环，并在执行前挂载独立的轻量级 `SIGINT`/`SIGTERM` 信号监听线程（采用与 Node.js 一致的信号语义：当脚本存在活跃 `Os.Unix.onSignal('SIGINT'|'SIGTERM', ...)` 监听器时自动让渡给 JS 处理；无监听器时立即触发 `gum_quick_vm_quit` + `gum_quick_vm_interrupt`，既无早到信号竞态也能即时打断同步死循环）。
 
 ### 2.1 子命令、Shebang 直跑与参数透传
 
@@ -95,8 +95,8 @@ gqjs --help
 - **事件循环自动保活条件**（`gum_quick_vm_has_pending_activity`）：
   以下任意一项活跃时，事件循环会保持运行直到全部结束或收到 `SIGINT`/`SIGTERM`：
   - 未触发的 `setTimeout` / `setInterval` / `setImmediate`
-  - 进行中的异步操作（`Socket`、`Stream`、`File.readContents/replaceContents`、`KeyFile.save`、`Subprocess.exec/wait`、`DBus.*`、未 settle 的宿主 `GumQuickPromise`）
-  - 活跃的 `Fs.watch`、`Process.onSignal`、D-Bus `exportObject`/`subscribeSignal`/`ownName`/`watchName`、自定义 `GumQuickBindingDef.has_pending_activity`
+  - 进行中的异步操作（`Socket`、`Stream`、`File.readContents/replaceContents/openRead/openWrite`、`KeyFile.save`、`Subprocess.exec/wait`、`DBus.*`、未 settle 的宿主 `GumQuickPromise`）
+  - 活跃的 `Fs.watch`、`Os.Unix.onSignal`、D-Bus `exportObject`/`subscribeSignal`/`ownName`/`watchName`、自定义 `GumQuickBindingDef.has_pending_activity`
   - 显式 `Script.pin()` 尚未 `Script.unpin()`，或未排空的 Promise 微任务
 
 ---
@@ -144,7 +144,7 @@ executable('my_host', 'host.c',
 - **脚本参数与宿主安全退出码**（`libgumqjs` 内部**永不调用 libc `exit()`**）：
   - `gum_quick_vm_set_args(vm, argc, argv)` / `gum_quick_vm_set_script_path(vm, path)`：为该 VM 注入 `Process.getArgs()` 与 `Process.getScriptPath()`（`gum_quick_vm_dofile()` 会自动设置规范化后的绝对路径）。
   - `gum_quick_vm_get_exit_code(vm, &has_exited)`：读取脚本通过 `Process.exit(code)` 或 `Process.setExitCode(code)` 设置的退出码；当 JS 调用 `Process.exit(code)` 时仅干净停止该 VM（自动触发 `gum_quick_vm_quit(vm)` 且不污染错误回调），绝不会杀死宿主进程。
-- `gum_quick_vm_has_signal_handler(vm, signum, &dispatch_count)`：线程安全查询 JS 当前是否通过 `Process.onSignal()` 监听指定 Unix 信号（及累计派发次数）；配合 `gum_quick_vm_set_external_signal()` / `gum_quick_vm_deliver_signal()` 可由宿主单源信号线程无竞态地向 VM 投递信号并在无活跃 JS 监听器时触发默认处理（`gqjs` CLI 即采用该机制）。
+- `gum_quick_vm_has_signal_handler(vm, signum, &dispatch_count)`：线程安全查询 JS 当前是否通过 `Os.Unix.onSignal()` 监听指定 Unix 信号（及累计派发次数）；配合 `gum_quick_vm_set_external_signal()` / `gum_quick_vm_deliver_signal()` 可由宿主单源信号线程无竞态地向 VM 投递信号并在无活跃 JS 监听器时触发默认处理（`gqjs` CLI 即采用该机制）。
 - `gum_quick_vm_close(vm)`：触发四阶段卸载（取消挂起 GIO/Promise/定时器/自定义 Binding、回收 `JSRuntime`、触发 `GDestroyNotify`）并**消费调用方持有的那份 `GObject` 引用**（内部执行 `g_object_unref(vm)`，调用后不得再释放或访问 `vm`）。
 
 ---
@@ -288,7 +288,7 @@ gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) \
   - `GQJS_MODULE_PATH` / 白名单目录裸导入（支持单名与防 `..` 穿越子路径 `pkg/sub`）：在各搜索目录内按 `.<SOABI>.so` -> `lib*.<SOABI>.so` -> `.so` -> `lib*.so` -> `/index.<SOABI>.so` -> `/index.so` 查找。
 
 **安全策略与加载接口**：
-- **嵌入式 VM 默认关闭 JS 侧 `.so` 导入**（`GUM_QUICK_NATIVE_MODULES_DISABLED`），保护沙箱宿主不被半可信脚本任意 `dlopen`；
+- **嵌入式 VM 默认关闭 JS 侧 `.so` 导入**（`GUM_QUICK_NATIVE_MODULES_DISABLED`），保护沙箱宿主不被半可信脚本任意加载原生动态库（底层经 GLib `GModule` 加载）；
 - `gum_quick_vm_add_native_module_dir(vm, dir)` + `gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOWLIST)`：仅允许加载规范化 `realpath` 严格位于白名单目录内的 `.so`（防符号链接与 `..` 逃逸）；
 - `gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOW_ALL)`：允许任意 `.so` 路径（`gqjs` CLI 默认模式）；
 - `gum_quick_vm_load_native_module(vm, path, global_name, &err)`：由 C 宿主显式加载（不受 JS 策略限制，同样支持裸名、无后缀路径、`.so` 路径与目录包的 SOABI 自动解析），加载后在当前 VM 内成为单例（若 `global_name != NULL` 挂至 `globalThis[global_name]`，且 JS 可直接按模块名 `import` 复用同一导出对象）。

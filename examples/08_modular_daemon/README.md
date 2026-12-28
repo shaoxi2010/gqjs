@@ -163,7 +163,7 @@ export async function exit(ctx) {
 | **`Process.exit()` 影响** | 在单 VM 中会触发退出当前整个 `gqjs` VM | **仅退出该子服务 VM**（由 `on_exit_sweep` 回收并记为 `failed`/`stopped`），绝不影响宿主和其他服务 |
 | **进程内事件与状态** | JS 内存 `Map` 与 `Set` | C 侧免锁 `GHashTable`（`GVariant`）+ 生命周期安全 `GumQuickCallback` 跨 VM 调用 |
 | **原生控制接口扩展** | 仅限内置 GLib/GIO 绑定，或经子进程/D-Bus 协同外部服务 | 直接 `gum_quick_vm_register_module()` / `GumQuickBindingDef` 零锁注入任意 C/C++ 控制接口与异步 `GumQuickPromise` |
-| **`SIGTERM` 下 `async exit()`** | `gqjs` CLI 采用 Node.js 信号语义，注册 `Process.onSignal('SIGTERM', ...)` 后信号让渡给 JS，可完整等待所有 `async exit(ctx)`（带 1s 超时）后再调用 `Process.exit(0)` 退出 | 宿主完全掌控 `GMainLoop`，`SIGTERM` 时**完整等待所有 `async exit(ctx)`**（带 1s 超时）后再安全退出 |
+| **`SIGTERM` 下 `async exit()`** | `gqjs` CLI 采用 Node.js 信号语义，注册 `Os.Unix.onSignal('SIGTERM', ...)` 后信号让渡给 JS，可完整等待所有 `async exit(ctx)`（带 1s 超时）后再调用 `Process.exit(0)` 退出 | 宿主完全掌控 `GMainLoop`，`SIGTERM` 时**完整等待所有 `async exit(ctx)`**（带 1s 超时）后再安全退出 |
 | **适合场景** | 快速编写轻量 Linux 自动化/桌面/边缘脚本，不想维护 C 构建 | 需要暴露大量原生 C/C++ 控制接口、要求长期 7×24 运行零热更内存积累、或希望隔离半可信子服务插件 |
 
 ### 4.1 性能实测参考与选型取舍
