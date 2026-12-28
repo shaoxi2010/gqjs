@@ -27,6 +27,7 @@ struct _GumQuickDBus
   guint next_export_id;
   GHashTable * subscriptions;
   GHashTable * owned_names;
+  GHashTable * watched_names;
   gboolean flushing;
 };
 

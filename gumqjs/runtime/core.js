@@ -2,6 +2,13 @@ import { AbortController, AbortSignal, createTimeoutError } from './abort.js';
 import { Console } from './console.js';
 
 const MAX_TIMER_DELAY = 2147483647;
+/* Bitmasks shared with C bindings (DBus call/own flags). */
+const DBUS_CALL_NO_AUTO_START = 1;
+const DBUS_CALL_ALLOW_INTERACTIVE_AUTH = 2;
+const DBUS_OWN_ALLOW_REPLACEMENT = 1;
+const DBUS_OWN_REPLACE = 2;
+const DBUS_OWN_DO_NOT_QUEUE = 4;
+
 const _setTimeoutFn = _setTimeout;
 const _setIntervalFn = _setInterval;
 const _clearTimeoutFn = clearTimeout;
@@ -123,6 +130,11 @@ function promisifyCancelable(fn, target, options, propName, ...args) {
 
 function promisify(fn, target, ...args) {
   return promisifyCancelable(fn, target, null, null, ...args);
+}
+
+function isPlainOptions(options) {
+  return options !== null && options !== undefined &&
+      typeof options === 'object' && !(options instanceof AbortSignal);
 }
 
 Object.defineProperties(globalThis, {
@@ -350,12 +362,36 @@ if ('DBus' in globalThis) {
 if ('DBusConnection' in globalThis) {
   const _dbusCall = DBusConnection.prototype._call;
   DBusConnection.prototype.call = function (busName, path, iface, method, sig = null, args = null, options = null) {
-    return promisifyCancelable(_dbusCall, this, options, null, busName, path, iface, method, sig, args);
+    let callFlags = 0;
+    if (isPlainOptions(options)) {
+      if (options.noAutoStart)
+        callFlags |= DBUS_CALL_NO_AUTO_START;
+      if (options.allowInteractiveAuthorization)
+        callFlags |= DBUS_CALL_ALLOW_INTERACTIVE_AUTH;
+    }
+    return promisifyCancelable(_dbusCall, this, options, null, busName, path, iface, method, sig, args, callFlags);
   };
 
   const _dbusOwnName = DBusConnection.prototype._ownName;
-  DBusConnection.prototype.ownName = function (name) {
-    return promisify(_dbusOwnName, this, name);
+  DBusConnection.prototype.ownName = function (name, options = null) {
+    let flags = 0;
+    let onLost = null;
+    if (options !== null && options !== undefined) {
+      if (typeof options !== 'object')
+        return Promise.reject(new TypeError('options must be an object'));
+      if (options.allowReplacement)
+        flags |= DBUS_OWN_ALLOW_REPLACEMENT;
+      if (options.replace)
+        flags |= DBUS_OWN_REPLACE;
+      if (options.doNotQueue)
+        flags |= DBUS_OWN_DO_NOT_QUEUE;
+      if (options.onLost !== undefined && options.onLost !== null) {
+        if (typeof options.onLost !== 'function')
+          return Promise.reject(new TypeError('options.onLost must be a function'));
+        onLost = options.onLost;
+      }
+    }
+    return promisify(_dbusOwnName, this, name, flags, onLost);
   };
 }
 

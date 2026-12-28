@@ -66,6 +66,7 @@
       </method>
       <property name='ReadOnlyProp' type='s' access='read'/>
       <property name='MutableLevel' type='i' access='readwrite'/>
+      <property name='UintProp' type='u' access='readwrite'/>
       <signal name='Pulse'>
         <arg type='s' name='tag'/>
         <arg type='u' name='seq'/>
@@ -75,6 +76,7 @@
 
   const conn = await DBus.session();
   let mutableLevel = 50;
+  let uintProp = 10;
 
   const exportId = conn.exportObject(OBJ_PATH, XML, {
     [IFACE]: {
@@ -102,6 +104,17 @@
             if (v < 0 || v > 100)
               throw new Error('out of range');
             mutableLevel = v;
+          }
+        },
+        UintProp: {
+          get() { return uintProp; },
+          set(v) {
+            if (v > 200) {
+              const e = new Error('uint out of range');
+              e.dbusName = 'org.freedesktop.DBus.Error.InvalidArgs';
+              throw e;
+            }
+            uintProp = v;
           }
         }
       }
@@ -221,28 +234,314 @@
 
     const all = await conn.call(BUS_NAME, OBJ_PATH,
       'org.freedesktop.DBus.Properties', 'GetAll', 's', [IFACE]);
-    T.deepEq(all, { ReadOnlyProp: 'fixed-hmi', MutableLevel: 88 });
+    T.deepEq(all, { ReadOnlyProp: 'fixed-hmi', MutableLevel: 88, UintProp: 10 });
   });
 
-  T.test('DBus signals: subscribeSignal receives payloads, unsubscribeSignal stops delivery', async () => {
+  T.test('DBus signals: subscribeSignal delivers payload + meta, arg0 filtering & unsubscribeSignal', async () => {
     const received = [];
-    const subId = conn.subscribeSignal(null, IFACE, 'Pulse', OBJ_PATH, (...args) => {
-      received.push(args);
+    const subId = conn.subscribeSignal(null, IFACE, 'Pulse', OBJ_PATH, (payload, meta) => {
+      received.push({ payload, meta });
     });
-    T.ok(subId > 0);
+    const filtered = [];
+    const arg0SubId = conn.subscribeSignal(null, IFACE, 'Pulse', OBJ_PATH, (payload, meta) => {
+      filtered.push({ payload, meta });
+    }, { arg0: 'ping' });
+    const nsFiltered = [];
+    const nsSubId = conn.subscribeSignal(null, IFACE, 'Pulse', OBJ_PATH, payload => {
+      nsFiltered.push(payload);
+    }, { arg0: 'org.demo', matchArg0Namespace: true });
 
-    await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'TriggerSignal', 'su', ['ping', 1]);
-    await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'TriggerSignal', 'su', ['pong', 2]);
-    await new Promise(r => setTimeout(r, 30));
-    T.eq(received.length, 2);
-    T.deepEq(received[0], [['ping', 1]]);
-    T.deepEq(received[1], [['pong', 2]]);
+    try {
+      T.ok(subId > 0 && arg0SubId > 0 && nsSubId > 0);
+      T.ok(typeof conn.uniqueName === 'string' && conn.uniqueName.startsWith(':'));
+      T.eq(conn.isClosed, false);
 
-    T.eq(conn.unsubscribeSignal(subId), true);
-    T.eq(conn.unsubscribeSignal(subId), false);
-    await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'TriggerSignal', 'su', ['ignored', 3]);
+      await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'TriggerSignal', 'su', ['ping', 1]);
+      await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'TriggerSignal', 'su', ['pong', 2]);
+      await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'TriggerSignal', 'su', ['org.demo.Child', 3]);
+      await new Promise(r => setTimeout(r, 40));
+
+      T.eq(received.length, 3);
+      T.deepEq(received[0].payload, ['ping', 1]);
+      T.eq(received[0].meta.sender, conn.uniqueName);
+      T.eq(received[0].meta.path, OBJ_PATH);
+      T.eq(received[0].meta.iface, IFACE);
+      T.eq(received[0].meta.member, 'Pulse');
+      T.deepEq(received[1].payload, ['pong', 2]);
+
+      T.eq(filtered.length, 1);
+      T.deepEq(filtered[0].payload, ['ping', 1]);
+
+      T.eq(nsFiltered.length, 1);
+      T.deepEq(nsFiltered[0], ['org.demo.Child', 3]);
+
+      /* Option validation */
+      T.throws(() => conn.subscribeSignal(null, IFACE, 'Pulse', OBJ_PATH, () => {}, { matchArg0Namespace: true }));
+      T.throws(() => conn.subscribeSignal(null, IFACE, 'Pulse', OBJ_PATH, () => {}, {
+        arg0: 'org.demo', matchArg0Namespace: true, matchArg0Path: true,
+      }));
+    } finally {
+      conn.unsubscribeSignal(nsSubId);
+      conn.unsubscribeSignal(arg0SubId);
+      T.eq(conn.unsubscribeSignal(subId), true);
+      T.eq(conn.unsubscribeSignal(subId), false);
+    }
+
+    await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'TriggerSignal', 'su', ['ignored', 4]);
     await new Promise(r => setTimeout(r, 30));
-    T.eq(received.length, 2);
+    T.eq(received.length, 3);
+  });
+
+  T.test('DBus + Variant explicit typing, wire compatibility, custom err.dbusName, call flags & gumqjs/dbus.js proxy', async () => {
+    const { DBusProxy, DBusError, emitPropertiesChanged } = await import('gumqjs/dbus.js');
+
+    /* DBus.variant is removed in favor of global foundational Variant class */
+    T.eq(typeof DBus.variant, 'undefined');
+    T.eq(typeof Variant, 'function');
+
+    /* Set uint32 property via explicit Variant('u', ...) & verify custom dbusName error */
+    await conn.call(BUS_NAME, OBJ_PATH, 'org.freedesktop.DBus.Properties', 'Set', 'ssv',
+      [IFACE, 'UintProp', new Variant('u', 77)]);
+    T.eq(await conn.call(BUS_NAME, OBJ_PATH, 'org.freedesktop.DBus.Properties', 'Get', 'ss',
+      [IFACE, 'UintProp']), 77);
+
+    /* Already-boxed Variant('v', Variant('u', 79)) passes to 'v' without double-boxing */
+    await conn.call(BUS_NAME, OBJ_PATH, 'org.freedesktop.DBus.Properties', 'Set', 'ssv',
+      [IFACE, 'UintProp', new Variant('v', new Variant('u', 79))]);
+    T.eq(await conn.call(BUS_NAME, OBJ_PATH, 'org.freedesktop.DBus.Properties', 'Get', 'ss',
+      [IFACE, 'UintProp']), 79);
+
+    /* Typed slot accepts matching Variant zero-copy and rejects mismatched Variant */
+    T.eq(await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'AsyncDouble', 'i', [new Variant('i', 21)]), 42);
+    await T.rejects(() => conn.call(BUS_NAME, OBJ_PATH, IFACE, 'AsyncDouble', 'i', [new Variant('u', 21)]),
+      /expected GVariant type 'i', got Variant\('u'\)/);
+
+    /* Regression: GVariant-only types (Maybe 'm*', empty nested tuple '()') rejected at D-Bus boundary */
+    await T.rejects(() => conn.call(BUS_NAME, OBJ_PATH, 'org.freedesktop.DBus.Properties', 'Set', 'ssv',
+      [IFACE, 'UintProp', new Variant('ms', null)]), /unsupported by the D-Bus wire protocol/);
+    await T.rejects(() => conn.call(BUS_NAME, OBJ_PATH, 'org.freedesktop.DBus.Properties', 'Set', 'ssv',
+      [IFACE, 'UintProp', new Variant('()', [])]), /unsupported by the D-Bus wire protocol/);
+    await T.rejects(() => conn.call(BUS_NAME, OBJ_PATH, IFACE, 'EchoComplex',
+      'ayasaia{sv}(su(bd))',
+      [new ArrayBuffer(0), [], [], Variant.from({ bad: null }), ['a', 1, [true, 0.5]]]),
+      /unsupported by the D-Bus wire protocol/);
+    T.throws(() => conn.emitSignal(null, OBJ_PATH, IFACE, 'Pulse', 'v', [new Variant('ms', 'nope')]),
+      /unsupported by the D-Bus wire protocol/);
+
+    const propErr = await T.rejects(() => conn.call(BUS_NAME, OBJ_PATH,
+      'org.freedesktop.DBus.Properties', 'Set', 'ssv',
+      [IFACE, 'UintProp', new Variant('u', 999)]));
+    T.eq(propErr.dbusName, 'org.freedesktop.DBus.Error.InvalidArgs');
+    T.eq(propErr.message, 'uint out of range');
+
+    /* Explicit Variant inside a{sv} (as, y, q, t, o) */
+    const typedDict = {
+      u32: new Variant('u', 123),
+      strs: new Variant('as', ['1.1.1.1', '8.8.8.8']),
+      byteVal: new Variant('y', 250),
+      u16: new Variant('q', 60000),
+      pathVal: new Variant('o', '/org/gumqjs/Ok'),
+      u64: new Variant('t', (1n << 63n) + 7n),
+    };
+    const echoRes = await conn.call(BUS_NAME, OBJ_PATH, IFACE, 'EchoComplex',
+      'ayasaia{sv}(su(bd))',
+      [new ArrayBuffer(0), [], [], typedDict, ['a', 1, [true, 0.5]]],
+      { noAutoStart: true });
+    T.eq(echoRes[3].u32, 123);
+    T.deepEq(echoRes[3].strs, ['1.1.1.1', '8.8.8.8']);
+    T.eq(echoRes[3].byteVal, 250);
+    T.eq(echoRes[3].u16, 60000);
+    T.eq(echoRes[3].pathVal, '/org/gumqjs/Ok');
+    T.eq(echoRes[3].u64, (1n << 63n) + 7n);
+
+    /* Call nonexistent service: default gets ServiceUnknown; noAutoStart: true gets NameHasNoOwner */
+    const missingDefaultErr = await T.rejects(() => conn.call(
+      'org.gumqjs.NoSuchService999', '/', 'org.a.B', 'M'
+    ));
+    T.eq(missingDefaultErr.dbusName, 'org.freedesktop.DBus.Error.ServiceUnknown');
+
+    const missingNoStartErr = await T.rejects(() => conn.call(
+      'org.gumqjs.NoSuchService999', '/', 'org.a.B', 'M', null, null,
+      { noAutoStart: true }
+    ));
+    T.eq(missingNoStartErr.dbusName, 'org.freedesktop.DBus.Error.NameHasNoOwner');
+
+    /* Server custom DBusError propagation (sync throw, async reject, invalid fallback) + DBusProxy */
+    const errBus = `org.gumqjs.ErrSvc${Process.getPid()}`;
+    const errIface = 'org.gumqjs.ErrIface';
+    const errPath = '/org/gumqjs/ErrObj';
+    const errXml = `<node><interface name="${errIface}">
+      <method name="SyncCustom"><arg type="s" direction="out"/></method>
+      <method name="AsyncCustom"><arg type="s" direction="out"/></method>
+      <method name="BadNameErr"><arg type="s" direction="out"/></method>
+      <method name="BadMaybeReply"><arg type="v" direction="out"/></method>
+      <property name="Level" type="u" access="readwrite"/>
+      <property name="FailGet" type="s" access="read"/>
+      <property name="BadMaybeProp" type="a{sv}" access="read"/>
+    </interface></node>`;
+    let level = 15;
+    const errExpId = conn.exportObject(errPath, errXml, {
+      [errIface]: {
+        methods: {
+          SyncCustom() { throw new DBusError('org.mcgs.Error.Busy', 'device busy'); },
+          async AsyncCustom() {
+            await sleep(5);
+            throw new DBusError('org.mcgs.Error.NotSupported', 'feature disabled');
+          },
+          BadNameErr() {
+            const e = new Error('fallback msg');
+            e.dbusName = 'not a valid dbus name';
+            throw e;
+          },
+          BadMaybeReply() { return new Variant('ms', null); },
+        },
+        properties: {
+          Level: {
+            get: () => level,
+            set: v => {
+              level = v;
+              emitPropertiesChanged(conn, errPath, errIface, { Level: new Variant('u', level) });
+            },
+          },
+          FailGet: {
+            get() { throw new DBusError('org.mcgs.Error.Offline', 'sensor offline'); },
+          },
+          BadMaybeProp: {
+            get() { return Variant.from({ bad: null }); },
+          },
+        },
+      },
+    });
+    const errNameId = await conn.ownName(errBus);
+    const proxy = new DBusProxy(conn, errBus, errPath, errIface, { timeout: 2000, noAutoStart: true });
+    try {
+      const e1 = await T.rejects(() => proxy.call('SyncCustom'));
+      T.eq(e1.dbusName, 'org.mcgs.Error.Busy');
+      T.eq(e1.message, 'device busy');
+
+      const e2 = await T.rejects(() => proxy.call('AsyncCustom'));
+      T.eq(e2.dbusName, 'org.mcgs.Error.NotSupported');
+      T.eq(e2.message, 'feature disabled');
+
+      const e3 = await T.rejects(() => proxy.call('BadNameErr'));
+      T.eq(e3.dbusName, 'org.gumqjs.Error.Failed');
+      T.eq(e3.message, 'fallback msg');
+
+      const e4 = await T.rejects(() => proxy.get('FailGet'));
+      T.eq(e4.dbusName, 'org.mcgs.Error.Offline');
+      T.eq(e4.message, 'sensor offline');
+
+      /* Regression: server returning Maybe Variant in reply/property fails cleanly instead of hanging */
+      const e5 = await T.rejects(() => proxy.call('BadMaybeReply'));
+      T.eq(e5.dbusName, 'org.gumqjs.Error.Marshal');
+      await T.rejects(() => proxy.get('BadMaybeProp'), /unsupported by the D-Bus wire protocol/);
+
+      /* Regression: DBusProxy constructor validation, AbortSignal defaultOptions & async rejection */
+      T.throws(() => new DBusProxy(conn, '', errPath, errIface));
+      const abortedProxy = new DBusProxy(conn, errBus, errPath, errIface, AbortSignal.abort('proxy-aborted'));
+      const abortReason = await T.rejects(() => abortedProxy.get('Level'));
+      T.eq(abortReason, 'proxy-aborted');
+
+      const badSetP = proxy.set('Level', -1, 'u');
+      T.ok(badSetP instanceof Promise, 'proxy.set invalid Variant should reject asynchronously');
+      await T.rejects(() => badSetP);
+      const badOptsP = proxy.call('SyncCustom', null, null, 123);
+      T.ok(badOptsP instanceof Promise, 'proxy.call invalid options should reject asynchronously');
+      await T.rejects(() => badOptsP);
+
+      /* DBusProxy get/set/getAll/introspect + onPropertiesChanged */
+      const propChanges = [];
+      const hProps = proxy.onPropertiesChanged((changed, invalidated, meta) => {
+        propChanges.push({ changed, invalidated, meta });
+      });
+      T.eq(await proxy.get('Level'), 15);
+      await proxy.set('Level', 64, 'u');
+      T.eq(await proxy.get('Level'), 64);
+      const xmlOut = await proxy.introspect();
+      T.ok(typeof xmlOut === 'string' && xmlOut.includes(errIface));
+      await sleep(30);
+      T.eq(propChanges.length, 1);
+      T.deepEq(propChanges[0].changed, { Level: 64 });
+      T.deepEq(propChanges[0].invalidated, []);
+      T.eq(propChanges[0].meta.path, errPath);
+      T.eq(hProps.isCancelled, false);
+      proxy.dispose();
+      T.eq(hProps.isCancelled, true);
+    } finally {
+      proxy.dispose();
+      conn.unexportObject(errExpId);
+      conn.unownName(errNameId);
+    }
+  });
+
+  T.test('DBus watchName/unwatchName & ownName Node.js exclusive defaults + replacement onLost', async () => {
+    const watchBus = `org.gumqjs.WatchSvc${Process.getPid()}`;
+    const watchEvents = [];
+    let onAppearedRes, onVanishedRes;
+    const appearedP = new Promise(r => { onAppearedRes = r; });
+    let vanishedCount = 0;
+    const vanishedAfterP = new Promise(r => { onVanishedRes = r; });
+
+    const wid = conn.watchName(watchBus, {
+      onAppeared(name, owner) {
+        watchEvents.push({ type: 'appeared', name, owner });
+        onAppearedRes({ name, owner });
+      },
+      onVanished(name) {
+        watchEvents.push({ type: 'vanished', name });
+        vanishedCount++;
+        if (vanishedCount >= 2)
+          onVanishedRes(name);
+      },
+    });
+    T.ok(wid > 0);
+    T.throws(() => conn.watchName(':1.999', { onVanished() {} }));
+    T.throws(() => conn.watchName(watchBus, {}));
+
+    /* Acquire exclusively (default NONE), verify appeared, then release and verify vanished */
+    await sleep(20);
+    const ownedId = await conn.ownName(watchBus);
+    const appInfo = await appearedP;
+    T.eq(appInfo.name, watchBus);
+    T.eq(appInfo.owner, conn.uniqueName);
+    T.eq(conn.unownName(ownedId), true);
+    await vanishedAfterP;
+    T.eq(conn.unwatchName(wid), true);
+    T.eq(conn.unwatchName(wid), false);
+
+    /* Cross-process ownName semantics: default exclusive rejects second owner with EADDRINUSE;
+     * allowReplacement + replace steals name and fires onLost(name) in first owner. */
+    const gqjsBin = File.readAllText('/proc/self/cmdline').split('\0')[0];
+    const raceBus = `org.gumqjs.RaceSvc${Process.getPid()}`;
+    const exclId = await conn.ownName(raceBus);
+    try {
+      const denyRes = await Subprocess.exec([
+        gqjsBin, 'eval',
+        `(async () => { const c = await DBus.session(); try { await c.ownName(${JSON.stringify(raceBus)}); console.log('STOLE'); } catch (e) { console.log('ERR:' + e.code); } })()`,
+      ]);
+      T.eq(denyRes.status, 0);
+      T.eq(denyRes.stdout.trim(), 'ERR:EADDRINUSE');
+    } finally {
+      conn.unownName(exclId);
+    }
+
+    let lostResolve;
+    const lostP = new Promise(r => { lostResolve = r; });
+    await conn.ownName(raceBus, {
+      allowReplacement: true,
+      onLost(name) { lostResolve(name); },
+    });
+    const stealRes = await Subprocess.exec([
+      gqjsBin, 'eval',
+      `(async () => { const c = await DBus.session(); const id = await c.ownName(${JSON.stringify(raceBus)}, { replace: true }); console.log('REPLACED'); c.unownName(id); })()`,
+    ]);
+    T.eq(stealRes.status, 0);
+    T.eq(stealRes.stdout.trim(), 'REPLACED');
+    const lostName = await Promise.race([
+      lostP,
+      sleep(2000).then(() => { throw new Error('onLost did not fire'); }),
+    ]);
+    T.eq(lostName, raceBus);
   });
 
   T.test('DBus cleanup: unexportObject & unownName cleanly release resources', async () => {

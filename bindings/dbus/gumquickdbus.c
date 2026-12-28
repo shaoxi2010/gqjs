@@ -16,6 +16,7 @@ typedef struct _GumQuickDBusGetOperation GumQuickDBusGetOperation;
 typedef struct _GumQuickDBusCallOperation GumQuickDBusCallOperation;
 typedef struct _GumQuickDBusSignalSub GumQuickDBusSignalSub;
 typedef struct _GumQuickDBusOwnedName GumQuickDBusOwnedName;
+typedef struct _GumQuickDBusWatchedName GumQuickDBusWatchedName;
 typedef struct _GumQuickDBusExport GumQuickDBusExport;
 typedef struct _GumQuickDBusAsyncInv GumQuickDBusAsyncInv;
 
@@ -33,6 +34,7 @@ struct _GumQuickDBusCallOperation
   gchar * interface_name;
   gchar * method_name;
   GVariant * parameters;
+  GDBusCallFlags flags;
 };
 
 struct _GumQuickDBusSignalSub
@@ -53,7 +55,19 @@ struct _GumQuickDBusOwnedName
   GDBusConnection * conn;
   guint name_id;
   JSValue callback;
+  JSValue on_lost;
   gboolean settled;
+};
+
+struct _GumQuickDBusWatchedName
+{
+  gint ref_count;
+  gint active;
+  GumQuickDBus * module;
+  GDBusConnection * conn;
+  guint watch_id;
+  JSValue on_appeared;
+  JSValue on_vanished;
 };
 
 struct _GumQuickDBusExport
@@ -84,6 +98,8 @@ static void gum_quick_dbus_get_op_finish (GObject * source,
     GAsyncResult * result, GumQuickDBusGetOperation * self);
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_dbus_connection_construct)
+GUMJS_DECLARE_GETTER (gumjs_dbus_connection_get_unique_name)
+GUMJS_DECLARE_GETTER (gumjs_dbus_connection_get_is_closed)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_call)
 static void gum_quick_dbus_call_op_dispose (GumQuickDBusCallOperation * self);
 static void gum_quick_dbus_call_op_start (GumQuickDBusCallOperation * self);
@@ -93,6 +109,8 @@ GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_subscribe_signal)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_unsubscribe_signal)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_own_name)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_unown_name)
+GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_watch_name)
+GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_unwatch_name)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_export_object)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_unexport_object)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_emit_signal)
@@ -110,12 +128,16 @@ static const JSClassDef gumjs_dbus_connection_def =
 
 static const JSCFunctionListEntry gumjs_dbus_connection_entries[] =
 {
-  JS_CFUNC_DEF ("_call", 7, gumjs_dbus_connection_call),
+  JS_CGETSET_DEF ("uniqueName", gumjs_dbus_connection_get_unique_name, NULL),
+  JS_CGETSET_DEF ("isClosed", gumjs_dbus_connection_get_is_closed, NULL),
+  JS_CFUNC_DEF ("_call", 8, gumjs_dbus_connection_call),
   JS_CFUNC_DEF ("subscribeSignal", 5, gumjs_dbus_connection_subscribe_signal),
   JS_CFUNC_DEF ("unsubscribeSignal", 1,
       gumjs_dbus_connection_unsubscribe_signal),
-  JS_CFUNC_DEF ("_ownName", 2, gumjs_dbus_connection_own_name),
+  JS_CFUNC_DEF ("_ownName", 4, gumjs_dbus_connection_own_name),
   JS_CFUNC_DEF ("unownName", 1, gumjs_dbus_connection_unown_name),
+  JS_CFUNC_DEF ("watchName", 2, gumjs_dbus_connection_watch_name),
+  JS_CFUNC_DEF ("unwatchName", 1, gumjs_dbus_connection_unwatch_name),
   JS_CFUNC_DEF ("exportObject", 3, gumjs_dbus_connection_export_object),
   JS_CFUNC_DEF ("unexportObject", 1, gumjs_dbus_connection_unexport_object),
   JS_CFUNC_DEF ("emitSignal", 6, gumjs_dbus_connection_emit_signal),
@@ -199,8 +221,56 @@ dbus_owned_name_detach (GumQuickDBusOwnedName * o)
       JS_FreeValue (module->core->ctx, o->callback);
       o->callback = JS_UNDEFINED;
     }
+    if (!JS_IsUndefined (o->on_lost))
+    {
+      JS_FreeValue (module->core->ctx, o->on_lost);
+      o->on_lost = JS_UNDEFINED;
+    }
   }
   dbus_owned_name_unref (o);
+}
+
+static GumQuickDBusWatchedName *
+dbus_watched_name_ref (GumQuickDBusWatchedName * w)
+{
+  g_atomic_int_inc (&w->ref_count);
+  return w;
+}
+
+static void
+dbus_watched_name_unref (GumQuickDBusWatchedName * w)
+{
+  if (!g_atomic_int_dec_and_test (&w->ref_count))
+    return;
+  g_clear_object (&w->conn);
+  g_free (w);
+}
+
+static void
+dbus_watched_name_detach (GumQuickDBusWatchedName * w)
+{
+  if (g_atomic_int_compare_and_exchange (&w->active, TRUE, FALSE))
+  {
+    GumQuickDBus * module = w->module;
+    w->module = NULL;
+    if (w->watch_id != 0)
+    {
+      guint id = w->watch_id;
+      w->watch_id = 0;
+      g_bus_unwatch_name (id);
+    }
+    if (!JS_IsUndefined (w->on_appeared))
+    {
+      JS_FreeValue (module->core->ctx, w->on_appeared);
+      w->on_appeared = JS_UNDEFINED;
+    }
+    if (!JS_IsUndefined (w->on_vanished))
+    {
+      JS_FreeValue (module->core->ctx, w->on_vanished);
+      w->on_vanished = JS_UNDEFINED;
+    }
+  }
+  dbus_watched_name_unref (w);
 }
 
 static GumQuickDBusExport *
@@ -263,6 +333,8 @@ _gum_quick_dbus_init (GumQuickDBus * self,
       NULL, (GDestroyNotify) dbus_signal_sub_detach);
   self->owned_names = g_hash_table_new_full (g_direct_hash, g_direct_equal,
       NULL, (GDestroyNotify) dbus_owned_name_detach);
+  self->watched_names = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+      NULL, (GDestroyNotify) dbus_watched_name_detach);
 
   _gum_quick_core_store_module_data (core, "dbus", self);
   _gum_quick_object_manager_init (&self->objects, self, core);
@@ -297,6 +369,8 @@ gum_quick_dbus_clear_registrations (GumQuickDBus * self)
     g_hash_table_remove_all (self->subscriptions);
   if (self->owned_names != NULL)
     g_hash_table_remove_all (self->owned_names);
+  if (self->watched_names != NULL)
+    g_hash_table_remove_all (self->watched_names);
 }
 
 void
@@ -319,6 +393,7 @@ _gum_quick_dbus_finalize (GumQuickDBus * self)
   g_clear_pointer (&self->exports, g_hash_table_unref);
   g_clear_pointer (&self->subscriptions, g_hash_table_unref);
   g_clear_pointer (&self->owned_names, g_hash_table_unref);
+  g_clear_pointer (&self->watched_names, g_hash_table_unref);
 }
 
 gboolean
@@ -327,7 +402,10 @@ _gum_quick_dbus_has_pending_activity (GumQuickDBus * self)
   return (self->exports != NULL && g_hash_table_size (self->exports) > 0) ||
       (self->subscriptions != NULL &&
           g_hash_table_size (self->subscriptions) > 0) ||
-      (self->owned_names != NULL && g_hash_table_size (self->owned_names) > 0);
+      (self->owned_names != NULL &&
+          g_hash_table_size (self->owned_names) > 0) ||
+      (self->watched_names != NULL &&
+          g_hash_table_size (self->watched_names) > 0);
 }
 
 static GumQuickDBus *
@@ -446,6 +524,14 @@ build_dbus_tuple (JSContext * ctx,
   if (!JS_IsUndefined (wrapped))
     JS_FreeValue (ctx, wrapped);
   g_free (tsig);
+  if (v != NULL && !_gum_quick_variant_is_dbus_compatible (v, TRUE))
+  {
+    g_variant_unref (v);
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+        "GVariant contains a type (such as Maybe 'm*' or empty tuple '()') "
+        "unsupported by the D-Bus wire protocol");
+    return NULL;
+  }
   return v;
 }
 
@@ -594,6 +680,30 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_dbus_connection_construct)
   return _gum_quick_throw_literal (ctx, "use DBus.session() or DBus.system()");
 }
 
+GUMJS_DEFINE_GETTER (gumjs_dbus_connection_get_unique_name)
+{
+  GumQuickObject * self;
+  const gchar * unique_name;
+
+  if (!gum_dbus_connection_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  unique_name = g_dbus_connection_get_unique_name (
+      G_DBUS_CONNECTION (self->handle));
+  return (unique_name != NULL) ? JS_NewString (ctx, unique_name) : JS_NULL;
+}
+
+GUMJS_DEFINE_GETTER (gumjs_dbus_connection_get_is_closed)
+{
+  GumQuickObject * self;
+
+  if (!gum_dbus_connection_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+
+  return JS_NewBool (ctx,
+      g_dbus_connection_is_closed (G_DBUS_CONNECTION (self->handle)));
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
 {
   GumQuickDBus * parent = gumjs_get_parent_module (core);
@@ -601,6 +711,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
   const gchar * bus_name, * object_path, * interface_name, * method_name;
   const gchar * sig;
   JSValue args_val, callback;
+  guint flags_mask = 0;
+  GDBusCallFlags call_flags = G_DBUS_CALL_FLAGS_NONE;
   JSValue cancel_val = JS_NULL;
   GCancellable * user_cancellable = NULL;
   GError * error = NULL;
@@ -609,13 +721,19 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
 
   if (!gum_dbus_connection_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "s?ssss?vF|V?", &bus_name, &object_path,
-      &interface_name, &method_name, &sig, &args_val, &callback, &cancel_val))
+  if (!_gum_quick_args_parse (args, "s?ssss?vuF|V?", &bus_name, &object_path,
+      &interface_name, &method_name, &sig, &args_val, &flags_mask, &callback,
+      &cancel_val))
     return JS_EXCEPTION;
   if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
     return JS_EXCEPTION;
   if (parent->flushing)
     return _gum_quick_throw_literal (ctx, "script is unloading");
+
+  if ((flags_mask & 1u) != 0)
+    call_flags |= G_DBUS_CALL_FLAGS_NO_AUTO_START;
+  if ((flags_mask & 2u) != 0)
+    call_flags |= G_DBUS_CALL_FLAGS_ALLOW_INTERACTIVE_AUTHORIZATION;
 
   /* Validate D-Bus identifiers before GDBus calls to prevent g_return_if_fail hangs. */
   if (bus_name != NULL && !g_dbus_is_name (bus_name))
@@ -640,6 +758,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_call)
   op->interface_name = g_strdup (interface_name);
   op->method_name = g_strdup (method_name);
   op->parameters = params;
+  op->flags = call_flags;
   _gum_quick_object_operation_schedule (op);
 
   return JS_UNDEFINED;
@@ -662,7 +781,7 @@ gum_quick_dbus_call_op_start (GumQuickDBusCallOperation * self)
 
   g_dbus_connection_call (G_DBUS_CONNECTION (op->object->handle),
       self->bus_name, self->object_path, self->interface_name,
-      self->method_name, self->parameters, NULL, G_DBUS_CALL_FLAGS_NONE, -1,
+      self->method_name, self->parameters, NULL, self->flags, -1,
       op->cancellable,
       (GAsyncReadyCallback) gum_quick_dbus_call_op_finish, self);
 }
@@ -731,7 +850,7 @@ on_dbus_signal (GDBusConnection * conn,
   GumQuickCore * core;
   GumQuickScope scope;
 
-  (void) conn; (void) sender; (void) path; (void) iface; (void) member;
+  (void) conn;
   if (!g_atomic_int_get (&s->active) || (parent = s->module) == NULL ||
       parent->flushing)
   {
@@ -753,8 +872,33 @@ on_dbus_signal (GDBusConnection * conn,
     }
     else
     {
-      _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 1, &val);
-      JS_FreeValue (ctx, val);
+      JSValue meta = JS_NewObject (ctx);
+      if (JS_IsException (meta))
+      {
+        JS_FreeValue (ctx, val);
+        _gum_quick_scope_catch_and_emit (&scope);
+      }
+      else
+      {
+        JSValue argv[2] = { val, meta };
+
+        JS_DefinePropertyValueStr (ctx, meta, "sender",
+            sender != NULL ? JS_NewString (ctx, sender) : JS_NULL,
+            JS_PROP_C_W_E);
+        JS_DefinePropertyValueStr (ctx, meta, "path",
+            path != NULL ? JS_NewString (ctx, path) : JS_NULL,
+            JS_PROP_C_W_E);
+        JS_DefinePropertyValueStr (ctx, meta, "iface",
+            iface != NULL ? JS_NewString (ctx, iface) : JS_NULL,
+            JS_PROP_C_W_E);
+        JS_DefinePropertyValueStr (ctx, meta, "member",
+            member != NULL ? JS_NewString (ctx, member) : JS_NULL,
+            JS_PROP_C_W_E);
+
+        _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 2, argv);
+        JS_FreeValue (ctx, meta);
+        JS_FreeValue (ctx, val);
+      }
     }
     JS_FreeValue (ctx, cb);
   }
@@ -768,13 +912,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_subscribe_signal)
   GumQuickObject * self;
   const gchar * sender, * iface, * member, * path;
   JSValue callback;
+  JSValue opts_val = JS_NULL;
+  gchar * arg0 = NULL;
+  GDBusSignalFlags sig_flags = G_DBUS_SIGNAL_FLAGS_NONE;
   GumQuickDBusSignalSub * sub;
   GMainContext * js_ctx;
 
   if (!gum_dbus_connection_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "s?s?s?s?F", &sender, &iface, &member,
-      &path, &callback))
+  if (!_gum_quick_args_parse (args, "s?s?s?s?F|O?", &sender, &iface, &member,
+      &path, &callback, &opts_val))
     return JS_EXCEPTION;
   if (parent->flushing)
     return _gum_quick_throw_literal (ctx, "script is unloading");
@@ -788,6 +935,36 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_subscribe_signal)
   if (path != NULL && !g_variant_is_object_path (path))
     return _gum_quick_throw (ctx, "invalid D-Bus object path '%s'", path);
 
+  if (!JS_IsNull (opts_val) && !JS_IsUndefined (opts_val))
+  {
+    gboolean match_ns = FALSE, match_path = FALSE;
+
+    if (!_gum_quick_opt_string (ctx, opts_val, "arg0", &arg0) ||
+        !_gum_quick_opt_bool (ctx, opts_val, "matchArg0Namespace", &match_ns) ||
+        !_gum_quick_opt_bool (ctx, opts_val, "matchArg0Path", &match_path))
+    {
+      g_free (arg0);
+      return JS_EXCEPTION;
+    }
+
+    if (match_ns && match_path)
+    {
+      g_free (arg0);
+      return _gum_quick_throw_literal (ctx,
+          "matchArg0Namespace and matchArg0Path are mutually exclusive");
+    }
+    if ((match_ns || match_path) && arg0 == NULL)
+    {
+      g_free (arg0);
+      return _gum_quick_throw_literal (ctx,
+          "matchArg0Namespace/matchArg0Path require options.arg0");
+    }
+    if (match_ns)
+      sig_flags |= G_DBUS_SIGNAL_FLAGS_MATCH_ARG0_NAMESPACE;
+    if (match_path)
+      sig_flags |= G_DBUS_SIGNAL_FLAGS_MATCH_ARG0_PATH;
+  }
+
   sub = g_new0 (GumQuickDBusSignalSub, 1);
   sub->ref_count = 1;
   sub->active = TRUE;
@@ -798,9 +975,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_subscribe_signal)
   js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
   sub->sub_id = g_dbus_connection_signal_subscribe (sub->conn, sender, iface,
-      member, path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_dbus_signal,
+      member, path, arg0, sig_flags, on_dbus_signal,
       dbus_signal_sub_ref (sub), (GDestroyNotify) dbus_signal_sub_unref);
   g_main_context_pop_thread_default (js_ctx);
+  g_free (arg0);
 
   if (sub->sub_id == 0)
   {
@@ -900,10 +1078,13 @@ on_dbus_name_lost (GDBusConnection * conn,
   {
     JSContext * ctx = core->ctx;
     guint name_id = o->name_id;
+    JSValue lost_cb = JS_UNDEFINED;
 
     if (!o->settled)
     {
-      GError * err = g_error_new (GUM_ERROR, GUM_ERROR_FAILED,
+      gboolean closed = (conn == NULL || g_dbus_connection_is_closed (conn));
+      GError * err = g_error_new (G_IO_ERROR,
+          closed ? G_IO_ERROR_CONNECTION_CLOSED : G_IO_ERROR_ADDRESS_IN_USE,
           "Lost or failed to acquire D-Bus name '%s'", name);
       JSValue cb = o->callback;
       JSValue argv[2];
@@ -916,12 +1097,34 @@ on_dbus_name_lost (GDBusConnection * conn,
       JS_FreeValue (ctx, argv[0]);
       JS_FreeValue (ctx, cb);
     }
-    /* Release entry so failed or lost bus names never keep the event loop alive. */
+    else if (!JS_IsUndefined (o->on_lost))
+    {
+      lost_cb = o->on_lost;
+      o->on_lost = JS_UNDEFINED;
+    }
+
+    /* Release entry before invoking onLost so callers may safely re-own the name. */
     if (parent->owned_names != NULL &&
         g_hash_table_lookup (parent->owned_names, GUINT_TO_POINTER (name_id)) == o)
     {
       g_hash_table_remove (parent->owned_names, GUINT_TO_POINTER (name_id));
     }
+
+    if (JS_IsFunction (ctx, lost_cb))
+    {
+      JSValue name_val = JS_NewString (ctx, name != NULL ? name : "");
+      if (JS_IsException (name_val))
+      {
+        _gum_quick_scope_catch_and_emit (&scope);
+      }
+      else
+      {
+        _gum_quick_scope_call_void (&scope, lost_cb, JS_UNDEFINED, 1,
+            &name_val);
+        JS_FreeValue (ctx, name_val);
+      }
+    }
+    JS_FreeValue (ctx, lost_cb);
   }
   _gum_quick_scope_leave (&scope);
   dbus_owned_name_unref (o);
@@ -932,13 +1135,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_own_name)
   GumQuickDBus * parent = gumjs_get_parent_module (core);
   GumQuickObject * self;
   const gchar * name;
+  guint flags_mask = 0;
+  GBusNameOwnerFlags owner_flags = G_BUS_NAME_OWNER_FLAGS_NONE;
+  JSValue on_lost = JS_NULL;
   JSValue callback;
   GumQuickDBusOwnedName * o;
   GMainContext * js_ctx;
 
   if (!gum_dbus_connection_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "sF", &name, &callback))
+  if (!_gum_quick_args_parse (args, "suF?F", &name, &flags_mask, &on_lost,
+      &callback))
     return JS_EXCEPTION;
   if (parent->flushing)
     return _gum_quick_throw_literal (ctx, "script is unloading");
@@ -946,17 +1153,25 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_own_name)
   if (!g_dbus_is_name (name) || g_dbus_is_unique_name (name))
     return _gum_quick_throw (ctx, "invalid D-Bus well-known bus name '%s'", name);
 
+  if ((flags_mask & 1u) != 0)
+    owner_flags |= G_BUS_NAME_OWNER_FLAGS_ALLOW_REPLACEMENT;
+  if ((flags_mask & 2u) != 0)
+    owner_flags |= G_BUS_NAME_OWNER_FLAGS_REPLACE;
+  if ((flags_mask & 4u) != 0)
+    owner_flags |= G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE;
+
   o = g_new0 (GumQuickDBusOwnedName, 1);
   o->ref_count = 1;
   o->active = TRUE;
   o->module = parent;
   o->conn = g_object_ref (G_DBUS_CONNECTION (self->handle));
   o->callback = JS_DupValue (ctx, callback);
+  o->on_lost = JS_IsFunction (ctx, on_lost) ? JS_DupValue (ctx, on_lost)
+                                            : JS_UNDEFINED;
 
   js_ctx = core->js_context;
   g_main_context_push_thread_default (js_ctx);
-  o->name_id = g_bus_own_name_on_connection (o->conn, name,
-      G_BUS_NAME_OWNER_FLAGS_ALLOW_REPLACEMENT | G_BUS_NAME_OWNER_FLAGS_REPLACE,
+  o->name_id = g_bus_own_name_on_connection (o->conn, name, owner_flags,
       on_dbus_name_acquired, on_dbus_name_lost, dbus_owned_name_ref (o),
       (GDestroyNotify) dbus_owned_name_unref);
   g_main_context_pop_thread_default (js_ctx);
@@ -988,6 +1203,189 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_unown_name)
   if (o != NULL && o->conn == self->handle)
   {
     g_hash_table_remove (parent->owned_names, GUINT_TO_POINTER (name_id));
+    return JS_TRUE;
+  }
+  return JS_FALSE;
+}
+
+/* ---- Bus name watching ---- */
+
+static void
+on_dbus_name_appeared (GDBusConnection * conn,
+                       const gchar * name,
+                       const gchar * name_owner,
+                       gpointer user_data)
+{
+  GumQuickDBusWatchedName * w = dbus_watched_name_ref (user_data);
+  GumQuickDBus * parent;
+  GumQuickCore * core;
+  GumQuickScope scope;
+
+  (void) conn;
+  if (!g_atomic_int_get (&w->active) || (parent = w->module) == NULL ||
+      parent->flushing)
+  {
+    dbus_watched_name_unref (w);
+    return;
+  }
+
+  core = parent->core;
+  _gum_quick_scope_enter (&scope, core);
+  if (g_atomic_int_get (&w->active) && w->module != NULL && !parent->flushing &&
+      JS_IsFunction (core->ctx, w->on_appeared))
+  {
+    JSContext * ctx = core->ctx;
+    JSValue cb = JS_DupValue (ctx, w->on_appeared);
+    JSValue argv[2];
+
+    argv[0] = JS_NewString (ctx, name != NULL ? name : "");
+    argv[1] = (name_owner != NULL) ? JS_NewString (ctx, name_owner) : JS_NULL;
+    if (JS_IsException (argv[0]) || JS_IsException (argv[1]))
+    {
+      if (!JS_IsException (argv[0]))
+        JS_FreeValue (ctx, argv[0]);
+      if (!JS_IsException (argv[1]))
+        JS_FreeValue (ctx, argv[1]);
+      _gum_quick_scope_catch_and_emit (&scope);
+    }
+    else
+    {
+      _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 2, argv);
+      JS_FreeValue (ctx, argv[1]);
+      JS_FreeValue (ctx, argv[0]);
+    }
+    JS_FreeValue (ctx, cb);
+  }
+  _gum_quick_scope_leave (&scope);
+  dbus_watched_name_unref (w);
+}
+
+static void
+on_dbus_name_vanished (GDBusConnection * conn,
+                       const gchar * name,
+                       gpointer user_data)
+{
+  GumQuickDBusWatchedName * w = dbus_watched_name_ref (user_data);
+  GumQuickDBus * parent;
+  GumQuickCore * core;
+  GumQuickScope scope;
+
+  (void) conn;
+  if (!g_atomic_int_get (&w->active) || (parent = w->module) == NULL ||
+      parent->flushing)
+  {
+    dbus_watched_name_unref (w);
+    return;
+  }
+
+  core = parent->core;
+  _gum_quick_scope_enter (&scope, core);
+  if (g_atomic_int_get (&w->active) && w->module != NULL && !parent->flushing &&
+      JS_IsFunction (core->ctx, w->on_vanished))
+  {
+    JSContext * ctx = core->ctx;
+    JSValue cb = JS_DupValue (ctx, w->on_vanished);
+    JSValue arg = JS_NewString (ctx, name != NULL ? name : "");
+    if (JS_IsException (arg))
+    {
+      _gum_quick_scope_catch_and_emit (&scope);
+    }
+    else
+    {
+      _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 1, &arg);
+      JS_FreeValue (ctx, arg);
+    }
+    JS_FreeValue (ctx, cb);
+  }
+  _gum_quick_scope_leave (&scope);
+  dbus_watched_name_unref (w);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_watch_name)
+{
+  GumQuickDBus * parent = gumjs_get_parent_module (core);
+  GumQuickObject * self;
+  const gchar * name;
+  JSValue opts_val;
+  JSValue on_appeared = JS_UNDEFINED;
+  JSValue on_vanished = JS_UNDEFINED;
+  gboolean auto_start = FALSE;
+  GBusNameWatcherFlags watch_flags = G_BUS_NAME_WATCHER_FLAGS_NONE;
+  GumQuickDBusWatchedName * w;
+  GMainContext * js_ctx;
+
+  if (!gum_dbus_connection_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+  if (!_gum_quick_args_parse (args, "sO", &name, &opts_val))
+    return JS_EXCEPTION;
+  if (parent->flushing)
+    return _gum_quick_throw_literal (ctx, "script is unloading");
+
+  if (!g_dbus_is_name (name) || g_dbus_is_unique_name (name))
+    return _gum_quick_throw (ctx, "invalid D-Bus well-known bus name '%s'", name);
+
+  if (!_gum_quick_opt_func (ctx, opts_val, "onAppeared", &on_appeared) ||
+      !_gum_quick_opt_func (ctx, opts_val, "onVanished", &on_vanished) ||
+      !_gum_quick_opt_bool (ctx, opts_val, "autoStart", &auto_start))
+  {
+    JS_FreeValue (ctx, on_appeared);
+    JS_FreeValue (ctx, on_vanished);
+    return JS_EXCEPTION;
+  }
+
+  if (!JS_IsFunction (ctx, on_appeared) && !JS_IsFunction (ctx, on_vanished))
+  {
+    JS_FreeValue (ctx, on_appeared);
+    JS_FreeValue (ctx, on_vanished);
+    return JS_ThrowTypeError (ctx,
+        "watchName requires at least one of onAppeared or onVanished");
+  }
+
+  if (auto_start)
+    watch_flags |= G_BUS_NAME_WATCHER_FLAGS_AUTO_START;
+
+  w = g_new0 (GumQuickDBusWatchedName, 1);
+  w->ref_count = 1;
+  w->active = TRUE;
+  w->module = parent;
+  w->conn = g_object_ref (G_DBUS_CONNECTION (self->handle));
+  w->on_appeared = on_appeared;
+  w->on_vanished = on_vanished;
+
+  js_ctx = core->js_context;
+  g_main_context_push_thread_default (js_ctx);
+  w->watch_id = g_bus_watch_name_on_connection (w->conn, name, watch_flags,
+      on_dbus_name_appeared, on_dbus_name_vanished, dbus_watched_name_ref (w),
+      (GDestroyNotify) dbus_watched_name_unref);
+  g_main_context_pop_thread_default (js_ctx);
+
+  if (w->watch_id == 0)
+  {
+    dbus_watched_name_detach (w);
+    dbus_watched_name_unref (w);
+    return _gum_quick_throw (ctx, "failed to watch D-Bus name '%s'", name);
+  }
+
+  g_hash_table_insert (parent->watched_names, GUINT_TO_POINTER (w->watch_id), w);
+  return JS_NewUint32 (ctx, w->watch_id);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_unwatch_name)
+{
+  GumQuickDBus * parent = gumjs_get_parent_module (core);
+  GumQuickObject * self;
+  guint watch_id;
+  GumQuickDBusWatchedName * w;
+
+  if (!gum_dbus_connection_get (ctx, this_val, core, &self))
+    return JS_EXCEPTION;
+  if (!_gum_quick_args_parse (args, "u", &watch_id))
+    return JS_EXCEPTION;
+
+  w = g_hash_table_lookup (parent->watched_names, GUINT_TO_POINTER (watch_id));
+  if (w != NULL && w->conn == self->handle)
+  {
+    g_hash_table_remove (parent->watched_names, GUINT_TO_POINTER (watch_id));
     return JS_TRUE;
   }
   return JS_FALSE;
@@ -1055,6 +1453,15 @@ complete_dbus_reply (JSContext * ctx,
     return;
   }
 
+  if (!_gum_quick_variant_is_dbus_compatible (ret, TRUE))
+  {
+    g_variant_unref (ret);
+    g_dbus_method_invocation_return_dbus_error (inv,
+        "org.gumqjs.Error.Marshal",
+        "D-Bus reply contains a GVariant type unsupported by the D-Bus wire protocol");
+    return;
+  }
+
   g_dbus_method_invocation_return_value (inv, ret);
   g_variant_unref (ret);
 }
@@ -1082,6 +1489,173 @@ gum_quick_dbus_async_inv_box_finalize (JSRuntime * rt,
   }
   g_clear_object (&ai->invocation);
   g_free (ai);
+}
+
+static void
+dbus_extract_js_error (JSContext * ctx,
+                       JSValueConst val,
+                       const gchar * fallback_msg,
+                       gchar ** out_name,
+                       gchar ** out_msg)
+{
+  gchar * err_name = NULL;
+  gchar * err_msg = NULL;
+
+  if (JS_IsObject (val))
+  {
+    JSValue dn = JS_GetPropertyStr (ctx, val, "dbusName");
+    if (JS_IsException (dn))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+    else
+    {
+      if (JS_IsString (dn))
+      {
+        size_t nlen = 0;
+        const char * ns = JS_ToCStringLen (ctx, &nlen, dn);
+        if (ns != NULL)
+        {
+          if (nlen > 0 && memchr (ns, '\0', nlen) == NULL &&
+              g_dbus_is_interface_name (ns))
+            err_name = g_strdup (ns);
+          JS_FreeCString (ctx, ns);
+        }
+        else if (JS_HasException (ctx))
+        {
+          JS_FreeValue (ctx, JS_GetException (ctx));
+        }
+      }
+      JS_FreeValue (ctx, dn);
+    }
+
+    if (JS_IsError (ctx, val))
+    {
+      JSValue mv = JS_GetPropertyStr (ctx, val, "message");
+      if (JS_IsException (mv))
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      }
+      else
+      {
+        if (JS_IsString (mv))
+        {
+          size_t mlen = 0;
+          const char * ms = JS_ToCStringLen (ctx, &mlen, mv);
+          if (ms != NULL)
+          {
+            if (mlen > 0)
+              err_msg = dbus_sanitize_utf8_message (ms, mlen, fallback_msg);
+            JS_FreeCString (ctx, ms);
+          }
+          else if (JS_HasException (ctx))
+          {
+            JS_FreeValue (ctx, JS_GetException (ctx));
+          }
+        }
+        JS_FreeValue (ctx, mv);
+      }
+    }
+  }
+
+  *out_name = (err_name != NULL) ? err_name : g_strdup ("org.gumqjs.Error.Failed");
+  *out_msg = (err_msg != NULL) ? err_msg
+                               : dbus_js_value_to_utf8_message (ctx, val,
+                                     fallback_msg);
+}
+
+#define GUM_QUICK_DBUS_MAX_CUSTOM_ERRORS 4096
+
+static GQuark
+gum_quick_dbus_custom_error_quark (void)
+{
+  return g_quark_from_static_string ("gum-quick-dbus-custom-error-quark");
+}
+
+static gboolean
+gum_quick_dbus_ensure_custom_error (const gchar * err_name,
+                                    gint * out_code)
+{
+  static GMutex lock;
+  static GHashTable * name_to_code = NULL;
+  static gint next_code = 1;
+  gpointer found;
+  gint code = 0;
+
+  g_mutex_lock (&lock);
+  if (name_to_code == NULL)
+    name_to_code = g_hash_table_new (g_str_hash, g_str_equal);
+
+  found = g_hash_table_lookup (name_to_code, err_name);
+  if (found != NULL)
+  {
+    code = GPOINTER_TO_INT (found);
+  }
+  else if (g_hash_table_size (name_to_code) < GUM_QUICK_DBUS_MAX_CUSTOM_ERRORS)
+  {
+    const gchar * interned = g_intern_string (err_name);
+    code = next_code++;
+    if (g_dbus_error_register_error (gum_quick_dbus_custom_error_quark (),
+        code, interned))
+    {
+      g_hash_table_insert (name_to_code, (gpointer) interned,
+          GINT_TO_POINTER (code));
+    }
+    else
+    {
+      code = 0;
+    }
+  }
+  g_mutex_unlock (&lock);
+
+  if (code == 0)
+    return FALSE;
+  *out_code = code;
+  return TRUE;
+}
+
+static void
+dbus_set_property_gerror (GError ** error,
+                          const gchar * err_name,
+                          const gchar * err_msg)
+{
+  GError * tmp = g_dbus_error_new_for_dbus_error (err_name, err_msg);
+
+  /* Registered D-Bus error names map to a non-G_IO_ERROR_DBUS_ERROR domain,
+   * where GDBus sends error->message verbatim without stripping the prefix. */
+  if (tmp->domain != G_IO_ERROR || tmp->code != G_IO_ERROR_DBUS_ERROR)
+  {
+    g_dbus_error_strip_remote_error (tmp);
+    g_propagate_error (error, tmp);
+    return;
+  }
+
+  g_error_free (tmp);
+
+  /* Register custom D-Bus error name with GDBus so property vtable GErrors
+   * serialize with the exact custom name on the wire instead of UnmappedGError. */
+  {
+    gint custom_code = 0;
+    if (gum_quick_dbus_ensure_custom_error (err_name, &custom_code))
+    {
+      g_set_error_literal (error, gum_quick_dbus_custom_error_quark (),
+          custom_code, err_msg);
+      return;
+    }
+  }
+
+  g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, err_msg);
+}
+
+static void
+dbus_take_js_exception (JSContext * ctx,
+                        const gchar * fallback_msg,
+                        gchar ** out_name,
+                        gchar ** out_msg)
+{
+  JSValue exc = JS_GetException (ctx);
+  dbus_extract_js_error (ctx, exc, fallback_msg, out_name, out_msg);
+  JS_FreeValue (ctx, exc);
 }
 
 static gchar *
@@ -1126,9 +1700,11 @@ on_exported_promise_settled (JSContext * ctx,
     }
     else
     {
-      gchar * msg = dbus_js_value_to_utf8_message (ctx, arg, "Rejected");
+      gchar * err_name = NULL, * msg = NULL;
+      dbus_extract_js_error (ctx, arg, "Rejected", &err_name, &msg);
       g_dbus_method_invocation_return_dbus_error (ai->invocation,
-          "org.gumqjs.Error.Failed", msg);
+          err_name, msg);
+      g_free (err_name);
       g_free (msg);
     }
   }
@@ -1264,9 +1840,10 @@ on_dbus_method_call (GDBusConnection * conn,
 
   if (JS_IsException (ret))
   {
-    gchar * msg = dbus_take_js_exception_message (ctx, "Error");
-    g_dbus_method_invocation_return_dbus_error (inv,
-        "org.gumqjs.Error.Failed", msg);
+    gchar * err_name = NULL, * msg = NULL;
+    dbus_take_js_exception (ctx, "Error", &err_name, &msg);
+    g_dbus_method_invocation_return_dbus_error (inv, err_name, msg);
+    g_free (err_name);
     g_free (msg);
     _gum_quick_scope_leave (&scope);
     dbus_export_unref (ex);
@@ -1480,9 +2057,10 @@ on_dbus_get_property (GDBusConnection * conn,
   }
   else if (JS_IsException (val))
   {
-    gchar * msg = dbus_take_js_exception_message (ctx,
-        "Property getter threw");
-    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
+    gchar * err_name = NULL, * msg = NULL;
+    dbus_take_js_exception (ctx, "Property getter threw", &err_name, &msg);
+    dbus_set_property_gerror (error, err_name, msg);
+    g_free (err_name);
     g_free (msg);
   }
   else
@@ -1500,6 +2078,12 @@ on_dbus_get_property (GDBusConnection * conn,
       g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
       g_free (msg);
       g_error_free (marshal_err);
+    }
+    else if (res != NULL && !_gum_quick_variant_is_dbus_compatible (res, FALSE))
+    {
+      g_clear_pointer (&res, g_variant_unref);
+      g_set_error_literal (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+          "D-Bus property contains a GVariant type unsupported by the D-Bus wire protocol");
     }
   }
   _gum_quick_scope_leave (&scope);
@@ -1597,9 +2181,10 @@ on_dbus_set_property (GDBusConnection * conn,
       JS_FreeValue (ctx, arg);
       if (JS_IsException (ret))
       {
-        gchar * msg = dbus_take_js_exception_message (ctx,
-            "Property setter threw");
-        g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "%s", msg);
+        gchar * err_name = NULL, * msg = NULL;
+        dbus_take_js_exception (ctx, "Property setter threw", &err_name, &msg);
+        dbus_set_property_gerror (error, err_name, msg);
+        g_free (err_name);
         g_free (msg);
       }
       else
