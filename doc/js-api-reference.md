@@ -53,7 +53,7 @@
 | **`Os.Unix`** | **`Os.Unix.Socket.listen`/`connect`/`bind`**（及 `Os.Unix.InputStream`/`OutputStream` 异步流） | **`Os.Unix.onSignal(sig, cb)`**（返回 `SignalWatcher`，调 `.cancel()` 停止） | `getUid`/`getEuid`/`getGid`/`getEgid`、`isTty(fd)`、`mmap(path)`、`Os.Unix.Socket.{type,localAddress,peerAddress}(fd)`、`new Os.Unix.InputStream(fd, opts?)`/`OutputStream(fd, opts?)` |
 | **`System` / `Path` / `Base64` / `Crypto` / `Checksum`** | — | — | **全部 `[sync]`**（含 `Crypto.hmac`） |
 | **`SqliteDatabase`** | — | — | **全部 `[sync]`**（`open`/`openInline`/`exec`/`prepare`/`dump`/`close`、`stmt.*`） |
-| **C 宿主扩展** | 宿主调用 `gum_quick_call_new_promise()` 返回的任意函数 | 宿主保存 `GumQuickCallback` 触发的回调 | 宿主普通 `GumQuickFunc` 返回值 |
+| **C 宿主扩展** | 宿主调用 `gum_quick_call_new_promise()` / `gum_quick_call_new_cancellable_promise()` 返回的任意函数 | 宿主保存 `GumQuickCallback` 触发的回调 | 宿主普通 `GumQuickFunc` 返回值 |
 
 > **结构化错误约定（类 Node.js）**：所有经 GLib / GIO / POSIX `errno` 与 GDBus 产生的异常对象均自动挂载结构化元信息，可直接程序化分支处理而无需正则匹配错误文本：
 > - **`err.code`**：标准化大写错误码（如 `'ENOENT'`、`'EACCES'`、`'EEXIST'`、`'EISDIR'`、`'ENOTDIR'`、`'ENOTEMPTY'`、`'ENOSPC'`、`'EADDRINUSE'`、`'ECONNREFUSED'`、`'ETIMEDOUT'`、`'ECANCELED'`、`'ENOTFOUND'`、`'KEY_NOT_FOUND'`、`'GROUP_NOT_FOUND'`、`'PARSE'` 等）；

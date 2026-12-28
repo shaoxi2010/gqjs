@@ -210,7 +210,8 @@ gum_quick_vm_register_module (vm, "HmiPanel", k_hal, &app, NULL);
 **`GumQuickCall` 常用原语速查**：
 - `gum_quick_call_parse_args(call, fmt, ...)`：复用完整 GumJS 格式语法（`i/u/q/Q/z/Z/n/t/s/B/G/O/A/V/v/F/|`，含 `'G'`/`'G?'` 自动解析 `GVariant *`；解析出的字符串、`GBytes` 与 `GVariant` 在调用返回时自动释放，需跨调用保留请用 `gum_quick_call_steal_bytes` / `steal_variant`）。
 - `gum_quick_call_dup_callback(call, fn)`：包装生命周期安全的 `GumQuickCallback *`。
-- `gum_quick_call_new_promise(call, &out_promise)`：创建 JS `Promise` 并自动保活事件循环；任意线程可调 `gum_quick_promise_resolve` / `resolve_bytes` / `reject` / `reject_literal`；若未 settle 即释放最后引用，自动安全 reject 防挂死。
+- `gum_quick_call_new_promise(call, &out_promise)`：创建 JS `Promise` 并自动保活事件循环；任意线程可调 `gum_quick_promise_resolve` / `resolve_bytes` / `reject` / `reject_literal`（JS 线程还可直接调 `gum_quick_promise_resolve_js(promise, value)` 传递任意 `JSValue`，调用方传入的 `value` 引用所有权由本函数消费）；若未 settle 即释放最后引用，自动安全 reject 防挂死。
+- `gum_quick_call_new_cancellable_promise(call, options, &out_promise, &out_cancellable)`：解析 JS `AbortSignal` / `{ signal, timeout }` 取消选项，与内置异步 API 共享同一套 `GumQuickCancelLink` 取消广播链（预中止或参数错误时直接返回 rejected `Promise` 且 `*out_promise = NULL`；成功时 `*out_cancellable` 为 `(transfer full)`，由调用方负责 `g_object_unref()`；后台工作线程可直接监听 `*out_cancellable`，取消时自动按 `signal.reason` / `TimeoutError` 拒绝）。
 - `gum_quick_call_throw(call, fmt, ...)` / `gum_quick_call_throw_error(call, &gerror)`：抛出 JS `Error`。
 - 返回值转换：`JS_NewInt32`/`JS_NewBool`/`JS_NewFloat64`/`JS_NewBigInt64`/`JS_NewBigUint64`/`JS_UNDEFINED`，以及 `gum_quick_string_take_to_js`、`gum_quick_bytes[_take]_to_js`、`gum_quick_variant[_take]_to_js`。
 
