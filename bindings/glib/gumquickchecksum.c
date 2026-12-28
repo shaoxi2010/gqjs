@@ -9,11 +9,19 @@
 #include "gumquickmacros.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <string.h>
-#include <unistd.h>
-#ifdef __linux__
-#include <sys/random.h>
+
+#if defined (G_OS_WIN32)
+# include <windows.h>
+# include <bcrypt.h>
+#elif defined (__APPLE__) || defined (__FreeBSD__) || defined (__OpenBSD__) || defined (__NetBSD__)
+# include <stdlib.h>
+#else
+# include <fcntl.h>
+# include <unistd.h>
+# ifdef __linux__
+#  include <sys/random.h>
+# endif
 #endif
 
 #define GUM_CRYPTO_MAX_GET_RANDOM_BYTES 65536
@@ -195,9 +203,37 @@ gum_fill_random_bytes (guint8 * buf,
                        gsize len,
                        GError ** error)
 {
+  if (len == 0)
+    return TRUE;
+
+#if defined (G_OS_WIN32)
+  {
+    gsize offset = 0;
+
+    while (offset < len)
+    {
+      gsize rem = len - offset;
+      ULONG chunk = (rem > (gsize) G_MAXULONG) ? G_MAXULONG : (ULONG) rem;
+      NTSTATUS st = BCryptGenRandom (NULL, buf + offset, chunk,
+          BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+      if (!BCRYPT_SUCCESS (st))
+      {
+        g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+            "BCryptGenRandom() failed: 0x%08lx", (unsigned long) st);
+        return FALSE;
+      }
+      offset += chunk;
+    }
+    return TRUE;
+  }
+#elif defined (__APPLE__) || defined (__FreeBSD__) || defined (__OpenBSD__) || defined (__NetBSD__)
+  (void) error;
+  arc4random_buf (buf, len);
+  return TRUE;
+#else
   gsize offset = 0;
 
-#ifdef __linux__
+# ifdef __linux__
   while (offset < len)
   {
     ssize_t n = getrandom (buf + offset, len - offset, 0);
@@ -211,15 +247,22 @@ gum_fill_random_bytes (guint8 * buf,
     if (n < 0 && errno == ENOSYS)
       break;
     g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
-        "getrandom() failed: %s", g_strerror (errno));
+        "getrandom() failed: %s",
+        n < 0 ? g_strerror (errno) : "unexpected EOF");
     return FALSE;
   }
   if (offset == len)
     return TRUE;
-#endif
+# endif
 
   {
-    int fd = open ("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    int fd;
+
+    do
+    {
+      fd = open ("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    }
+    while (fd < 0 && errno == EINTR);
     if (fd < 0)
     {
       g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
@@ -248,6 +291,7 @@ gum_fill_random_bytes (guint8 * buf,
     close (fd);
     return TRUE;
   }
+#endif
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_crypto_random_uuid)

@@ -13,7 +13,6 @@
 #include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 typedef struct _GumQuickDir GumQuickDir;
 
@@ -511,15 +510,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_read_link)
 GUMJS_DEFINE_FUNCTION (gumjs_fs_symlink)
 {
   const gchar * target, * link_path;
+  GFile * file;
+  GError * error = NULL;
+  gboolean ok;
+
   if (!_gum_quick_args_parse (args, "ss", &target, &link_path))
     return JS_EXCEPTION;
-  if (symlink (target, link_path) != 0)
-  {
-    int saved = errno;
-    return _gum_quick_throw_errno (ctx, saved,
-        "symlink '%s' -> '%s' failed: %s",
-        link_path, target, g_strerror (saved));
-  }
+
+  file = g_file_new_for_path (link_path);
+  ok = g_file_make_symbolic_link (file, target, NULL, &error);
+  g_object_unref (file);
+  if (!ok)
+    return _gum_quick_throw_error (ctx, &error);
   return JS_UNDEFINED;
 }
 

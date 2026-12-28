@@ -14,11 +14,13 @@ glib_dep = dependency('glib-2.0', version: '>=2.66')
 gobject_dep = dependency('gobject-2.0', version: '>=2.66')
 gmodule_dep = dependency('gmodule-no-export-2.0', version: '>=2.66')
 gio_dep = dependency('gio-2.0', version: '>=2.66')
-gio_unix_dep = dependency('gio-unix-2.0', version: '>=2.66')
+gio_unix_dep = dependency('gio-unix-2.0', version: '>=2.66',
+  required: host_machine.system() != 'windows')
 sqlite_dep = dependency('sqlite3', required: get_option('sqlite'))
 threads_dep = dependency('threads')
 dl_dep = cc.find_library('dl', required: false)
 m_dep = cc.find_library('m', required: false)
+bcrypt_dep = host_machine.system() == 'windows' ? cc.find_library('bcrypt') : []
 
 common_gc_args = [
   '-ffunction-sections',
@@ -239,6 +241,7 @@ gumqjs_deps = [
   sqlite_dep,
   threads_dep,
   m_dep,
+  bcrypt_dep,
 ]
 
 gumqjs_lib = library('gumqjs',
