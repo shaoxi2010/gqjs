@@ -256,6 +256,15 @@ GUM_API void gum_quick_vm_add_native_module_dir (GumQuickVm * self,
     const gchar * dir_path);
 
 /*
+ * Return this runtime's Python-PEP-3149-style SOABI tag and extension suffix,
+ * e.g. "gqjs-abi1-x86_64-linux-gnu" and ".gqjs-abi1-x86_64-linux-gnu.so".
+ * Native modules named "<name><ext_suffix>" coexist across architectures and
+ * ABI versions in the same directory and take precedence over plain "<name>.so".
+ */
+GUM_API const gchar * gum_quick_get_soabi (void);
+GUM_API const gchar * gum_quick_get_ext_suffix (void);
+
+/*
  * Explicitly load a native .so module from the C host (unaffected by JS policy).
  * Makes the module importable by @def->name and canonical path on this VM, and
  * if @global_name != NULL, also exposes its exports at globalThis[@global_name].

@@ -952,6 +952,9 @@ gum_resolve_disk_module_path (const gchar * candidate)
   if (candidate == NULL || !g_path_is_absolute (candidate))
     return NULL;
 
+  if (g_str_has_suffix (candidate, ".so"))
+    return _gum_quick_host_resolve_native_path (candidate, FALSE);
+
   found = gum_try_regular_file (candidate);
   if (found != NULL)
     return found;
@@ -965,6 +968,10 @@ gum_resolve_disk_module_path (const gchar * candidate)
       return found;
   }
 
+  found = _gum_quick_host_resolve_native_path (candidate, FALSE);
+  if (found != NULL)
+    return found;
+
   if (g_file_test (candidate, G_FILE_TEST_IS_DIR))
   {
     for (guint i = 0; i < G_N_ELEMENTS (extensions); i++)
@@ -972,6 +979,14 @@ gum_resolve_disk_module_path (const gchar * candidate)
       gchar * idx = g_strconcat (candidate, "/index", extensions[i], NULL);
       found = gum_try_regular_file (idx);
       g_free (idx);
+      if (found != NULL)
+        return found;
+    }
+
+    {
+      gchar * idx_base = g_strconcat (candidate, "/index", NULL);
+      found = _gum_quick_host_resolve_native_path (idx_base, FALSE);
+      g_free (idx_base);
       if (found != NULL)
         return found;
     }
@@ -986,23 +1001,9 @@ gum_resolve_installed_js_module (const gchar * subpath)
   const gchar * env_dir;
   const gchar * dirs[2];
   guint n_dirs = 0;
-  const gchar * seg;
 
-  if (subpath == NULL || subpath[0] == '\0' || subpath[0] == '/')
+  if (!_gum_quick_is_safe_module_subpath (subpath))
     return NULL;
-
-  /* Reject path traversal segments in bare `gumqjs/<subpath>` imports. */
-  seg = subpath;
-  while (*seg != '\0')
-  {
-    const gchar * slash = strchr (seg, '/');
-    gsize slen = (slash != NULL) ? (gsize) (slash - seg) : strlen (seg);
-    if (slen == 0 || (slen == 2 && seg[0] == '.' && seg[1] == '.'))
-      return NULL;
-    if (slash == NULL)
-      break;
-    seg = slash + 1;
-  }
 
   env_dir = g_getenv ("GQJS_JS_DIR");
   if (env_dir != NULL && env_dir[0] != '\0')

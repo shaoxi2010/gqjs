@@ -9,3 +9,9 @@ option('sqlite',
   value: 'auto',
   description: 'Build SqliteDatabase / SqliteStatement support',
 )
+
+option('soabi',
+  type: 'string',
+  value: '',
+  description: 'Override native ESM module SOABI tag (default: auto-detect, e.g. gqjs-abi1-x86_64-linux-gnu)',
+)

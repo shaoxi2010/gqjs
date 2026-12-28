@@ -35,6 +35,75 @@ if host_machine.system() == 'linux'
   gumqjs_lib_link_depends = files('libgumqjs.map')
 endif
 
+# ── Native ESM Module SOABI (Python PEP 3149 style) ───────────────────────────
+# Format: gqjs-abi<GUM_QUICK_MODULE_ABI_VERSION>-<multiarch>
+# e.g.    gqjs-abi1-x86_64-linux-gnu  ->  ext_suffix = .gqjs-abi1-x86_64-linux-gnu.so
+
+gqjs_module_abi_version = '1'
+
+host_cpu_family = host_machine.cpu_family()
+host_system = host_machine.system()
+host_endian = host_machine.endian()
+
+if host_cpu_family == 'x86'
+  gqjs_arch = 'i386'
+elif host_cpu_family == 'ppc64'
+  gqjs_arch = host_endian == 'little' ? 'powerpc64le' : 'powerpc64'
+elif host_cpu_family == 'ppc'
+  gqjs_arch = 'powerpc'
+elif host_cpu_family == 'mips64'
+  gqjs_arch = host_endian == 'little' ? 'mips64el' : 'mips64'
+elif host_cpu_family == 'mips'
+  gqjs_arch = host_endian == 'little' ? 'mipsel' : 'mips'
+else
+  gqjs_arch = host_cpu_family
+endif
+
+if host_system == 'linux'
+  if cc.get_define('__ANDROID__') != ''
+    gqjs_os_abi = host_cpu_family == 'arm' ? 'linux-androideabi' : 'linux-android'
+  else
+    is_glibc = cc.get_define('__GLIBC__', prefix: '#include <limits.h>') != ''
+    is_uclibc = cc.get_define('__UCLIBC__', prefix: '#include <limits.h>') != ''
+    if is_glibc
+      libc_tag = 'gnu'
+    elif is_uclibc
+      libc_tag = 'uclibc'
+    else
+      libc_tag = 'musl'
+    endif
+    if host_cpu_family == 'arm'
+      is_hf = cc.get_define('__ARM_PCS_VFP') != ''
+      gqjs_os_abi = 'linux-' + libc_tag + (is_hf ? 'eabihf' : 'eabi')
+    elif host_cpu_family == 'x86_64' and is_glibc and cc.get_define('__ILP32__') != ''
+      gqjs_os_abi = 'linux-gnux32'
+    elif host_cpu_family == 'mips64' and is_glibc
+      gqjs_os_abi = 'linux-gnuabi64'
+    else
+      gqjs_os_abi = 'linux-' + libc_tag
+    endif
+  endif
+  gqjs_multiarch = gqjs_arch + '-' + gqjs_os_abi
+elif host_system == 'darwin'
+  gqjs_multiarch = gqjs_arch + '-darwin'
+else
+  gqjs_multiarch = gqjs_arch + '-' + host_system
+endif
+
+gqjs_soabi_opt = get_option('soabi')
+if gqjs_soabi_opt != ''
+  gqjs_soabi = gqjs_soabi_opt
+else
+  gqjs_soabi = 'gqjs-abi' + gqjs_module_abi_version + '-' + gqjs_multiarch
+endif
+
+if gqjs_soabi.startswith('.') or gqjs_soabi.endswith('.so') or gqjs_soabi.contains('/')
+  error('Option "soabi" must be a plain tag like "gqjs-abi1-x86_64-linux-gnu" without leading ".", trailing ".so", or "/"')
+endif
+
+gqjs_ext_suffix = '.' + gqjs_soabi + '.so'
+gqjs_module_name_suffix = gqjs_soabi + '.so'
+
 # ── Embedded QuickJS-NG v0.9.0 (unmodified upstream, see UPSTREAM.md) ─────────
 
 quickjs_c_args = common_gc_args + [
@@ -84,6 +153,9 @@ gumqjs_c_args = common_gc_args + [
   '-D_GNU_SOURCE',
   '-DGQJS_VERSION="' + meson.project_version() + '"',
   '-DGQJS_DATADIR="' + (get_option('prefix') / get_option('datadir')) + '"',
+  '-DGQJS_MODULE_ABI_BUILD_VERSION=' + gqjs_module_abi_version + 'u',
+  '-DGQJS_SOABI="' + gqjs_soabi + '"',
+  '-DGQJS_EXT_SUFFIX="' + gqjs_ext_suffix + '"',
   '-Wno-unused-parameter',
   '-Wno-missing-field-initializers',
 ]
@@ -244,6 +316,12 @@ pkg.generate(gumqjs_lib,
   description: 'Lightweight QuickJS-NG + GLib/GIO embedded JavaScript runtime',
   subdirs: 'gumqjs',
   requires: ['glib-2.0', 'gobject-2.0', 'gio-2.0'],
+  variables: [
+    'abi_version=' + gqjs_module_abi_version,
+    'multiarch=' + gqjs_multiarch,
+    'soabi=' + gqjs_soabi,
+    'ext_suffix=' + gqjs_ext_suffix,
+  ],
 )
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
@@ -291,13 +369,6 @@ if get_option('build_tests')
   endif
 
   python = find_program('python3', required: false)
-  if python.found()
-    test('cli_e2e', python,
-      args: [meson.current_source_dir() / 'tests/engine/test_cli.py', gqjs_cli.full_path()],
-      env: {'GQJS_JS_DIR': meson.current_source_dir() / 'js'},
-      suite: 'engine',
-    )
-  endif
 
   # ── Part 2: Embedded C library host tests (tests/library/) ──────────────────
   test_host_lifecycle = executable('test_host_lifecycle',
@@ -346,6 +417,20 @@ if get_option('build_tests')
     dependencies: [gumqjs_addon_dep],
     install: false,
   )
+  test_addon_soabi = shared_module('test_addon_soabi',
+    'tests/library/test_native_addon.c',
+    name_prefix: '',
+    name_suffix: gqjs_module_name_suffix,
+    c_args: [
+      '-D_GNU_SOURCE',
+      '-DTEST_ADDON_MODE=0',
+      '-DTEST_ADDON_NAME="test_addon_soabi"',
+      '-Wno-unused-parameter',
+    ],
+    gnu_symbol_visibility: 'hidden',
+    dependencies: [gumqjs_addon_dep],
+    install: false,
+  )
   test_native_modules = executable('test_native_modules',
     'tests/library/test_native_modules.c',
     c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
@@ -358,8 +443,15 @@ if get_option('build_tests')
       test_addon_bad_abi.full_path(),
       test_addon_no_sym.full_path(),
       test_addon_fail_init.full_path(),
+      test_addon_soabi.full_path(),
     ],
-    depends: [test_addon_ok, test_addon_bad_abi, test_addon_no_sym, test_addon_fail_init],
+    depends: [
+      test_addon_ok,
+      test_addon_bad_abi,
+      test_addon_no_sym,
+      test_addon_fail_init,
+      test_addon_soabi,
+    ],
     suite: 'library',
   )
 
@@ -367,11 +459,26 @@ if get_option('build_tests')
   example_native_addon_mod = shared_module('native_addon',
     'examples/01_native_addon.c',
     name_prefix: '',
+    name_suffix: gqjs_module_name_suffix,
     c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
     gnu_symbol_visibility: 'hidden',
     dependencies: [gumqjs_addon_dep],
     install: false,
   )
+
+  # CLI e2e (suite 'engine'; registered here to reuse example_native_addon_mod)
+  if python.found()
+    test('cli_e2e', python,
+      args: [
+        meson.current_source_dir() / 'tests/engine/test_cli.py',
+        gqjs_cli.full_path(),
+        example_native_addon_mod.full_path(),
+      ],
+      env: {'GQJS_JS_DIR': meson.current_source_dir() / 'js'},
+      depends: [example_native_addon_mod],
+      suite: 'engine',
+    )
+  endif
 
   example_embed_host_class = executable('example_embed_host_class',
     'examples/03_embed_host_class.c',
@@ -430,3 +537,13 @@ if get_option('build_tests')
     )
   endif
 endif
+
+summary({
+  'Version': meson.project_version(),
+  'Module ABI': gqjs_module_abi_version,
+  'Multiarch': gqjs_multiarch,
+  'SOABI': gqjs_soabi,
+  'Extension suffix': gqjs_ext_suffix,
+  'SQLite': sqlite_dep.found(),
+  'Tests': get_option('build_tests'),
+}, bool_yn: true)

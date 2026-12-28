@@ -269,6 +269,10 @@ _gum_quick_core_init (GumQuickCore * self,
   obj = JS_NewObject (ctx);
   JS_SetPropertyFunctionList (ctx, obj, gumjs_script_entries,
       G_N_ELEMENTS (gumjs_script_entries));
+  JS_DefinePropertyValueStr (ctx, obj, "soabi",
+      JS_NewString (ctx, gum_quick_get_soabi ()), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr (ctx, obj, "extSuffix",
+      JS_NewString (ctx, gum_quick_get_ext_suffix ()), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr (ctx, ns, "Script", obj, JS_PROP_C_W_E);
 }
 

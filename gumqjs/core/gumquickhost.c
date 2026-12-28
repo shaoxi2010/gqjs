@@ -1363,6 +1363,31 @@ gum_quick_promise_reject_literal (GumQuickPromise * self,
 
 /* ── Native Loadable .so Modules (4-phase Context-Aware) ─────────────────── */
 
+#ifdef GQJS_MODULE_ABI_BUILD_VERSION
+_Static_assert (GQJS_MODULE_ABI_BUILD_VERSION == GUM_QUICK_MODULE_ABI_VERSION,
+    "Meson gqjs_module_abi_version must match GUM_QUICK_MODULE_ABI_VERSION");
+#endif
+
+#ifndef GQJS_SOABI
+# error "GQJS_SOABI must be defined by the build system"
+#endif
+
+#ifndef GQJS_EXT_SUFFIX
+# define GQJS_EXT_SUFFIX "." GQJS_SOABI ".so"
+#endif
+
+const gchar *
+gum_quick_get_soabi (void)
+{
+  return GQJS_SOABI;
+}
+
+const gchar *
+gum_quick_get_ext_suffix (void)
+{
+  return GQJS_EXT_SUFFIX;
+}
+
 typedef struct
 {
   gchar * realpath;
@@ -1463,6 +1488,134 @@ gum_quick_is_path_allowed_by_policy (GumQuickVm * self,
   return allowed;
 }
 
+gboolean
+_gum_quick_is_safe_module_subpath (const gchar * subpath)
+{
+  const gchar * seg;
+
+  if (subpath == NULL || subpath[0] == '\0' || subpath[0] == '/')
+    return FALSE;
+
+  seg = subpath;
+  while (*seg != '\0')
+  {
+    const gchar * slash = strchr (seg, '/');
+    gsize slen = (slash != NULL) ? (gsize) (slash - seg) : strlen (seg);
+    if (slen == 0 ||
+        (slen == 1 && seg[0] == '.') ||
+        (slen == 2 && seg[0] == '.' && seg[1] == '.'))
+      return FALSE;
+    if (slash == NULL)
+      break;
+    if (slash[1] == '\0')
+      return FALSE;
+    seg = slash + 1;
+  }
+
+  return TRUE;
+}
+
+static gchar *
+gum_quick_try_native_candidate (const gchar * candidate,
+                                const gchar * confine_dir)
+{
+  gchar * canon;
+
+  if (candidate == NULL || !g_file_test (candidate, G_FILE_TEST_IS_REGULAR))
+    return NULL;
+
+  canon = gum_quick_canonicalize_existing_path (candidate);
+  if (canon == NULL)
+    return NULL;
+
+  if (confine_dir != NULL && !gum_quick_path_is_within_dir (canon, confine_dir))
+  {
+    g_free (canon);
+    return NULL;
+  }
+
+  return canon;
+}
+
+static gchar *
+gum_quick_resolve_native_candidates (const gchar * base_path,
+                                     gboolean try_lib_prefix,
+                                     gboolean try_dir_index,
+                                     const gchar * confine_dir)
+{
+  const gchar * ext_suffix = gum_quick_get_ext_suffix ();
+  const gchar * suffixes[2] = { ext_suffix, ".so" };
+  gchar * found = NULL;
+
+  if (base_path == NULL || base_path[0] == '\0')
+    return NULL;
+
+  if (g_str_has_suffix (base_path, ext_suffix))
+    return gum_quick_try_native_candidate (base_path, confine_dir);
+
+  if (g_str_has_suffix (base_path, ".so"))
+  {
+    gsize stem_len = strlen (base_path) - 3;
+
+    if (stem_len > 0 && base_path[stem_len - 1] != '/')
+    {
+      gchar * tagged = g_strdup_printf ("%.*s%s", (int) stem_len, base_path,
+          ext_suffix);
+      found = gum_quick_try_native_candidate (tagged, confine_dir);
+      g_free (tagged);
+      if (found != NULL)
+        return found;
+    }
+
+    return gum_quick_try_native_candidate (base_path, confine_dir);
+  }
+
+  {
+    gchar * dir = try_lib_prefix ? g_path_get_dirname (base_path) : NULL;
+    gchar * base = try_lib_prefix ? g_path_get_basename (base_path) : NULL;
+
+    for (guint i = 0; i < G_N_ELEMENTS (suffixes) && found == NULL; i++)
+    {
+      gchar * cand = g_strconcat (base_path, suffixes[i], NULL);
+      found = gum_quick_try_native_candidate (cand, confine_dir);
+      g_free (cand);
+
+      if (found == NULL && try_lib_prefix)
+      {
+        gchar * lib_name = g_strconcat ("lib", base, suffixes[i], NULL);
+        gchar * lib_cand = g_build_filename (dir, lib_name, NULL);
+        found = gum_quick_try_native_candidate (lib_cand, confine_dir);
+        g_free (lib_cand);
+        g_free (lib_name);
+      }
+    }
+
+    g_free (base);
+    g_free (dir);
+  }
+
+  if (found == NULL && try_dir_index &&
+      g_file_test (base_path, G_FILE_TEST_IS_DIR))
+  {
+    for (guint i = 0; i < G_N_ELEMENTS (suffixes) && found == NULL; i++)
+    {
+      gchar * idx = g_strconcat (base_path, "/index", suffixes[i], NULL);
+      found = gum_quick_try_native_candidate (idx, confine_dir);
+      g_free (idx);
+    }
+  }
+
+  return found;
+}
+
+gchar *
+_gum_quick_host_resolve_native_path (const gchar * candidate,
+                                     gboolean try_dir_index)
+{
+  return gum_quick_resolve_native_candidates (candidate, FALSE, try_dir_index,
+      NULL);
+}
+
 static gchar *
 gum_quick_search_native_in_dirs (GumQuickVm * self,
                                  const gchar * bare_name,
@@ -1472,14 +1625,8 @@ gum_quick_search_native_in_dirs (GumQuickVm * self,
   GPtrArray * dirs_copy = NULL;
   GumQuickNativeModulePolicy policy;
 
-  /* Reject path separators or parent traversal in bare module names. */
-  if (bare_name == NULL || bare_name[0] == '\0' ||
-      strchr (bare_name, '/') != NULL ||
-      g_strcmp0 (bare_name, ".") == 0 ||
-      g_strcmp0 (bare_name, "..") == 0)
-  {
+  if (!_gum_quick_is_safe_module_subpath (bare_name))
     return NULL;
-  }
 
   /* Snapshot directories under lock so filesystem syscalls run lock-free. */
   g_mutex_lock (&self->state_mutex);
@@ -1501,43 +1648,12 @@ gum_quick_search_native_in_dirs (GumQuickVm * self,
   for (guint i = 0; i < dirs_copy->len && found == NULL; i++)
   {
     const gchar * dir = g_ptr_array_index (dirs_copy, i);
-    const gboolean has_so = g_str_has_suffix (bare_name, ".so");
-    gchar * candidates[3] = { NULL, NULL, NULL };
-    guint n_cand = 0;
+    const gchar * confine_dir = (enforce_policy &&
+        policy != GUM_QUICK_NATIVE_MODULES_ALLOW_ALL) ? dir : NULL;
+    gchar * base = g_build_filename (dir, bare_name, NULL);
 
-    if (has_so)
-    {
-      candidates[n_cand++] = g_build_filename (dir, bare_name, NULL);
-    }
-    else
-    {
-      candidates[n_cand++] = g_strdup_printf ("%s/%s.so", dir, bare_name);
-      candidates[n_cand++] = g_strdup_printf ("%s/lib%s.so", dir, bare_name);
-    }
-
-    for (guint j = 0; j < n_cand && found == NULL; j++)
-    {
-      if (g_file_test (candidates[j], G_FILE_TEST_IS_REGULAR))
-      {
-        gchar * canon = gum_quick_canonicalize_existing_path (candidates[j]);
-        if (canon != NULL)
-        {
-          if (!enforce_policy ||
-              policy == GUM_QUICK_NATIVE_MODULES_ALLOW_ALL ||
-              gum_quick_path_is_within_dir (canon, dir))
-          {
-            found = canon;
-          }
-          else
-          {
-            g_free (canon);
-          }
-        }
-      }
-    }
-
-    for (guint j = 0; j < n_cand; j++)
-      g_free (candidates[j]);
+    found = gum_quick_resolve_native_candidates (base, TRUE, TRUE, confine_dir);
+    g_free (base);
   }
   g_ptr_array_unref (dirs_copy);
 
@@ -1890,12 +2006,12 @@ _gum_quick_host_resolve_native_specifier (GumQuickVm * self,
 
   if (g_path_is_absolute (specifier) && g_str_has_suffix (specifier, ".so"))
   {
-    gchar * canon = gum_quick_canonicalize_existing_path (specifier);
+    gchar * canon = _gum_quick_host_resolve_native_path (specifier, FALSE);
     return (canon != NULL) ? canon : g_strdup (specifier);
   }
 
-  /* Bare module names search configured native_module_dirs when policy allows. */
-  if (strchr (specifier, '/') == NULL)
+  /* Bare module names/subpaths search configured native_module_dirs when policy allows. */
+  if (_gum_quick_is_safe_module_subpath (specifier))
   {
     GumQuickNativeModulePolicy policy;
     g_mutex_lock (&self->state_mutex);
@@ -2109,9 +2225,11 @@ gum_quick_vm_do_load_native_module (GumQuickVm * self,
     return;
   }
 
-  if (strchr (op->path, '/') == NULL)
+  if (_gum_quick_is_safe_module_subpath (op->path))
     canon = gum_quick_search_native_in_dirs (self, op->path, FALSE);
   if (canon == NULL)
+    canon = _gum_quick_host_resolve_native_path (op->path, TRUE);
+  if (canon == NULL && g_file_test (op->path, G_FILE_TEST_IS_REGULAR))
     canon = gum_quick_canonicalize_existing_path (op->path);
   if (canon == NULL)
   {

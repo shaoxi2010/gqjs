@@ -116,7 +116,7 @@ static void print_usage(FILE *out) {
             "  gqjs [run] <script.js|script.qjs> [args...]\n"
             "  gqjs eval \"<code>\" [--] [args...]\n"
             "  gqjs compile <input.js> -o <output.qjs>\n"
-            "  gqjs --version | --help\n");
+            "  gqjs --version | --soabi | --ext-suffix | --help\n");
 }
 
 int main(int argc, char **argv) {
@@ -148,6 +148,14 @@ int main(int argc, char **argv) {
         } else if (!end_of_opts && target == NULL &&
                    (g_strcmp0(argv[i], "-V") == 0 || g_strcmp0(argv[i], "--version") == 0)) {
             fprintf(stdout, "gqjs %s\n", GQJS_VERSION);
+            return 0;
+        } else if (!end_of_opts && target == NULL &&
+                   g_strcmp0(argv[i], "--soabi") == 0) {
+            fprintf(stdout, "%s\n", gum_quick_get_soabi());
+            return 0;
+        } else if (!end_of_opts && target == NULL &&
+                   g_strcmp0(argv[i], "--ext-suffix") == 0) {
+            fprintf(stdout, "%s\n", gum_quick_get_ext_suffix());
             return 0;
         } else if (!end_of_opts && target == NULL &&
                    g_strcmp0(argv[i], "--") == 0) {

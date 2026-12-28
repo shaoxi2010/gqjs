@@ -164,6 +164,10 @@ G_GNUC_INTERNAL void _gum_quick_user_data_box_free (GumQuickUserDataBox * box);
 G_GNUC_INTERNAL void _gum_quick_binding_entry_free (
     GumQuickBindingEntry * entry);
 G_GNUC_INTERNAL void _gum_quick_native_reg_free (gpointer data);
+G_GNUC_INTERNAL gboolean _gum_quick_is_safe_module_subpath (
+    const gchar * subpath);
+G_GNUC_INTERNAL gchar * _gum_quick_host_resolve_native_path (
+    const gchar * candidate, gboolean try_dir_index);
 G_GNUC_INTERNAL gchar * _gum_quick_host_resolve_native_specifier (
     GumQuickVm * self, const gchar * base_name, const gchar * specifier);
 G_GNUC_INTERNAL gboolean _gum_quick_host_is_preloaded_native (GumQuickVm * self,

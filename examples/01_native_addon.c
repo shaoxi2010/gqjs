@@ -10,7 +10,8 @@
  *  - Full per-VM state isolation & 4-phase teardown (init/flush/dispose/finalize)
  *
  * Build standalone (after `meson install`):
- *   gcc -shared -fPIC examples/01_native_addon.c $(pkg-config --cflags --libs gumqjs) -o native_addon.so
+ *   gcc -shared -fPIC examples/01_native_addon.c $(pkg-config --cflags --libs gumqjs) \
+ *       -o "native_addon$(pkg-config --variable=ext_suffix gumqjs)"
  */
 
 #include <gumquick.h>

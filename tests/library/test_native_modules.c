@@ -28,9 +28,260 @@ static GumQuickVm *new_private_vm(GError **err) {
     return vm;
 }
 
+static void copy_file_or_die(const char *src, const char *dst) {
+    gchar *data = NULL;
+    gsize len = 0;
+    GError *err = NULL;
+    g_assert_true(g_file_get_contents(src, &data, &len, &err));
+    g_assert_no_error(err);
+    g_assert_true(g_file_set_contents(dst, data, (gssize)len, &err));
+    g_assert_no_error(err);
+    g_free(data);
+}
+
+static void write_text_or_die(const char *dst, const char *text) {
+    GError *err = NULL;
+    g_assert_true(g_file_set_contents(dst, text, -1, &err));
+    g_assert_no_error(err);
+}
+
+static void rm_rf_temp(const char *path) {
+    GDir *dir = g_dir_open(path, 0, NULL);
+    if (dir != NULL) {
+        const gchar *name;
+        while ((name = g_dir_read_name(dir)) != NULL) {
+            g_autofree gchar *child = g_build_filename(path, name, NULL);
+            if (g_file_test(child, G_FILE_TEST_IS_DIR) &&
+                !g_file_test(child, G_FILE_TEST_IS_SYMLINK)) {
+                rm_rf_temp(child);
+            } else {
+                g_unlink(child);
+            }
+        }
+        g_dir_close(dir);
+        g_rmdir(path);
+    } else {
+        g_unlink(path);
+    }
+}
+
+static void test_soabi_multiarch(const char *ok_so,
+                                 const char *fail_init_so,
+                                 const char *soabi_ok_so) {
+    GError *err = NULL;
+    const gchar *soabi = gum_quick_get_soabi();
+    const gchar *ext_suffix = gum_quick_get_ext_suffix();
+    g_autofree gchar *expected_suffix = g_strdup_printf(".%s.so", soabi);
+
+    g_assert_nonnull(soabi);
+    g_assert_true(g_str_has_prefix(soabi, "gqjs-abi1-"));
+    g_assert_null(strchr(soabi, '/'));
+    g_assert_cmpstr(ext_suffix, ==, expected_suffix);
+    g_assert_true(g_str_has_suffix(soabi_ok_so, ext_suffix));
+
+    /* 6a. Meson-built SOABI addon resolves by bare name + Script.soabi/extSuffix */
+    {
+        g_autofree gchar *soabi_dir = g_path_get_dirname(soabi_ok_so);
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOWLIST);
+        gum_quick_vm_add_native_module_dir(vm, soabi_dir);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "import mod, { bump } from 'test_addon_soabi';\n"
+            "globalThis.meta = { soabi: Script.soabi, ext: Script.extSuffix, v: bump(41) };\n",
+            "soabi_meta.mjs", &err));
+        g_assert_no_error(err);
+
+        GVariant *meta = gum_quick_vm_get_global(vm, "meta", &err);
+        g_assert_no_error(err);
+        const gchar *js_soabi = NULL, *js_ext = NULL;
+        gint v = 0;
+        g_assert_true(g_variant_lookup(meta, "soabi", "&s", &js_soabi));
+        g_assert_true(g_variant_lookup(meta, "ext", "&s", &js_ext));
+        g_assert_true(g_variant_lookup(meta, "v", "i", &v));
+        g_assert_cmpstr(js_soabi, ==, soabi);
+        g_assert_cmpstr(js_ext, ==, ext_suffix);
+        g_assert_cmpint(v, ==, 41);
+        g_variant_unref(meta);
+
+        gum_quick_vm_close(vm);
+    }
+
+    /* 6b. Multi-arch staging dir: coexistence, precedence, fallback, packages, security */
+    g_autofree gchar *stage = g_dir_make_tmp("gqjs-soabi-XXXXXX", &err);
+    g_assert_no_error(err);
+    g_autofree gchar *dirpkg = g_build_filename(stage, "dirpkg", NULL);
+    g_autofree gchar *hybrid = g_build_filename(stage, "hybrid", NULL);
+    g_autofree gchar *hwdir = g_build_filename(stage, "hw", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(dirpkg, 0755), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(hybrid, 0755), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(hwdir, 0755), ==, 0);
+
+    /* Same-dir multi-arch coexistence + SOABI beats plain .so (fail_init_so) */
+    g_autofree gchar *multi_tagged = g_strdup_printf("%s/multi%s", stage, ext_suffix);
+    g_autofree gchar *multi_foreign = g_build_filename(stage, "multi.gqjs-abi1-foreignarch-linux-gnu.so", NULL);
+    g_autofree gchar *multi_badabi = g_build_filename(stage, "multi.gqjs-abi99-x86_64-linux-gnu.so", NULL);
+    g_autofree gchar *multi_plain = g_build_filename(stage, "multi.so", NULL);
+    copy_file_or_die(ok_so, multi_tagged);
+    write_text_or_die(multi_foreign, "NOT_AN_ELF_FOREIGN_ARCH");
+    write_text_or_die(multi_badabi, "NOT_AN_ELF_BAD_ABI");
+    copy_file_or_die(fail_init_so, multi_plain);
+
+    /* lib-prefixed SOABI beats plain lib*.so */
+    g_autofree gchar *lib_tagged = g_strdup_printf("%s/libprefixed%s", stage, ext_suffix);
+    g_autofree gchar *lib_plain = g_build_filename(stage, "libprefixed.so", NULL);
+    copy_file_or_die(ok_so, lib_tagged);
+    copy_file_or_die(fail_init_so, lib_plain);
+
+    /* Plain .so and lib*.so legacy fallback when no SOABI file exists */
+    g_autofree gchar *legacy_plain = g_build_filename(stage, "legacy_only.so", NULL);
+    g_autofree gchar *legacy_lib = g_build_filename(stage, "liblegacy_lib.so", NULL);
+    copy_file_or_die(ok_so, legacy_plain);
+    copy_file_or_die(ok_so, legacy_lib);
+
+    /* Directory native package: dirpkg/index.<SOABI>.so beats dirpkg/index.so */
+    g_autofree gchar *dirpkg_tagged = g_strdup_printf("%s/index%s", dirpkg, ext_suffix);
+    g_autofree gchar *dirpkg_plain = g_build_filename(dirpkg, "index.so", NULL);
+    copy_file_or_die(ok_so, dirpkg_tagged);
+    copy_file_or_die(fail_init_so, dirpkg_plain);
+
+    /* Hybrid JS + multi-arch native package: hybrid/index.js -> ./_native */
+    g_autofree gchar *hybrid_js = g_build_filename(hybrid, "index.js", NULL);
+    g_autofree gchar *hybrid_tagged = g_strdup_printf("%s/_native%s", hybrid, ext_suffix);
+    g_autofree gchar *hybrid_foreign = g_build_filename(hybrid, "_native.gqjs-abi1-foreignarch-linux-gnu.so", NULL);
+    write_text_or_die(hybrid_js,
+        "import nativeMod, { bump } from './_native';\n"
+        "export const hybridBump = (n) => bump(n);\n"
+        "export default nativeMod;\n");
+    copy_file_or_die(ok_so, hybrid_tagged);
+    write_text_or_die(hybrid_foreign, "NOT_AN_ELF_HYBRID_FOREIGN");
+
+    /* Bare subpath package: hw/sensor.<SOABI>.so */
+    g_autofree gchar *hw_sensor = g_strdup_printf("%s/sensor%s", hwdir, ext_suffix);
+    copy_file_or_die(ok_so, hw_sensor);
+
+    /* Symlink escape inside stage using SOABI filename */
+    g_autofree gchar *sneaky_sym = g_strdup_printf("%s/sneaky%s", stage, ext_suffix);
+    g_assert_cmpint(symlink(ok_so, sneaky_sym), ==, 0);
+
+    /* Test all ESM import styles under ALLOWLIST */
+    {
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_native_module_policy(vm, GUM_QUICK_NATIVE_MODULES_ALLOWLIST);
+        gum_quick_vm_add_native_module_dir(vm, stage);
+
+        g_autofree gchar *entry_path = g_build_filename(stage, "entry.mjs", NULL);
+        g_autofree gchar *src = g_strdup_printf(
+            "import a from 'multi';\n"
+            "import b from 'multi.so';\n"
+            "import c from 'multi%s';\n"
+            "import d from './multi';\n"
+            "import e from './multi.so';\n"
+            "import f from '%s/multi';\n"
+            "import g from '%s/multi.so';\n"
+            "import pref from 'prefixed';\n"
+            "import leg1 from 'legacy_only';\n"
+            "import leg2 from './legacy_only';\n"
+            "import leg3 from './legacy_only.so';\n"
+            "import legLib from 'legacy_lib';\n"
+            "import dp1 from './dirpkg';\n"
+            "import dp2 from 'dirpkg';\n"
+            "import { hybridBump } from './hybrid';\n"
+            "import sensor from 'hw/sensor';\n"
+            "globalThis.soabiRes = {\n"
+            "  singleton: (a === b) && (b === c) && (c === d) && (d === e) && (e === f) && (f === g),\n"
+            "  multiCount: a.bump(3) + g.bump(4),\n"
+            "  prefOk: pref.bump(2) === 2,\n"
+            "  legacySame: (leg1 === leg2) && (leg2 === leg3) && (leg1.bump(5) === 5) && (legLib.bump(6) === 6),\n"
+            "  dirpkgSame: (dp1 === dp2) && (dp1.bump(8) === 8),\n"
+            "  hybridVal: hybridBump(9),\n"
+            "  sensorVal: sensor.bump(11),\n"
+            "};\n",
+            ext_suffix, stage, stage);
+        g_assert_true(gum_quick_vm_exec(vm, src, entry_path, &err));
+        g_assert_no_error(err);
+
+        GVariant *r = gum_quick_vm_get_global(vm, "soabiRes", &err);
+        g_assert_no_error(err);
+        gboolean singleton = FALSE, pref_ok = FALSE, legacy_same = FALSE, dirpkg_same = FALSE;
+        gint multi_cnt = 0, hybrid_val = 0, sensor_val = 0;
+        g_assert_true(g_variant_lookup(r, "singleton", "b", &singleton) && singleton);
+        g_assert_true(g_variant_lookup(r, "multiCount", "i", &multi_cnt) && multi_cnt == 10);
+        g_assert_true(g_variant_lookup(r, "prefOk", "b", &pref_ok) && pref_ok);
+        g_assert_true(g_variant_lookup(r, "legacySame", "b", &legacy_same) && legacy_same);
+        g_assert_true(g_variant_lookup(r, "dirpkgSame", "b", &dirpkg_same) && dirpkg_same);
+        g_assert_true(g_variant_lookup(r, "hybridVal", "i", &hybrid_val) && hybrid_val == 9);
+        g_assert_true(g_variant_lookup(r, "sensorVal", "i", &sensor_val) && sensor_val == 11);
+        g_variant_unref(r);
+
+        /* Bare subpath traversal must be rejected */
+        g_assert_false(gum_quick_vm_exec(vm, "import x from 'hw/../multi';", entry_path, &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+        /* SOABI symlink escaping ALLOWLIST must be rejected via bare, ./, and ./.so */
+        g_assert_false(gum_quick_vm_exec(vm, "import s from 'sneaky';", entry_path, &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+        g_assert_false(gum_quick_vm_exec(vm, "import s from './sneaky';", entry_path, &err));
+        g_assert_nonnull(err);
+        g_assert_nonnull(strstr(err->message, "outside allowed"));
+        g_clear_error(&err);
+
+        g_assert_false(gum_quick_vm_exec(vm, "import s from './sneaky.so';", entry_path, &err));
+        g_assert_nonnull(err);
+        g_assert_nonnull(strstr(err->message, "outside allowed"));
+        g_clear_error(&err);
+
+        gum_quick_vm_close(vm);
+    }
+
+    /* Under DISABLED policy, extensionless ./multi resolves to .so and is still blocked */
+    {
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        g_autofree gchar *entry_path = g_build_filename(stage, "disabled_entry.mjs", NULL);
+        g_assert_false(gum_quick_vm_exec(vm, "import m from './multi';", entry_path, &err));
+        g_assert_nonnull(err);
+        g_assert_nonnull(strstr(err->message, "disabled"));
+        g_clear_error(&err);
+
+        /* C host explicit load resolves SOABI via stem path, .so path, dirpkg, and bare dir */
+        g_autofree gchar *multi_stem = g_build_filename(stage, "multi", NULL);
+        g_assert_true(gum_quick_vm_load_native_module(vm, multi_stem, "HostMulti", &err));
+        g_assert_no_error(err);
+        /* Loading same module via .so path is idempotent (same canonical SOABI file) */
+        g_assert_true(gum_quick_vm_load_native_module(vm, multi_plain, NULL, &err));
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_load_native_module(vm, dirpkg, "HostDirPkg", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_add_native_module_dir(vm, stage);
+        g_assert_true(gum_quick_vm_load_native_module(vm, "hw/sensor", "HostSensor", &err));
+        g_assert_no_error(err);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.hostLoaded = (HostMulti.bump(1) === 1) && (HostDirPkg.bump(2) === 2) && (HostSensor.bump(3) === 3);",
+            "host_soabi.js", &err));
+        g_assert_no_error(err);
+        GVariant *hl = gum_quick_vm_get_global(vm, "hostLoaded", &err);
+        g_assert_no_error(err);
+        g_assert_true(g_variant_get_boolean(hl));
+        g_variant_unref(hl);
+
+        gum_quick_vm_close(vm);
+    }
+
+    rm_rf_temp(stage);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 5) {
-        fprintf(stderr, "Usage: %s <ok.so> <bad_abi.so> <no_sym.so> <fail_init.so>\n", argv[0]);
+    if (argc < 6) {
+        fprintf(stderr,
+                "Usage: %s <ok.so> <bad_abi.so> <no_sym.so> <fail_init.so> <soabi_ok.so>\n",
+                argv[0]);
         return 2;
     }
 
@@ -38,6 +289,7 @@ int main(int argc, char **argv) {
     const char *bad_abi_so = argv[2];
     const char *no_sym_so = argv[3];
     const char *fail_init_so = argv[4];
+    const char *soabi_ok_so = argv[5];
     GError *err = NULL;
 
     /* 1. Default DISABLED policy blocks JS import of .so */
@@ -260,6 +512,9 @@ int main(int argc, char **argv) {
         gum_quick_vm_close(vm);
     }
 
-    printf("PASS [test_native_modules] all policy, allowlist, singleton, 4-phase lifecycle & error checks\n");
+    /* 6. Python-style SOABI multi-arch native ESM resolution */
+    test_soabi_multiarch(ok_so, fail_init_so, soabi_ok_so);
+
+    printf("PASS [test_native_modules] all policy, allowlist, singleton, 4-phase lifecycle, SOABI multi-arch & error checks\n");
     return 0;
 }

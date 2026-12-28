@@ -14,6 +14,10 @@
 # define TEST_ADDON_MODE 0
 #endif
 
+#ifndef TEST_ADDON_NAME
+# define TEST_ADDON_NAME "test_addon_ok"
+#endif
+
 #if TEST_ADDON_MODE == 0
 
 static gint g_init_count = 0;
@@ -187,7 +191,7 @@ static const gchar * const k_exports[] = { "instanceId", "bump", "startPending",
 
 static const GumQuickModuleDef k_def = {
     .abi_version = GUM_QUICK_MODULE_ABI_VERSION,
-    .name = "test_addon_ok",
+    .name = TEST_ADDON_NAME,
     .init = addon_init,
     .flush = addon_flush,
     .dispose = addon_dispose,

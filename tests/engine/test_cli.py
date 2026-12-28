@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import tempfile
 import time
 
 GQJS = sys.argv[1]
+EXAMPLE_ADDON = sys.argv[2] if len(sys.argv) > 2 else None
 
 
 def run_gqjs(*args, timeout=10):
@@ -420,7 +422,53 @@ def main():
             proc_second.kill()
             proc_second.wait()
 
-    print("PASS [test_cli] 25/25 CLI end-to-end tests")
+    # 26. Python-style SOABI CLI flags, JS Script.soabi/extSuffix & multi-arch .qjs bytecode import
+    r_soabi = run_gqjs("--soabi")
+    assert r_soabi.returncode == 0, r_soabi.stderr
+    soabi = r_soabi.stdout.strip()
+    assert soabi.startswith("gqjs-abi1-") and "/" not in soabi, repr(soabi)
+
+    r_ext = run_gqjs("--ext-suffix")
+    assert r_ext.returncode == 0, r_ext.stderr
+    ext_suffix = r_ext.stdout.strip()
+    assert ext_suffix == f".{soabi}.so", repr(ext_suffix)
+
+    # Script.soabi / Script.extSuffix match CLI and --soabi after -- is forwarded to script
+    r = run_gqjs(
+        "eval",
+        "console.log(JSON.stringify({ soabi: Script.soabi, ext: Script.extSuffix, args: Process.getArgs() }));",
+        "--",
+        "--soabi",
+        "--ext-suffix",
+    )
+    assert r.returncode == 0, r.stderr
+    assert f'"soabi":"{soabi}"' in r.stdout, r.stdout
+    assert f'"ext":"{ext_suffix}"' in r.stdout, r.stdout
+    assert '["--soabi","--ext-suffix"]' in r.stdout, r.stdout
+
+    if EXAMPLE_ADDON and os.path.isfile(EXAMPLE_ADDON):
+        assert EXAMPLE_ADDON.endswith(ext_suffix), f"{EXAMPLE_ADDON} does not end with {ext_suffix}"
+        with tempfile.TemporaryDirectory(prefix="gqjs_soabi_cli_") as td:
+            shutil.copy2(EXAMPLE_ADDON, os.path.join(td, f"my_addon{ext_suffix}"))
+            with open(os.path.join(td, "my_addon.gqjs-abi1-foreignarch-linux-gnu.so"), "wb") as f:
+                f.write(b"NOT_AN_ELF")
+            entry = os.path.join(td, "entry.js")
+            out_qjs = os.path.join(td, "entry.qjs")
+            with open(entry, "w", encoding="utf-8") as f:
+                f.write(
+                    'import a, { add } from "./my_addon";\n'
+                    'import b from "./my_addon.so";\n'
+                    'console.log("SOABI_BC", a === b, add(19, 23));\n'
+                )
+            r = run_gqjs("run", entry)
+            assert r.returncode == 0 and r.stdout.strip() == "SOABI_BC true 42", (r.stdout, r.stderr)
+
+            r = run_gqjs("compile", entry, "-o", out_qjs)
+            assert r.returncode == 0, r.stderr
+            r = subprocess.run([GQJS, "run", out_qjs], cwd="/tmp", capture_output=True, text=True, timeout=10)
+            assert r.returncode == 0 and r.stdout.strip() == "SOABI_BC true 42", (r.stdout, r.stderr)
+
+    print("PASS [test_cli] 26/26 CLI end-to-end tests")
 
 
 if __name__ == "__main__":
