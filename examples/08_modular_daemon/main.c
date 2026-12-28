@@ -205,6 +205,7 @@ struct _ServiceEntry {
     guint quarantine_src_id;
     gboolean quarantine_as_failed;
     gboolean closing;
+    GPtrArray *close_waiters; /* owned CloseWaiter* */
 };
 
 struct _DaemonApp {
@@ -370,6 +371,7 @@ static ServiceEntry *service_entry_ref(ServiceEntry *svc) {
 
 static void service_entry_unref(ServiceEntry *svc) {
     if (g_atomic_int_dec_and_test(&svc->ref_count)) {
+        g_clear_pointer(&svc->close_waiters, g_ptr_array_unref);
         g_clear_pointer(&svc->exported_paths, g_ptr_array_unref);
         g_free(svc->name);
         g_free(svc->file_path);
@@ -405,72 +407,169 @@ static void detach_service_subs(ServiceEntry *svc) {
     }
 }
 
+typedef void (*CloseVmDoneFunc)(ServiceEntry *svc, gpointer ud);
+
+typedef struct {
+    CloseVmDoneFunc on_done;
+    gpointer ud;
+    GDestroyNotify destroy;
+} CloseWaiter;
+
+static void close_waiter_free(gpointer p) {
+    CloseWaiter *w = p;
+    if (w->destroy != NULL)
+        w->destroy(w->ud);
+    g_free(w);
+}
+
 typedef struct {
     gint ref_count;
-    gboolean done;
-} ExitWaitState;
+    ServiceEntry *svc;
+    GumQuickVm *vm;
+    guint timeout_id;
+    gboolean finished;
+    CloseVmDoneFunc on_done;
+    gpointer ud;
+    GDestroyNotify destroy;
+} AsyncCloseState;
 
-static ExitWaitState *exit_wait_ref(ExitWaitState *st) {
+static AsyncCloseState *async_close_ref(AsyncCloseState *st) {
     g_atomic_int_inc(&st->ref_count);
     return st;
 }
 
-static void exit_wait_unref(ExitWaitState *st) {
-    if (g_atomic_int_dec_and_test(&st->ref_count))
+static void async_close_unref(AsyncCloseState *st) {
+    if (g_atomic_int_dec_and_test(&st->ref_count)) {
+        if (st->destroy != NULL)
+            st->destroy(st->ud);
+        g_clear_pointer(&st->svc, service_entry_unref);
         g_free(st);
+    }
+}
+
+static void async_close_finish(AsyncCloseState *st) {
+    if (st->finished)
+        return;
+    st->finished = TRUE;
+
+    ServiceEntry *svc = service_entry_ref(st->svc);
+    DaemonApp *app = svc->app;
+    cancel_source_on_ctx(app->ctx, &st->timeout_id);
+
+    if (st->vm != NULL) {
+        GumQuickVm *vm = st->vm;
+        st->vm = NULL;
+        /* Full 4-phase teardown: unexports D-Bus objects, cancels timers & frees JSRuntime. */
+        gum_quick_vm_close(vm);
+    }
+    svc->closing = FALSE;
+    GPtrArray *waiters = g_steal_pointer(&svc->close_waiters);
+
+    if (st->on_done != NULL)
+        st->on_done(svc, st->ud);
+
+    if (waiters != NULL) {
+        for (guint i = 0; i < waiters->len; i++) {
+            CloseWaiter *w = g_ptr_array_index(waiters, i);
+            if (w->on_done != NULL)
+                w->on_done(svc, w->ud);
+        }
+        g_ptr_array_unref(waiters);
+    }
+    service_entry_unref(svc);
 }
 
 static void on_vm_exit_hook_done(GVariant *res, const GError *err, gpointer ud) {
     (void)res;
     (void)err;
-    ExitWaitState *st = ud;
-    st->done = TRUE;
+    async_close_finish((AsyncCloseState *)ud);
 }
 
 static gboolean on_exit_hook_timeout(gpointer ud) {
-    ExitWaitState *st = ud;
-    st->done = TRUE;
+    AsyncCloseState *st = ud;
+    st->timeout_id = 0;
+    async_close_finish(st);
     return G_SOURCE_REMOVE;
 }
 
-static void close_service_vm(ServiceEntry *svc, gboolean run_exit_hooks) {
+/* Pure async VM teardown: awaits JS exit(ctx) via main-loop callbacks (no nested iteration). */
+static void close_service_vm_async(ServiceEntry *svc, gboolean run_exit_hooks,
+                                   CloseVmDoneFunc on_done, gpointer ud,
+                                   GDestroyNotify destroy) {
     DaemonApp *app = svc->app;
 
-    if (svc->closing)
+    if (svc->closing) {
+        if (on_done != NULL || destroy != NULL) {
+            if (svc->close_waiters == NULL)
+                svc->close_waiters = g_ptr_array_new_with_free_func(close_waiter_free);
+            CloseWaiter *w = g_new0(CloseWaiter, 1);
+            w->on_done = on_done;
+            w->ud = ud;
+            w->destroy = destroy;
+            g_ptr_array_add(svc->close_waiters, w);
+        }
         return;
+    }
 
     service_entry_ref(svc);
     svc->closing = TRUE;
     cancel_source_on_ctx(app->ctx, &svc->quarantine_src_id);
     detach_service_subs(svc);
     g_ptr_array_set_size(svc->exported_paths, 0);
+
     if (svc->vm != NULL) {
         GumQuickVm *vm = svc->vm;
         svc->vm = NULL;
         if (run_exit_hooks && svc->status == SVC_RUNNING) {
-            /* Await async `exit(ctx)` with a bounded timeout before closing the VM. */
-            ExitWaitState *wait = g_new0(ExitWaitState, 1);
-            wait->ref_count = 1;
-            guint timeout_id = 0;
+            AsyncCloseState *st = g_new0(AsyncCloseState, 1);
+            st->ref_count = 1;
+            st->svc = service_entry_ref(svc);
+            st->vm = vm;
+            st->on_done = on_done;
+            st->ud = ud;
+            st->destroy = destroy;
+
             attach_timeout_on_ctx(app->ctx, EXIT_HOOK_TIMEOUT_MS,
-                                  on_exit_hook_timeout, exit_wait_ref(wait),
-                                  (GDestroyNotify)exit_wait_unref, &timeout_id);
+                                  on_exit_hook_timeout, async_close_ref(st),
+                                  (GDestroyNotify)async_close_unref, &st->timeout_id);
             gum_quick_vm_call_async(vm, "__daemonExit", NULL,
-                                  on_vm_exit_hook_done, exit_wait_ref(wait),
-                                  (GDestroyNotify)exit_wait_unref);
-            while (!wait->done)
-                g_main_context_iteration(app->ctx, TRUE);
-            cancel_source_on_ctx(app->ctx, &timeout_id);
-            exit_wait_unref(wait);
+                                  on_vm_exit_hook_done, async_close_ref(st),
+                                  (GDestroyNotify)async_close_unref);
+            async_close_unref(st);
+            service_entry_unref(svc);
+            return;
         }
-        /* Full 4-phase teardown: unexports D-Bus objects, cancels timers & frees JSRuntime. */
         gum_quick_vm_close(vm);
     }
+
     svc->closing = FALSE;
+    if (on_done != NULL)
+        on_done(svc, ud);
+    if (destroy != NULL)
+        destroy(ud);
     service_entry_unref(svc);
 }
 
 /* ── Per-VM fault supervision & quarantine ──────────────────────────────── */
+
+typedef struct {
+    ServiceStatus target;
+} QuarantineFinishCtx;
+
+static void on_quarantine_close_done(ServiceEntry *svc, gpointer ud) {
+    QuarantineFinishCtx *qctx = ud;
+    DaemonApp *app = svc->app;
+    if (app->shutting_down)
+        return;
+    svc->status = qctx->target;
+    if (app->serve_mode) {
+        printf("[08_modular_daemon_c] %s '%s': %s\n",
+               status_to_string(qctx->target), svc->name,
+               svc->last_error ? svc->last_error : "fault");
+        fflush(stdout);
+    }
+    emit_state_changed(app, svc, svc->last_error);
+}
 
 static gboolean do_quarantine_idle(gpointer ud) {
     ServiceEntry *svc = ud;
@@ -480,16 +579,9 @@ static gboolean do_quarantine_idle(gpointer ud) {
     if (app->shutting_down || svc->vm == NULL)
         return G_SOURCE_REMOVE;
 
-    ServiceStatus target = svc->quarantine_as_failed ? SVC_FAILED : SVC_FAULTED;
-    close_service_vm(svc, TRUE);
-    svc->status = target;
-    if (app->serve_mode) {
-        printf("[08_modular_daemon_c] %s '%s': %s\n",
-               status_to_string(target), svc->name,
-               svc->last_error ? svc->last_error : "fault");
-        fflush(stdout);
-    }
-    emit_state_changed(app, svc, svc->last_error);
+    QuarantineFinishCtx *qctx = g_new0(QuarantineFinishCtx, 1);
+    qctx->target = svc->quarantine_as_failed ? SVC_FAILED : SVC_FAULTED;
+    close_service_vm_async(svc, TRUE, on_quarantine_close_done, qctx, g_free);
     return G_SOURCE_REMOVE;
 }
 
@@ -568,7 +660,7 @@ static gboolean on_exit_sweep(gpointer ud) {
         gint code = gum_quick_vm_get_exit_code(svc->vm, &has_exited);
         if (has_exited) {
             gchar *msg = g_strdup_printf("Process.exit(%d)", code);
-            close_service_vm(svc, FALSE);
+            close_service_vm_async(svc, FALSE, NULL, NULL, NULL);
             svc->status = (code == 0) ? SVC_STOPPED : SVC_FAILED;
             g_free(svc->last_error);
             svc->last_error = (code == 0) ? NULL : msg;
@@ -823,12 +915,30 @@ static const GumQuickFuncDef k_host_ctl[] = {
 
 /* ── Service start / reload / stop / GFileMonitor reconciliation ────────── */
 
-static gboolean start_service(ServiceEntry *svc, const gchar *new_hash,
-                              const gchar *detail) {
+typedef void (*ServiceOpDoneFunc)(gboolean ok, gpointer ud);
+
+typedef struct {
+    gchar *new_hash;
+    gchar *detail;
+    ServiceOpDoneFunc on_done;
+    gpointer ud;
+    GDestroyNotify destroy;
+} StartServiceCtx;
+
+static void start_service_ctx_free(gpointer p) {
+    StartServiceCtx *sc = p;
+    if (sc->destroy != NULL)
+        sc->destroy(sc->ud);
+    g_free(sc->new_hash);
+    g_free(sc->detail);
+    g_free(sc);
+}
+
+static gboolean start_service_launch(ServiceEntry *svc, const gchar *new_hash,
+                                     const gchar *detail) {
     DaemonApp *app = svc->app;
     GError *err = NULL;
 
-    close_service_vm(svc, TRUE);
     g_clear_pointer(&svc->last_error, g_free);
     gchar *detail_copy = g_strdup(detail != NULL ? detail : "started");
     g_free(svc->pending_detail);
@@ -873,7 +983,7 @@ static gboolean start_service(ServiceEntry *svc, const gchar *new_hash,
     return TRUE;
 
 fail:
-    close_service_vm(svc, FALSE);
+    close_service_vm_async(svc, FALSE, NULL, NULL, NULL);
     svc->fault_count++;
     svc->status = SVC_FAILED;
     svc->last_error = g_strdup_printf("init: %s",
@@ -887,14 +997,110 @@ fail:
     return FALSE;
 }
 
-static gboolean stop_service(ServiceEntry *svc, ServiceStatus next_status,
-                             const gchar *detail) {
-    if (svc->status == next_status && svc->vm == NULL)
-        return FALSE;
-    close_service_vm(svc, TRUE);
-    svc->status = next_status;
-    emit_state_changed(svc->app, svc, detail);
-    return TRUE;
+static void on_start_close_done(ServiceEntry *svc, gpointer ud) {
+    StartServiceCtx *sc = ud;
+    if (svc->app->shutting_down) {
+        if (sc->on_done != NULL)
+            sc->on_done(FALSE, sc->ud);
+        return;
+    }
+    if (svc->vm != NULL || svc->closing) {
+        /* An earlier queued waiter started or is closing a VM; serialize behind it. */
+        StartServiceCtx *next = g_new0(StartServiceCtx, 1);
+        next->new_hash = g_steal_pointer(&sc->new_hash);
+        next->detail = g_steal_pointer(&sc->detail);
+        next->on_done = sc->on_done;
+        next->ud = sc->ud;
+        next->destroy = sc->destroy;
+        sc->on_done = NULL;
+        sc->ud = NULL;
+        sc->destroy = NULL;
+        close_service_vm_async(svc, TRUE, on_start_close_done, next,
+                               start_service_ctx_free);
+        return;
+    }
+    gboolean ok = start_service_launch(svc, sc->new_hash, sc->detail);
+    if (sc->on_done != NULL)
+        sc->on_done(ok, sc->ud);
+}
+
+static void start_service_async(ServiceEntry *svc, const gchar *new_hash,
+                                const gchar *detail,
+                                ServiceOpDoneFunc on_done, gpointer ud,
+                                GDestroyNotify destroy) {
+    StartServiceCtx *sc = g_new0(StartServiceCtx, 1);
+    sc->new_hash = g_strdup(new_hash);
+    sc->detail = g_strdup(detail);
+    sc->on_done = on_done;
+    sc->ud = ud;
+    sc->destroy = destroy;
+    close_service_vm_async(svc, TRUE, on_start_close_done, sc,
+                           start_service_ctx_free);
+}
+
+typedef struct {
+    ServiceStatus next_status;
+    gchar *detail;
+    ServiceOpDoneFunc on_done;
+    gpointer ud;
+    GDestroyNotify destroy;
+} StopServiceCtx;
+
+static void stop_service_ctx_free(gpointer p) {
+    StopServiceCtx *sc = p;
+    if (sc->destroy != NULL)
+        sc->destroy(sc->ud);
+    g_free(sc->detail);
+    g_free(sc);
+}
+
+static void on_stop_close_done(ServiceEntry *svc, gpointer ud) {
+    StopServiceCtx *sc = ud;
+    if (svc->app->shutting_down) {
+        if (sc->on_done != NULL)
+            sc->on_done(FALSE, sc->ud);
+        return;
+    }
+    if (svc->vm != NULL || svc->closing) {
+        /* An earlier queued waiter restarted or is closing the VM; serialize behind it. */
+        StopServiceCtx *next = g_new0(StopServiceCtx, 1);
+        next->next_status = sc->next_status;
+        next->detail = g_steal_pointer(&sc->detail);
+        next->on_done = sc->on_done;
+        next->ud = sc->ud;
+        next->destroy = sc->destroy;
+        sc->on_done = NULL;
+        sc->ud = NULL;
+        sc->destroy = NULL;
+        close_service_vm_async(svc, TRUE, on_stop_close_done, next,
+                               stop_service_ctx_free);
+        return;
+    }
+    svc->status = sc->next_status;
+    emit_state_changed(svc->app, svc, sc->detail);
+    if (sc->on_done != NULL)
+        sc->on_done(TRUE, sc->ud);
+}
+
+static void stop_service_async(ServiceEntry *svc, ServiceStatus next_status,
+                               const gchar *detail,
+                               ServiceOpDoneFunc on_done, gpointer ud,
+                               GDestroyNotify destroy) {
+    if (svc->status == next_status && svc->vm == NULL) {
+        if (on_done != NULL)
+            on_done(FALSE, ud);
+        if (destroy != NULL)
+            destroy(ud);
+        return;
+    }
+    StopServiceCtx *sc = g_new0(StopServiceCtx, 1);
+    sc->next_status = next_status;
+    sc->detail = g_strdup(detail);
+    sc->on_done = on_done;
+    sc->ud = ud;
+    sc->destroy = destroy;
+    close_service_vm_async(svc, TRUE, on_stop_close_done, sc,
+                           stop_service_ctx_free);
 }
 
 static ServiceEntry *create_service_entry(DaemonApp *app, const gchar *file_path) {
@@ -919,6 +1125,89 @@ static ServiceEntry *create_service_entry(DaemonApp *app, const gchar *file_path
     return svc;
 }
 
+typedef enum {
+    RECONCILE_REMOVE,
+    RECONCILE_START,
+} ReconcileOpKind;
+
+typedef struct {
+    ReconcileOpKind kind;
+    ServiceEntry *svc;
+    gchar *hash;
+    gchar *detail;
+} ReconcileStep;
+
+typedef struct {
+    DaemonApp *app;
+    GPtrArray *steps;
+    guint index;
+} ReconcileState;
+
+static void reconcile_step_free(gpointer p) {
+    ReconcileStep *step = p;
+    g_clear_pointer(&step->svc, service_entry_unref);
+    g_free(step->hash);
+    g_free(step->detail);
+    g_free(step);
+}
+
+static void reconcile_directory(DaemonApp *app);
+static void reconcile_run_next(ReconcileState *rs);
+
+static void on_reconcile_remove_done(gboolean ok, gpointer ud) {
+    (void)ok;
+    ReconcileState *rs = ud;
+    DaemonApp *app = rs->app;
+    if (app->shutting_down) {
+        rs->index = rs->steps->len;
+        reconcile_run_next(rs);
+        return;
+    }
+    ReconcileStep *step = g_ptr_array_index(rs->steps, rs->index);
+    ServiceEntry *svc = step->svc;
+
+    if (app->serve_mode) {
+        printf("[08_modular_daemon_c] removed '%s'\n", svc->name);
+        fflush(stdout);
+    }
+    g_hash_table_remove(app->by_file, svc->file_path);
+    g_hash_table_remove(app->by_name, svc->name);
+
+    rs->index++;
+    reconcile_run_next(rs);
+}
+
+static void on_reconcile_start_done(gboolean ok, gpointer ud) {
+    (void)ok;
+    ReconcileState *rs = ud;
+    rs->index++;
+    reconcile_run_next(rs);
+}
+
+static void reconcile_run_next(ReconcileState *rs) {
+    DaemonApp *app = rs->app;
+
+    if (app->shutting_down || rs->index >= rs->steps->len) {
+        g_ptr_array_unref(rs->steps);
+        g_free(rs);
+        app->reconciling = FALSE;
+        if (app->reconcile_again && !app->shutting_down) {
+            app->reconcile_again = FALSE;
+            reconcile_directory(app);
+        }
+        return;
+    }
+
+    ReconcileStep *step = g_ptr_array_index(rs->steps, rs->index);
+    if (step->kind == RECONCILE_REMOVE) {
+        stop_service_async(step->svc, SVC_REMOVED, "file removed",
+                           on_reconcile_remove_done, rs, NULL);
+    } else {
+        start_service_async(step->svc, step->hash, step->detail,
+                            on_reconcile_start_done, rs, NULL);
+    }
+}
+
 static void reconcile_directory(DaemonApp *app) {
     if (app->shutting_down)
         return;
@@ -928,71 +1217,76 @@ static void reconcile_directory(DaemonApp *app) {
     }
 
     app->reconciling = TRUE;
-    do {
-        app->reconcile_again = FALSE;
+    app->reconcile_again = FALSE;
 
-        GHashTable *disk = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-        GDir *dir = g_dir_open(app->services_dir, 0, NULL);
-        if (dir != NULL) {
-            const gchar *name;
-            while ((name = g_dir_read_name(dir)) != NULL) {
-                if (!is_service_filename(name))
-                    continue;
-                gchar *raw = g_build_filename(app->services_dir, name, NULL);
-                gchar *full = g_canonicalize_filename(raw, NULL);
-                g_free(raw);
-                if (!g_file_test(full, G_FILE_TEST_IS_REGULAR)) {
-                    g_free(full);
-                    continue;
-                }
-                gchar *hash = compute_file_sha256(full, NULL);
-                if (hash != NULL)
-                    g_hash_table_insert(disk, full, hash);
-                else
-                    g_free(full);
+    GHashTable *disk = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    GDir *dir = g_dir_open(app->services_dir, 0, NULL);
+    if (dir != NULL) {
+        const gchar *name;
+        while ((name = g_dir_read_name(dir)) != NULL) {
+            if (!is_service_filename(name))
+                continue;
+            gchar *raw = g_build_filename(app->services_dir, name, NULL);
+            gchar *full = g_canonicalize_filename(raw, NULL);
+            g_free(raw);
+            if (!g_file_test(full, G_FILE_TEST_IS_REGULAR)) {
+                g_free(full);
+                continue;
             }
-            g_dir_close(dir);
+            gchar *hash = compute_file_sha256(full, NULL);
+            if (hash != NULL)
+                g_hash_table_insert(disk, full, hash);
+            else
+                g_free(full);
         }
+        g_dir_close(dir);
+    }
 
-        /* 1. Stop and remove services whose files were deleted or moved out. */
-        GPtrArray *to_remove = g_ptr_array_new_with_free_func((GDestroyNotify)service_entry_unref);
-        GHashTableIter iter;
-        gpointer k, v;
-        g_hash_table_iter_init(&iter, app->by_file);
-        while (g_hash_table_iter_next(&iter, &k, &v)) {
-            if (!g_hash_table_contains(disk, k))
-                g_ptr_array_add(to_remove, service_entry_ref((ServiceEntry *)v));
-        }
-        for (guint i = 0; i < to_remove->len; i++) {
-            ServiceEntry *svc = g_ptr_array_index(to_remove, i);
-            stop_service(svc, SVC_REMOVED, "file removed");
-            if (app->serve_mode) {
-                printf("[08_modular_daemon_c] removed '%s'\n", svc->name);
-                fflush(stdout);
-            }
-            g_hash_table_remove(app->by_file, svc->file_path);
-            g_hash_table_remove(app->by_name, svc->name);
-        }
-        g_ptr_array_unref(to_remove);
+    ReconcileState *rs = g_new0(ReconcileState, 1);
+    rs->app = app;
+    rs->steps = g_ptr_array_new_with_free_func(reconcile_step_free);
 
-        /* 2. Start added files and hot-reload modified files in deterministic order. */
-        GList *paths = g_hash_table_get_keys(disk);
-        paths = g_list_sort(paths, (GCompareFunc)g_strcmp0);
-        for (GList *l = paths; l != NULL; l = l->next) {
-            const gchar *file_path = l->data;
-            const gchar *hash = g_hash_table_lookup(disk, file_path);
-            ServiceEntry *svc = g_hash_table_lookup(app->by_file, file_path);
-            if (svc == NULL) {
-                svc = create_service_entry(app, file_path);
-                start_service(svc, hash, "started");
-            } else if (g_strcmp0(svc->source_hash, hash) != 0) {
-                start_service(svc, hash, "reloaded");
-            }
+    /* 1. Queue stop+remove for services whose files were deleted or moved out. */
+    GHashTableIter iter;
+    gpointer k, v;
+    g_hash_table_iter_init(&iter, app->by_file);
+    while (g_hash_table_iter_next(&iter, &k, &v)) {
+        if (!g_hash_table_contains(disk, k)) {
+            ReconcileStep *step = g_new0(ReconcileStep, 1);
+            step->kind = RECONCILE_REMOVE;
+            step->svc = service_entry_ref((ServiceEntry *)v);
+            g_ptr_array_add(rs->steps, step);
         }
-        g_list_free(paths);
-        g_hash_table_unref(disk);
-    } while (app->reconcile_again && !app->shutting_down);
-    app->reconciling = FALSE;
+    }
+
+    /* 2. Queue starts and hot-reloads in deterministic sorted path order. */
+    GList *paths = g_hash_table_get_keys(disk);
+    paths = g_list_sort(paths, (GCompareFunc)g_strcmp0);
+    for (GList *l = paths; l != NULL; l = l->next) {
+        const gchar *file_path = l->data;
+        const gchar *hash = g_hash_table_lookup(disk, file_path);
+        ServiceEntry *svc = g_hash_table_lookup(app->by_file, file_path);
+        if (svc == NULL) {
+            svc = create_service_entry(app, file_path);
+            ReconcileStep *step = g_new0(ReconcileStep, 1);
+            step->kind = RECONCILE_START;
+            step->svc = service_entry_ref(svc);
+            step->hash = g_strdup(hash);
+            step->detail = g_strdup("started");
+            g_ptr_array_add(rs->steps, step);
+        } else if (g_strcmp0(svc->source_hash, hash) != 0) {
+            ReconcileStep *step = g_new0(ReconcileStep, 1);
+            step->kind = RECONCILE_START;
+            step->svc = service_entry_ref(svc);
+            step->hash = g_strdup(hash);
+            step->detail = g_strdup("reloaded");
+            g_ptr_array_add(rs->steps, step);
+        }
+    }
+    g_list_free(paths);
+    g_hash_table_unref(disk);
+
+    reconcile_run_next(rs);
 }
 
 static gboolean on_watch_debounce(gpointer ud) {
@@ -1096,6 +1390,11 @@ static GVariant *build_daemon_status(DaemonApp *app) {
     return g_variant_dict_end(&d);
 }
 
+static void on_dbus_bool_reply_done(gboolean ok, gpointer ud) {
+    GDBusMethodInvocation *inv = ud;
+    g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", ok));
+}
+
 static void on_daemon_method_call(GDBusConnection *conn, const gchar *sender,
                                   const gchar *obj_path, const gchar *iface,
                                   const gchar *method, GVariant *params,
@@ -1145,8 +1444,9 @@ static void on_daemon_method_call(GDBusConnection *conn, const gchar *sender,
                 G_DBUS_ERROR_INVALID_ARGS, "unknown service '%s'", name);
             return;
         }
-        gboolean stopped = stop_service(svc, SVC_STOPPED, "stopped by control");
-        g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", stopped));
+        stop_service_async(svc, SVC_STOPPED, "stopped by control",
+                           on_dbus_bool_reply_done, g_object_ref(inv),
+                           g_object_unref);
         return;
     }
 
@@ -1162,9 +1462,10 @@ static void on_daemon_method_call(GDBusConnection *conn, const gchar *sender,
         gchar *disk_hash = compute_file_sha256(svc->file_path, NULL);
         const gchar *next_hash = (disk_hash != NULL && g_strcmp0(disk_hash, svc->source_hash) != 0)
             ? disk_hash : NULL;
-        gboolean ok = start_service(svc, next_hash, "restarted");
+        start_service_async(svc, next_hash, "restarted",
+                            on_dbus_bool_reply_done, g_object_ref(inv),
+                            g_object_unref);
         g_free(disk_hash);
-        g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", ok));
         return;
     }
 
@@ -1314,6 +1615,17 @@ static void write_file_atomic_or_die(const gchar *path, const gchar *content) {
     gboolean ok = g_file_set_contents(path, content, -1, &err);
     g_assert_no_error(err);
     g_assert_true(ok);
+}
+
+static gpointer restart_slow_exit_worker(gpointer ud) {
+    DaemonApp *app = ud;
+    GVariant *r = dbus_call_ok(app, BASE_PATH, DAEMON_IFACE, "RestartService",
+                               g_variant_new("(s)", "slow_exit"));
+    gboolean ok = FALSE;
+    g_variant_get(r, "(b)", &ok);
+    g_assert_true(ok);
+    g_variant_unref(r);
+    return NULL;
 }
 
 static gpointer run_self_test_thread(gpointer ud) {
@@ -1541,6 +1853,44 @@ static gpointer run_self_test_thread(gpointer ud) {
     g_variant_unref(sdict);
     g_variant_unref(res);
 
+    /* 5b. Concurrent RestartService + StopService while async exit(ctx) is in flight */
+    {
+        gchar *f_slow = g_build_filename(app->services_dir, "slow_exit.js", NULL);
+        write_file_atomic_or_die(f_slow,
+            "export const name = 'slow_exit';\n"
+            "const IFACE = 'org.gumqjs.SlowExit1';\n"
+            "const XML = `<node><interface name='${IFACE}'><method name='Ping'>"
+            "<arg type='s' direction='out'/></method></interface></node>`;\n"
+            "export function init(ctx) {\n"
+            "  ctx.exportObject(`${ctx.basePath}/SlowExit`, XML, {\n"
+            "    [IFACE]: { methods: { Ping: () => 'pong' } }\n"
+            "  });\n"
+            "}\n"
+            "export async function exit(ctx) {\n"
+            "  await sleep(50);\n"
+            "  const n = ctx.getMetrics().slowExitCount || 0;\n"
+            "  ctx.setMetric('slowExitCount', n + 1);\n"
+            "}\n");
+        g_assert_true(wait_for_state_event(app, &cursor, "slow_exit", "running", "started"));
+
+        GThread *t_restart = g_thread_new("concurrent-restart",
+                                          restart_slow_exit_worker, app);
+        g_usleep(15 * 1000);
+        GVariant *stop_r = dbus_call_ok(app, BASE_PATH, DAEMON_IFACE, "StopService",
+                                        g_variant_new("(s)", "slow_exit"));
+        gboolean stop_ok = FALSE;
+        g_variant_get(stop_r, "(b)", &stop_ok);
+        g_assert_true(stop_ok);
+        g_variant_unref(stop_r);
+        g_thread_join(t_restart);
+
+        dbus_call_expect_error(app, BASE_PATH "/SlowExit",
+                               "org.gumqjs.SlowExit1", "Ping", NULL);
+        g_assert_cmpint(g_remove(f_slow), ==, 0);
+        g_assert_true(wait_for_state_event(app, &cursor, "slow_exit", "removed", NULL));
+        g_free(f_slow);
+    }
+
     /* 6. Delete fault files -> GFileMonitor removes all 5 back to clean 3-service state */
     const gchar *fault_files[] = { f_syntax, f_init, f_listen, f_timer, f_exit };
     const gchar *fault_names[] = { "broken_syntax", "broken_init", "bad_listener",
@@ -1593,6 +1943,12 @@ static void print_usage(FILE *out, const char *prog) {
             "  --services-dir <dir>    Directory containing *.js sub-services\n"
             "  --no-watch              Disable GFileMonitor hot-reload\n"
             "  -h, --help              Show this help\n", prog);
+}
+
+static void on_shutdown_vm_closed(ServiceEntry *svc, gpointer ud) {
+    (void)svc;
+    gint *remaining = ud;
+    (*remaining)--;
 }
 
 int main(int argc, char **argv) {
@@ -1746,11 +2102,17 @@ int main(int argc, char **argv) {
         g_clear_object(&app.monitor);
     }
 
+    gint remaining_closes = 0;
     GHashTableIter iter;
     gpointer v;
     g_hash_table_iter_init(&iter, app.by_name);
-    while (g_hash_table_iter_next(&iter, NULL, &v))
-        close_service_vm((ServiceEntry *)v, TRUE);
+    while (g_hash_table_iter_next(&iter, NULL, &v)) {
+        remaining_closes++;
+        close_service_vm_async((ServiceEntry *)v, TRUE,
+                               on_shutdown_vm_closed, &remaining_closes, NULL);
+    }
+    while (remaining_closes > 0)
+        g_main_context_iteration(app.ctx, TRUE);
 
     if (app.control_reg_id != 0)
         g_dbus_connection_unregister_object(app.bus, app.control_reg_id);
