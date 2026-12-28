@@ -29,7 +29,6 @@ struct _GumQuickSocket
   GumQuickStream * stream;
   GumQuickCore * core;
 
-  GumQuickObjectManager objects;
   const GumQuickUnixAddressOps * unix_ops;
 
   JSClassID socket_listener_class;
@@ -54,30 +53,39 @@ G_GNUC_INTERNAL void _gum_quick_socket_flush (GumQuickSocket * self);
 G_GNUC_INTERNAL void _gum_quick_socket_dispose (GumQuickSocket * self);
 G_GNUC_INTERNAL void _gum_quick_socket_finalize (GumQuickSocket * self);
 
+#define GUM_SOCKET_DEFAULT_BACKLOG     10
+#define GUM_DATAGRAM_MAX_MULTICAST_TTL 255
+
 /* Shared internal helpers across gumquicksocket.c / gumquicktls.c / gumquickdatagram.c / bindings/os */
 G_GNUC_INTERNAL GumQuickSocket * _gum_quick_socket_get_module (
     GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_socket_set_unix_ops (GumQuickSocket * self,
     const GumQuickUnixAddressOps * ops);
+G_GNUC_INTERNAL gboolean _gum_quick_socket_opt_uint (JSContext * ctx,
+    JSValueConst obj, const gchar * key, guint * out);
+G_GNUC_INTERNAL gboolean _gum_quick_socket_reject_unix_fields (JSContext * ctx,
+    JSValueConst opts_val);
+G_GNUC_INTERNAL gboolean _gum_quick_socket_parse_family_opt (JSContext * ctx,
+    JSValueConst opts_val, GSocketFamily * family);
+G_GNUC_INTERNAL gboolean _gum_quick_socket_parse_tls_opt (JSContext * ctx,
+    JSValueConst opts_val, gboolean is_server, GumQuickTlsConfig ** out_tls);
 G_GNUC_INTERNAL gboolean _gum_quick_socket_family_get (JSContext * ctx,
     JSValue val, GSocketFamily * family);
 G_GNUC_INTERNAL JSValue _gum_quick_gsocket_address_to_js (JSContext * ctx,
     GSocketAddress * addr, GumQuickCore * core);
-G_GNUC_INTERNAL JSValue _gum_quick_socket_wrap_object (JSContext * ctx,
-    JSClassID klass, gpointer handle, GumQuickSocket * parent);
-G_GNUC_INTERNAL void _gum_quick_socket_schedule_listen (GumQuickSocket * parent,
-    GSocketAddress * address, guint16 port, const gchar * path, gint backlog,
-    GumQuickTlsConfig * tls_cfg, JSValue callback,
-    GCancellable * user_cancellable);
-G_GNUC_INTERNAL void _gum_quick_socket_schedule_connect (
+G_GNUC_INTERNAL JSValue _gum_quick_socket_wrap_resource (JSContext * ctx,
+    JSClassID klass, gpointer handle, GumQuickCore * core);
+G_GNUC_INTERNAL JSValue _gum_quick_socket_listen_perform (
+    GumQuickSocket * parent, GSocketAddress * address, guint16 port,
+    const gchar * path, gint backlog, GumQuickTlsConfig * tls_cfg);
+G_GNUC_INTERNAL JSValue _gum_quick_socket_connect_start (
     GumQuickSocket * parent, GSocketFamily family, const gchar * host,
     guint16 port, GSocketConnectable * connectable, gboolean keep_alive,
-    GumQuickTlsConfig * tls_cfg, JSValue callback,
-    GCancellable * user_cancellable);
-G_GNUC_INTERNAL void _gum_quick_datagram_schedule_bind (GumQuickSocket * parent,
-    GSocketFamily family, GSocketAddress * address, gboolean reuse_address,
-    gboolean broadcast, gboolean multicast_loopback, gint multicast_ttl,
-    JSValue callback, GCancellable * user_cancellable);
+    GumQuickTlsConfig * tls_cfg, GumQuickAsyncCancel * cancel);
+G_GNUC_INTERNAL JSValue _gum_quick_datagram_bind_perform (
+    GumQuickSocket * parent, GSocketFamily family, GSocketAddress * address,
+    gboolean reuse_address, gboolean broadcast, gboolean multicast_loopback,
+    gint multicast_ttl);
 
 /* Pure-GIO TLS helpers (gumquicktls.c) */
 G_GNUC_INTERNAL gboolean _gum_quick_tls_config_parse (JSContext * ctx,

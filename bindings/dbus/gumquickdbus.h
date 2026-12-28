@@ -8,7 +8,7 @@
 #ifndef __GUM_QUICK_DBUS_H__
 #define __GUM_QUICK_DBUS_H__
 
-#include "gumquickobject.h"
+#include "gumquickasync.h"
 
 G_BEGIN_DECLS
 
@@ -17,8 +17,6 @@ typedef struct _GumQuickDBus GumQuickDBus;
 struct _GumQuickDBus
 {
   GumQuickCore * core;
-
-  GumQuickObjectManager objects;
 
   JSClassID connection_class;
   JSClassID async_inv_box_class;

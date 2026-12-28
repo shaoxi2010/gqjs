@@ -14,7 +14,6 @@ _gum_quick_glib_init (GumQuickGlib * self,
 {
   self->core = core;
   _gum_quick_core_store_module_data (core, "glib", self);
-  _gum_quick_object_manager_init (&self->objects, self, core);
 
   _gum_quick_process_init (self, ns, core);
   _gum_quick_system_init (self, ns, core);
@@ -27,13 +26,13 @@ _gum_quick_glib_init (GumQuickGlib * self,
 void
 _gum_quick_glib_flush (GumQuickGlib * self)
 {
-  _gum_quick_object_manager_flush (&self->objects);
+  (void) self;
 }
 
 void
 _gum_quick_glib_dispose (GumQuickGlib * self)
 {
-  _gum_quick_object_manager_free (&self->objects);
+  (void) self;
 }
 
 void

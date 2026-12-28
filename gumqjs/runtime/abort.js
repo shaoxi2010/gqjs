@@ -1,5 +1,8 @@
 const kInternal = Symbol('internal');
 const kAbort = Symbol('abort');
+const kMarkAbort = Symbol('markAbort');
+const kGetCancellable = Symbol('getCancellable');
+const kDispose = Symbol('dispose');
 const kAdjustKeepAlive = Symbol('adjustKeepAlive');
 const kAddDependent = Symbol('addDependent');
 const kRemoveDependent = Symbol('removeDependent');
@@ -9,6 +12,7 @@ const kUnpinDependent = Symbol('unpinDependent');
 const _setTimeoutFn = _setTimeout;
 const _clearTimeoutFn = clearTimeout;
 const _setTimerKeepAliveFn = _setTimerKeepAlive;
+const _createCancellableFn = _createCancellable;
 
 function reportListenerError(err) {
   _setTimeoutFn(() => {
@@ -39,9 +43,12 @@ export class AbortSignal {
   #externalKeepAlive = 0;
   #keepAliveActive = false;
   #dependents = null;
+  #dependentsPruneAt = 16;
   #strongDependents = null;
   #sources = null;
   #sourceRefs = null;
+  #cancellable = null;
+  #ownedTimeout = null;
 
   constructor(token) {
     if (token !== kInternal)
@@ -119,11 +126,12 @@ export class AbortSignal {
   [kAddDependent](child) {
     if (this.#dependents === null)
       this.#dependents = new Set();
-    if (this.#dependents.size >= 16) {
+    if (this.#dependents.size >= this.#dependentsPruneAt) {
       for (const ref of this.#dependents) {
         if (ref.deref() === undefined)
           this.#dependents.delete(ref);
       }
+      this.#dependentsPruneAt = Math.max(16, this.#dependents.size * 2);
     }
     const ref = new WeakRef(child);
     this.#dependents.add(ref);
@@ -148,12 +156,56 @@ export class AbortSignal {
       this.#strongDependents.delete(child);
   }
 
-  [kAbort](reason) {
+  [kGetCancellable]() {
+    if (this.#cancellable === null) {
+      this.#cancellable = _createCancellableFn();
+      if (this.#aborted)
+        this.#cancellable.cancel();
+    }
+    return this.#cancellable;
+  }
+
+  /* Release internal timeout timer & upstream links for { timeout } sugar signals. */
+  [kDispose]() {
+    if (this.#ownedTimeout !== null) {
+      this.#ownedTimeout[kDispose]();
+      this.#ownedTimeout = null;
+    }
+    if (this.#timerId !== 0) {
+      _clearTimeoutFn(this.#timerId);
+      this.#timerId = 0;
+    }
+    if (this.#sources !== null) {
+      for (let i = 0; i < this.#sources.length; i++) {
+        if (this.#keepAliveActive) {
+          this.#sources[i][kAdjustKeepAlive](-1);
+          this.#sources[i][kUnpinDependent](this);
+        }
+        if (this.#sourceRefs !== null)
+          this.#sources[i][kRemoveDependent](this.#sourceRefs[i]);
+      }
+      this.#sources = null;
+      this.#sourceRefs = null;
+    }
+    this.#keepAliveActive = false;
+    this.#externalKeepAlive = 0;
+    this.#listeners = null;
+    this.#onabort = null;
+  }
+
+  /* Phase 1: recursively mark aborted, stop timers, and broadcast GCancellable
+   * across this signal and all live dependents before invoking any JS listener. */
+  [kMarkAbort](reason, toDispatch) {
     if (this.#aborted)
       return;
 
     this.#aborted = true;
-    this.#reason = (reason !== undefined) ? reason : createAbortError();
+    this.#reason = reason;
+
+    if (this.#ownedTimeout !== null) {
+      this.#ownedTimeout[kDispose]();
+      this.#ownedTimeout = null;
+    }
 
     if (this.#timerId !== 0) {
       _clearTimeoutFn(this.#timerId);
@@ -177,6 +229,24 @@ export class AbortSignal {
     const strongDeps = this.#strongDependents;
     this.#strongDependents = null;
 
+    if (this.#cancellable !== null)
+      this.#cancellable.cancel();
+
+    toDispatch.push(this);
+
+    if (this.#dependents !== null) {
+      const deps = this.#dependents;
+      this.#dependents = null;
+      for (const ref of deps) {
+        const child = ref.deref();
+        if (child !== undefined)
+          child[kMarkAbort](reason, toDispatch);
+      }
+    }
+    (void strongDeps);
+  }
+
+  #dispatchAbortListeners() {
     const event = { type: 'abort', target: this };
     const onabort = this.#onabort;
     const listeners = this.#listeners !== null ? Array.from(this.#listeners) : null;
@@ -202,17 +272,16 @@ export class AbortSignal {
       }
     }
     this.#listeners = null;
+  }
 
-    if (this.#dependents !== null) {
-      const deps = this.#dependents;
-      this.#dependents = null;
-      for (const ref of deps) {
-        const child = ref.deref();
-        if (child !== undefined)
-          child[kAbort](this.#reason);
-      }
-    }
-    (void strongDeps);
+  [kAbort](reason) {
+    if (this.#aborted)
+      return;
+    const resolved = (reason !== undefined) ? reason : createAbortError();
+    const toDispatch = [];
+    this[kMarkAbort](resolved, toDispatch);
+    for (let i = 0; i < toDispatch.length; i++)
+      toDispatch[i].#dispatchAbortListeners();
   }
 
   static abort(reason) {
@@ -260,6 +329,20 @@ export class AbortSignal {
       composite.#sourceRefs[i] = unique[i][kAddDependent](composite);
     return composite;
   }
+
+  static _createTimeoutCancelSignal(ms, userSignal) {
+    const timeoutSig = AbortSignal.timeout(ms);
+    if (userSignal === undefined || userSignal === null)
+      return timeoutSig;
+    try {
+      const combined = AbortSignal.any([userSignal, timeoutSig]);
+      combined.#ownedTimeout = timeoutSig;
+      return combined;
+    } catch (err) {
+      timeoutSig[kDispose]();
+      throw err;
+    }
+  }
 }
 
 export class AbortController {
@@ -275,3 +358,9 @@ export class AbortController {
     this.#signal[kAbort](reason);
   }
 }
+
+const createTimeoutCancelSignal = AbortSignal._createTimeoutCancelSignal;
+delete AbortSignal._createTimeoutCancelSignal;
+
+if (typeof _registerAbortRuntime === 'function')
+  _registerAbortRuntime(AbortSignal, kGetCancellable, kDispose, createTimeoutCancelSignal);

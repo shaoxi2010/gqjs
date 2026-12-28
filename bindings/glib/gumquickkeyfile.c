@@ -13,17 +13,6 @@
 
 #define GUM_KEY_FILE_MAX_INT_LIST (1024U * 1024U)
 
-typedef struct _GumQuickKeyFileSaveOperation GumQuickKeyFileSaveOperation;
-
-struct _GumQuickKeyFileSaveOperation
-{
-  GumQuickModuleOperation operation;
-  gchar * path;
-  GBytes * bytes;
-  gboolean make_backup;
-  GFileCreateFlags create_flags;
-};
-
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_key_file_construct)
 GUMJS_DECLARE_FINALIZER (gumjs_key_file_finalize)
 GUMJS_DECLARE_FUNCTION (gumjs_key_file_load_from_file)
@@ -63,12 +52,8 @@ GUMJS_DECLARE_FUNCTION (gumjs_key_file_set_comment)
 GUMJS_DECLARE_FUNCTION (gumjs_key_file_save_sync)
 GUMJS_DECLARE_FUNCTION (gumjs_key_file_save)
 
-static void gum_quick_key_file_save_op_dispose (
-    GumQuickKeyFileSaveOperation * self);
-static void gum_quick_key_file_save_op_start (
-    GumQuickKeyFileSaveOperation * self);
-static void gum_quick_key_file_save_op_finish (GObject * source,
-    GAsyncResult * result, GumQuickKeyFileSaveOperation * self);
+static void gum_quick_key_file_save_finish (GObject * source,
+    GAsyncResult * result, GumQuickAsyncTask * task);
 
 static const JSClassDef gumjs_key_file_def =
 {
@@ -113,7 +98,7 @@ static const JSCFunctionListEntry gumjs_key_file_entries[] =
   JS_CFUNC_DEF ("setBooleanList", 3, gumjs_key_file_set_boolean_list),
   JS_CFUNC_DEF ("setComment", 3, gumjs_key_file_set_comment),
   JS_CFUNC_DEF ("saveSync", 1, gumjs_key_file_save_sync),
-  JS_CFUNC_DEF ("_save", 4, gumjs_key_file_save),
+  JS_CFUNC_DEF ("save", 1, gumjs_key_file_save),
 };
 
 void
@@ -1086,94 +1071,78 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_save_sync)
   return JS_UNDEFINED;
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_key_file_save)
+GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_key_file_save)
 {
-  GumQuickGlib * parent = gumjs_get_glib_module (core);
   GKeyFile * self;
   const gchar * path;
+  JSValue options_val = JS_UNDEFINED;
+  JSValueConst plain_opts;
+  GumQuickAsyncCancel cancel;
   gboolean make_backup = FALSE;
-  guint flags_mask = 0;
-  JSValue callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
+  gboolean is_private = FALSE;
   GFileCreateFlags create_flags = G_FILE_CREATE_REPLACE_DESTINATION;
   gsize len = 0;
   GError * error = NULL;
   gchar * raw;
-  GumQuickKeyFileSaveOperation * op;
+  GBytes * bytes;
+  GumQuickAsyncTask * task;
+  JSValue promise;
+  GFile * file;
 
   if (!gum_key_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "stuF|V?", &path, &make_backup, &flags_mask,
-      &callback, &cancel_val))
+  if (!_gum_quick_args_parse (args, "s|v", &path, &options_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
     return JS_EXCEPTION;
 
-  if ((flags_mask & 1u) != 0)
+  plain_opts = _gum_quick_cancel_options_plain_object (ctx, options_val,
+      &cancel);
+  if (!_gum_quick_opt_bool (ctx, plain_opts, "makeBackup", &make_backup) ||
+      !_gum_quick_opt_bool (ctx, plain_opts, "private", &is_private))
+  {
+    _gum_quick_cancel_options_clear (ctx, core, &cancel);
+    return JS_EXCEPTION;
+  }
+  if (is_private)
     create_flags |= G_FILE_CREATE_PRIVATE;
 
   raw = g_key_file_to_data (self, &len, &error);
   if (raw == NULL)
+  {
+    _gum_quick_cancel_options_clear (ctx, core, &cancel);
     return _gum_quick_throw_error (ctx, &error);
+  }
 
-  op = _gum_quick_module_operation_new (GumQuickKeyFileSaveOperation, parent,
-      callback, gum_quick_key_file_save_op_start,
-      gum_quick_key_file_save_op_dispose);
-  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
-      user_cancellable);
-  op->path = g_strdup (path);
-  op->bytes = g_bytes_new_take (raw, len);
-  op->make_backup = make_backup;
-  op->create_flags = create_flags;
-  _gum_quick_module_operation_schedule (op);
+  task = _gum_quick_async_task_new (core, &cancel, &promise);
+  if (task == NULL)
+  {
+    g_free (raw);
+    return JS_EXCEPTION;
+  }
 
-  return JS_UNDEFINED;
-}
-
-static void
-gum_quick_key_file_save_op_dispose (GumQuickKeyFileSaveOperation * self)
-{
-  g_bytes_unref (self->bytes);
-  g_free (self->path);
-}
-
-static void
-gum_quick_key_file_save_op_start (GumQuickKeyFileSaveOperation * self)
-{
-  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
-  GFile * file;
-
-  file = g_file_new_for_path (self->path);
-  g_file_replace_contents_bytes_async (file, self->bytes, NULL,
-      self->make_backup, self->create_flags, op->cancellable,
-      (GAsyncReadyCallback) gum_quick_key_file_save_op_finish, self);
+  bytes = g_bytes_new_take (raw, len);
+  file = g_file_new_for_path (path);
+  g_file_replace_contents_bytes_async (file, bytes, NULL, make_backup,
+      create_flags, task->cancel.cancellable,
+      (GAsyncReadyCallback) gum_quick_key_file_save_finish, task);
   g_object_unref (file);
+  g_bytes_unref (bytes);
+
+  return promise;
 }
 
 static void
-gum_quick_key_file_save_op_finish (GObject * source,
-                                   GAsyncResult * result,
-                                   GumQuickKeyFileSaveOperation * self)
+gum_quick_key_file_save_finish (GObject * source,
+                                GAsyncResult * result,
+                                GumQuickAsyncTask * task)
 {
-  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
-  GumQuickCore * core = op->core;
-  JSContext * ctx = core->ctx;
   GError * error = NULL;
-  GumQuickScope scope;
-  JSValue err_val;
 
   g_file_replace_contents_finish (G_FILE (source), result, NULL, &error);
 
-  _gum_quick_scope_enter (&scope, core);
-
-  err_val = (error != NULL)
-      ? _gum_quick_error_new_take_error (ctx, &error, core)
-      : JS_NULL;
-  _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED, 1, &err_val);
-  JS_FreeValue (ctx, err_val);
-
-  _gum_quick_scope_leave (&scope);
-
-  _gum_quick_module_operation_finish (op);
+  if (error != NULL)
+    _gum_quick_async_task_reject_error (task, &error);
+  else
+    _gum_quick_async_task_resolve (task, JS_UNDEFINED);
 }

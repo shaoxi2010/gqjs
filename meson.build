@@ -174,7 +174,8 @@ gumqjs_core_sources = files(
   'gumqjs/core/gumquickesm.c',
   'gumqjs/core/gumquickvalue.c',
   'gumqjs/core/gumquickvariant.c',
-  'gumqjs/core/gumquickobject.c',
+  'gumqjs/core/gumquickresource.c',
+  'gumqjs/core/gumquickasync.c',
   'gumqjs/core/gumquickcore.c',
 )
 

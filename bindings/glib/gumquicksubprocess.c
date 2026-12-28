@@ -16,20 +16,12 @@
 # include <signal.h>
 #endif
 
-typedef struct _GumQuickExecOperation GumQuickExecOperation;
-typedef struct _GumQuickWaitOperation GumQuickWaitOperation;
+typedef struct _GumQuickExecData GumQuickExecData;
 
-struct _GumQuickExecOperation
+struct _GumQuickExecData
 {
-  GumQuickModuleOperation operation;
   GSubprocess * proc;
-  GBytes * stdin_bytes;
   gboolean binary;
-};
-
-struct _GumQuickWaitOperation
-{
-  GumQuickObjectOperation operation;
 };
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_subprocess_construct)
@@ -37,10 +29,9 @@ GUMJS_DECLARE_FUNCTION (gumjs_subprocess_spawn)
 GUMJS_DECLARE_FUNCTION (gumjs_subprocess_exec)
 GUMJS_DECLARE_FUNCTION (gumjs_subprocess_shell_quote)
 GUMJS_DECLARE_FUNCTION (gumjs_subprocess_parse_argv)
-static void gum_quick_exec_op_dispose (GumQuickExecOperation * self);
-static void gum_quick_exec_op_start (GumQuickExecOperation * self);
-static void gum_quick_exec_op_finish (GObject * source, GAsyncResult * result,
-    GumQuickExecOperation * self);
+static void gum_quick_exec_data_free (gpointer ptr);
+static void gum_quick_exec_finish (GObject * source, GAsyncResult * result,
+    GumQuickAsyncTask * task);
 
 GUMJS_DECLARE_GETTER (gumjs_subprocess_get_pid)
 GUMJS_DECLARE_GETTER (gumjs_subprocess_get_stdin)
@@ -49,22 +40,21 @@ GUMJS_DECLARE_GETTER (gumjs_subprocess_get_stderr)
 GUMJS_DECLARE_FUNCTION (gumjs_subprocess_force_exit)
 GUMJS_DECLARE_FUNCTION (gumjs_subprocess_send_signal)
 GUMJS_DECLARE_FUNCTION (gumjs_subprocess_wait)
-static void gum_quick_wait_op_start (GumQuickWaitOperation * self);
-static void gum_quick_wait_op_finish (GObject * source, GAsyncResult * result,
-    GumQuickWaitOperation * self);
+static void gum_quick_wait_finish (GObject * source, GAsyncResult * result,
+    GumQuickAsyncTask * task);
 
 static void gum_quick_subprocess_kill_and_unref (GSubprocess * proc);
 
 static const JSClassDef gumjs_subprocess_def =
 {
   .class_name = "Subprocess",
-  .finalizer = _gum_quick_object_finalize,
+  .finalizer = _gum_quick_resource_finalize,
 };
 
 static const JSCFunctionListEntry gumjs_subprocess_static_entries[] =
 {
   JS_CFUNC_DEF ("spawn", 1, gumjs_subprocess_spawn),
-  JS_CFUNC_DEF ("_exec", 3, gumjs_subprocess_exec),
+  JS_CFUNC_DEF ("exec", 1, gumjs_subprocess_exec),
   JS_CFUNC_DEF ("shellQuote", 1, gumjs_subprocess_shell_quote),
   JS_CFUNC_DEF ("parseArgv", 1, gumjs_subprocess_parse_argv),
 };
@@ -77,7 +67,7 @@ static const JSCFunctionListEntry gumjs_subprocess_entries[] =
   JS_CGETSET_DEF ("stderr", gumjs_subprocess_get_stderr, NULL),
   JS_CFUNC_DEF ("forceExit", 0, gumjs_subprocess_force_exit),
   JS_CFUNC_DEF ("sendSignal", 1, gumjs_subprocess_send_signal),
-  JS_CFUNC_DEF ("_wait", 1, gumjs_subprocess_wait),
+  JS_CFUNC_DEF ("wait", 0, gumjs_subprocess_wait),
 };
 
 void
@@ -91,28 +81,14 @@ _gum_quick_subprocess_init (GumQuickSubprocess * self,
   self->core = core;
   self->owner_atom = JS_ATOM_NULL;
   _gum_quick_core_store_module_data (core, "subprocess", self);
-  _gum_quick_object_manager_init (&self->objects, self, core);
-  self->objects.handle_destroy =
-      (GDestroyNotify) gum_quick_subprocess_kill_and_unref;
 
   {
-    JSValue sym_ctor = JS_GetPropertyStr (ctx, ns, "Symbol");
-    if (JS_IsFunction (ctx, sym_ctor))
-    {
-      JSValue desc = JS_NewString (ctx, "gumqjs.subprocess");
-      JSValue sym = JS_Call (ctx, sym_ctor, JS_UNDEFINED, 1, &desc);
-      if (!JS_IsException (sym))
-        self->owner_atom = JS_ValueToAtom (ctx, sym);
-      else
-        JS_FreeValue (ctx, JS_GetException (ctx));
-      JS_FreeValue (ctx, sym);
-      JS_FreeValue (ctx, desc);
-    }
-    else if (JS_IsException (sym_ctor))
-    {
+    JSValue sym = JS_NewSymbol (ctx, "gumqjs.subprocess", false);
+    if (!JS_IsException (sym))
+      self->owner_atom = JS_ValueToAtom (ctx, sym);
+    else
       JS_FreeValue (ctx, JS_GetException (ctx));
-    }
-    JS_FreeValue (ctx, sym_ctor);
+    JS_FreeValue (ctx, sym);
   }
 
   _gum_quick_create_class (ctx, &gumjs_subprocess_def, core,
@@ -150,15 +126,7 @@ subprocess_exit_code (GSubprocess * proc)
 void
 _gum_quick_subprocess_flush (GumQuickSubprocess * self)
 {
-  GHashTableIter iter;
-  gpointer handle;
-
-  /* Terminate still-running spawned children so script unload never leaks orphans */
-  g_hash_table_iter_init (&iter, self->objects.object_by_handle);
-  while (g_hash_table_iter_next (&iter, &handle, NULL))
-    g_subprocess_force_exit (G_SUBPROCESS (handle));
-
-  _gum_quick_object_manager_flush (&self->objects);
+  (void) self;
 }
 
 void
@@ -174,7 +142,7 @@ _gum_quick_subprocess_dispose (GumQuickSubprocess * self)
 void
 _gum_quick_subprocess_finalize (GumQuickSubprocess * self)
 {
-  _gum_quick_object_manager_free (&self->objects);
+  (void) self;
 }
 
 static GumQuickSubprocess *
@@ -184,14 +152,14 @@ gumjs_get_parent_module (GumQuickCore * core)
 }
 
 static gboolean
-gum_subprocess_object_get (JSContext * ctx,
-                           JSValueConst val,
-                           GumQuickCore * core,
-                           GumQuickObject ** object)
+gum_subprocess_resource_get (JSContext * ctx,
+                             JSValueConst val,
+                             GumQuickCore * core,
+                             GumQuickResource ** resource)
 {
   return _gum_quick_unwrap (ctx, val,
       gumjs_get_parent_module (core)->subprocess_class, core,
-      (gpointer *) object);
+      (gpointer *) resource);
 }
 
 GUMJS_DEFINE_CONSTRUCTOR (gumjs_subprocess_construct)
@@ -465,7 +433,7 @@ build_subprocess_launcher (JSContext * ctx,
 
   if (!JS_IsUndefined (opts_val) && !JS_IsNull (opts_val))
   {
-    if (!JS_IsObject (opts_val))
+    if (!JS_IsObject (opts_val) || JS_IsFunction (ctx, opts_val))
     {
       JS_ThrowTypeError (ctx, "options must be an object");
       return FALSE;
@@ -557,6 +525,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_spawn)
     return JS_EXCEPTION;
   }
 
+  if (core->flushing)
+  {
+    g_object_unref (launcher);
+    g_strfreev (strv);
+    return _gum_quick_throw_literal (ctx, "VM is unloading");
+  }
+
   proc = g_subprocess_launcher_spawnv (launcher, (const gchar * const *) strv,
       &error);
   g_object_unref (launcher);
@@ -574,34 +549,45 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_spawn)
     g_object_unref (proc);
     return JS_EXCEPTION;
   }
-  _gum_quick_object_manager_add (&parent->objects, ctx, wrapper, proc);
+  {
+    GumQuickResource * res = _gum_quick_resource_new (core, wrapper, proc,
+        (GDestroyNotify) gum_quick_subprocess_kill_and_unref);
+    _gum_quick_resource_set_flush_hook (res,
+        (GumQuickResourceFlushFunc) g_subprocess_force_exit);
+  }
   return wrapper;
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
+GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_subprocess_exec)
 {
-  GumQuickSubprocess * parent = gumjs_get_parent_module (core);
-  JSValue argv_val, opts_val, callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
+  JSValue argv_val;
+  JSValue opts_val = JS_UNDEFINED;
+  JSValueConst plain_opts;
+  GumQuickAsyncCancel cancel;
   gchar ** strv = NULL;
   GSubprocessLauncher * launcher = NULL;
   GBytes * stdin_bytes = NULL;
   gboolean binary = FALSE;
   GError * error = NULL;
   GSubprocess * proc;
-  GumQuickExecOperation * op;
+  GumQuickAsyncTask * task;
+  GumQuickExecData * data;
+  JSValue promise;
 
-  if (!_gum_quick_args_parse (args, "AO?F|V?", &argv_val, &opts_val, &callback,
-      &cancel_val))
+  if (!_gum_quick_args_parse (args, "A|v", &argv_val, &opts_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+  if (!_gum_quick_cancel_options_parse (ctx, opts_val, core, &cancel))
     return JS_EXCEPTION;
+
+  plain_opts = _gum_quick_cancel_options_plain_object (ctx, opts_val, &cancel);
 
   {
     gchar * enc = NULL;
-    if (!_gum_quick_opt_string (ctx, opts_val, "encoding", &enc))
+    if (!_gum_quick_opt_string (ctx, plain_opts, "encoding", &enc))
+    {
+      _gum_quick_cancel_options_clear (ctx, core, &cancel);
       return JS_EXCEPTION;
+    }
     if (enc != NULL)
     {
       if (g_ascii_strcasecmp (enc, "binary") == 0)
@@ -614,6 +600,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
         JS_ThrowTypeError (ctx,
             "invalid options.encoding '%s' (expected 'utf8' or 'binary')", enc);
         g_free (enc);
+        _gum_quick_cancel_options_clear (ctx, core, &cancel);
         return JS_EXCEPTION;
       }
       g_free (enc);
@@ -622,14 +609,27 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
 
   if (!_gum_quick_js_array_to_strv (ctx, argv_val, core, FALSE,
       "expected non-empty argv array", &strv, NULL))
+  {
+    _gum_quick_cancel_options_clear (ctx, core, &cancel);
     return JS_EXCEPTION;
+  }
 
-  if (!build_subprocess_launcher (ctx, opts_val,
+  if (!build_subprocess_launcher (ctx, plain_opts,
       G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
       FALSE, &launcher, NULL, &stdin_bytes))
   {
     g_strfreev (strv);
+    _gum_quick_cancel_options_clear (ctx, core, &cancel);
     return JS_EXCEPTION;
+  }
+
+  if (core->flushing)
+  {
+    g_object_unref (launcher);
+    g_strfreev (strv);
+    g_clear_pointer (&stdin_bytes, g_bytes_unref);
+    _gum_quick_cancel_options_clear (ctx, core, &cancel);
+    return _gum_quick_throw_literal (ctx, "VM is unloading");
   }
 
   proc = g_subprocess_launcher_spawnv (launcher, (const gchar * const *) strv,
@@ -639,59 +639,69 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_exec)
   if (proc == NULL)
   {
     g_clear_pointer (&stdin_bytes, g_bytes_unref);
+    _gum_quick_cancel_options_clear (ctx, core, &cancel);
     return _gum_quick_throw_error (ctx, &error);
   }
 
-  op = _gum_quick_module_operation_new (GumQuickExecOperation, parent, callback,
-      gum_quick_exec_op_start, gum_quick_exec_op_dispose);
-  _gum_quick_module_operation_set_cancellable (GUM_QUICK_MODULE_OPERATION (op),
-      user_cancellable);
-  op->proc = proc;
-  op->stdin_bytes = stdin_bytes;
-  op->binary = binary;
-  _gum_quick_module_operation_schedule (op);
+  task = _gum_quick_async_task_new (core, &cancel, &promise);
+  if (task == NULL)
+  {
+    g_subprocess_force_exit (proc);
+    g_object_unref (proc);
+    g_clear_pointer (&stdin_bytes, g_bytes_unref);
+    return JS_EXCEPTION;
+  }
 
-  return JS_UNDEFINED;
+  data = g_slice_new (GumQuickExecData);
+  data->proc = proc;
+  data->binary = binary;
+  _gum_quick_async_task_set_data (task, data, gum_quick_exec_data_free);
+
+  g_subprocess_communicate_async (proc, stdin_bytes, task->cancel.cancellable,
+      (GAsyncReadyCallback) gum_quick_exec_finish, task);
+  g_clear_pointer (&stdin_bytes, g_bytes_unref);
+
+  return promise;
 }
 
 static void
-gum_quick_exec_op_dispose (GumQuickExecOperation * self)
+gum_quick_exec_data_free (gpointer ptr)
 {
-  if (self->proc != NULL)
-    g_subprocess_force_exit (self->proc);
-  g_clear_object (&self->proc);
-  g_clear_pointer (&self->stdin_bytes, g_bytes_unref);
+  GumQuickExecData * data = ptr;
+
+  if (data->proc != NULL)
+    g_subprocess_force_exit (data->proc);
+  g_clear_object (&data->proc);
+  g_slice_free (GumQuickExecData, data);
 }
 
 static void
-gum_quick_exec_op_start (GumQuickExecOperation * self)
+gum_quick_exec_finish (GObject * source,
+                       GAsyncResult * result,
+                       GumQuickAsyncTask * task)
 {
-  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
-
-  g_subprocess_communicate_async (self->proc, self->stdin_bytes,
-      op->cancellable, (GAsyncReadyCallback) gum_quick_exec_op_finish, self);
-}
-
-static void
-gum_quick_exec_op_finish (GObject * source,
-                          GAsyncResult * result,
-                          GumQuickExecOperation * self)
-{
-  GumQuickModuleOperation * op = GUM_QUICK_MODULE_OPERATION (self);
-  GumQuickCore * core = op->core;
+  GumQuickCore * core = task->core;
   JSContext * ctx = core->ctx;
+  GumQuickExecData * data = task->user_data;
   GBytes * out_bytes = NULL, * err_bytes = NULL;
   GError * error = NULL;
   gboolean ok;
   GumQuickScope scope;
-  JSValue argv[2];
 
   ok = g_subprocess_communicate_finish (G_SUBPROCESS (source), result,
       &out_bytes, &err_bytes, &error);
 
+  if (!ok)
+  {
+    g_subprocess_force_exit (G_SUBPROCESS (source));
+    g_clear_pointer (&out_bytes, g_bytes_unref);
+    g_clear_pointer (&err_bytes, g_bytes_unref);
+    _gum_quick_async_task_reject_error (task, &error);
+    return;
+  }
+
   _gum_quick_scope_enter (&scope, core);
 
-  if (ok)
   {
     gsize out_len = 0, err_len = 0;
     const char * out_str = out_bytes
@@ -705,7 +715,7 @@ gum_quick_exec_op_finish (GObject * source,
 
     if (built)
     {
-      if (self->binary)
+      if (data->binary)
       {
         out_val = (out_bytes != NULL)
             ? gum_quick_bytes_to_js (ctx, out_bytes)
@@ -722,50 +732,41 @@ gum_quick_exec_op_finish (GObject * source,
       built = !JS_IsException (out_val) && !JS_IsException (err_val) &&
           JS_DefinePropertyValueStr (ctx, obj, "status",
               JS_NewInt32 (ctx, subprocess_exit_code (G_SUBPROCESS (source))),
-              JS_PROP_C_W_E) >= 0 &&
-          JS_DefinePropertyValueStr (ctx, obj, "stdout", out_val,
-              JS_PROP_C_W_E) >= 0 &&
-          JS_DefinePropertyValueStr (ctx, obj, "stderr", err_val,
               JS_PROP_C_W_E) >= 0;
       if (built)
       {
+        JSValue v = out_val;
         out_val = JS_UNDEFINED;
+        built = JS_DefinePropertyValueStr (ctx, obj, "stdout", v,
+            JS_PROP_C_W_E) >= 0;
+      }
+      if (built)
+      {
+        JSValue v = err_val;
         err_val = JS_UNDEFINED;
+        built = JS_DefinePropertyValueStr (ctx, obj, "stderr", v,
+            JS_PROP_C_W_E) >= 0;
       }
     }
 
+    g_clear_pointer (&out_bytes, g_bytes_unref);
+    g_clear_pointer (&err_bytes, g_bytes_unref);
+
     if (built)
     {
-      argv[0] = JS_NULL;
-      argv[1] = obj;
+      _gum_quick_scope_leave (&scope);
+      _gum_quick_async_task_resolve (task, obj);
     }
     else
     {
+      JSValue exc = JS_GetException (ctx);
       JS_FreeValue (ctx, out_val);
       JS_FreeValue (ctx, err_val);
       JS_FreeValue (ctx, obj);
-      argv[0] = JS_GetException (ctx);
-      argv[1] = JS_NULL;
+      _gum_quick_scope_leave (&scope);
+      _gum_quick_async_task_reject (task, exc);
     }
   }
-  else
-  {
-    argv[0] = _gum_quick_error_new_take_error (ctx, &error, core);
-    argv[1] = JS_NULL;
-  }
-
-  g_clear_pointer (&out_bytes, g_bytes_unref);
-  g_clear_pointer (&err_bytes, g_bytes_unref);
-
-  _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED,
-      G_N_ELEMENTS (argv), argv);
-
-  JS_FreeValue (ctx, argv[1]);
-  JS_FreeValue (ctx, argv[0]);
-
-  _gum_quick_scope_leave (&scope);
-
-  _gum_quick_module_operation_finish (op);
 }
 
 static JSValue
@@ -790,9 +791,9 @@ gum_subprocess_attach_owner (JSContext * ctx,
 
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_pid)
 {
-  GumQuickObject * self;
+  GumQuickResource * self;
   const gchar * id;
-  if (!gum_subprocess_object_get (ctx, this_val, core, &self))
+  if (!gum_subprocess_resource_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   id = g_subprocess_get_identifier (G_SUBPROCESS (self->handle));
   return (id != NULL) ? JS_NewString (ctx, id) : JS_NULL;
@@ -801,10 +802,10 @@ GUMJS_DEFINE_GETTER (gumjs_subprocess_get_pid)
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stdin)
 {
   GumQuickSubprocess * parent = gumjs_get_parent_module (core);
-  GumQuickObject * self;
+  GumQuickResource * self;
   GSubprocessFlags flags;
 
-  if (!gum_subprocess_object_get (ctx, this_val, core, &self))
+  if (!gum_subprocess_resource_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   flags = (GSubprocessFlags) GPOINTER_TO_UINT (
       g_object_get_data (G_OBJECT (self->handle), "gum-stdio-flags"));
@@ -818,10 +819,10 @@ GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stdin)
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stdout)
 {
   GumQuickSubprocess * parent = gumjs_get_parent_module (core);
-  GumQuickObject * self;
+  GumQuickResource * self;
   GSubprocessFlags flags;
 
-  if (!gum_subprocess_object_get (ctx, this_val, core, &self))
+  if (!gum_subprocess_resource_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   flags = (GSubprocessFlags) GPOINTER_TO_UINT (
       g_object_get_data (G_OBJECT (self->handle), "gum-stdio-flags"));
@@ -835,10 +836,10 @@ GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stdout)
 GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stderr)
 {
   GumQuickSubprocess * parent = gumjs_get_parent_module (core);
-  GumQuickObject * self;
+  GumQuickResource * self;
   GSubprocessFlags flags;
 
-  if (!gum_subprocess_object_get (ctx, this_val, core, &self))
+  if (!gum_subprocess_resource_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   flags = (GSubprocessFlags) GPOINTER_TO_UINT (
       g_object_get_data (G_OBJECT (self->handle), "gum-stdio-flags"));
@@ -851,8 +852,8 @@ GUMJS_DEFINE_GETTER (gumjs_subprocess_get_stderr)
 
 GUMJS_DEFINE_FUNCTION (gumjs_subprocess_force_exit)
 {
-  GumQuickObject * self;
-  if (!gum_subprocess_object_get (ctx, this_val, core, &self))
+  GumQuickResource * self;
+  if (!gum_subprocess_resource_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   g_subprocess_force_exit (G_SUBPROCESS (self->handle));
   return JS_UNDEFINED;
@@ -861,9 +862,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_force_exit)
 GUMJS_DEFINE_FUNCTION (gumjs_subprocess_send_signal)
 {
 #ifdef G_OS_UNIX
-  GumQuickObject * self;
+  GumQuickResource * self;
   gint sig;
-  if (!gum_subprocess_object_get (ctx, this_val, core, &self))
+  if (!gum_subprocess_resource_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "i", &sig))
     return JS_EXCEPTION;
@@ -876,78 +877,51 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_send_signal)
 #endif
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_subprocess_wait)
+GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_subprocess_wait)
 {
-  GumQuickObject * self;
-  JSValue callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
-  GumQuickWaitOperation * op;
+  GumQuickResource * self;
+  JSValue opts_val = JS_UNDEFINED;
+  GumQuickAsyncCancel cancel;
+  GumQuickAsyncTask * task;
+  JSValue promise;
 
-  if (!gum_subprocess_object_get (ctx, this_val, core, &self))
+  if (!gum_subprocess_resource_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "F|V?", &callback, &cancel_val))
+  if (!_gum_quick_args_parse (args, "|v", &opts_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+  if (!_gum_quick_cancel_options_parse (ctx, opts_val, core, &cancel))
     return JS_EXCEPTION;
 
-  op = _gum_quick_object_operation_new (GumQuickWaitOperation, self, callback,
-      gum_quick_wait_op_start, NULL);
-  _gum_quick_object_operation_set_cancellable (GUM_QUICK_OBJECT_OPERATION (op),
-      user_cancellable);
-  _gum_quick_object_operation_schedule (op);
+  task = _gum_quick_async_task_new_for_resource (self, &cancel, &promise);
+  if (task == NULL)
+    return JS_EXCEPTION;
 
-  return JS_UNDEFINED;
+  g_subprocess_wait_async (G_SUBPROCESS (self->handle),
+      task->cancel.cancellable,
+      (GAsyncReadyCallback) gum_quick_wait_finish, task);
+  return promise;
 }
 
 static void
-gum_quick_wait_op_start (GumQuickWaitOperation * self)
+gum_quick_wait_finish (GObject * source,
+                       GAsyncResult * result,
+                       GumQuickAsyncTask * task)
 {
-  GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-
-  g_subprocess_wait_async (G_SUBPROCESS (op->object->handle),
-      op->cancellable,
-      (GAsyncReadyCallback) gum_quick_wait_op_finish, self);
-}
-
-static void
-gum_quick_wait_op_finish (GObject * source,
-                          GAsyncResult * result,
-                          GumQuickWaitOperation * self)
-{
-  GumQuickObjectOperation * op = GUM_QUICK_OBJECT_OPERATION (self);
-  GumQuickCore * core = op->core;
-  JSContext * ctx = core->ctx;
   GError * error = NULL;
   gboolean ok;
-  GumQuickScope scope;
-  JSValue argv[2];
 
   ok = g_subprocess_wait_finish (G_SUBPROCESS (source), result, &error);
 
-  _gum_quick_scope_enter (&scope, core);
-
   if (ok)
   {
-    argv[0] = JS_NULL;
-    argv[1] = JS_NewInt32 (ctx,
-        subprocess_exit_code (G_SUBPROCESS (source)));
+    _gum_quick_async_task_resolve (task,
+        JS_NewInt32 (task->core->ctx,
+            subprocess_exit_code (G_SUBPROCESS (source))));
   }
   else
   {
-    argv[0] = _gum_quick_error_new_take_error (ctx, &error, core);
-    argv[1] = JS_NULL;
+    _gum_quick_async_task_reject_error (task, &error);
   }
-
-  _gum_quick_scope_call_void (&scope, op->callback, JS_UNDEFINED,
-      G_N_ELEMENTS (argv), argv);
-
-  JS_FreeValue (ctx, argv[1]);
-  JS_FreeValue (ctx, argv[0]);
-
-  _gum_quick_scope_leave (&scope);
-
-  _gum_quick_object_operation_finish (op);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_subprocess_shell_quote)

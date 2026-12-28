@@ -1561,6 +1561,17 @@ static void on_abandoned_call_destroy(gpointer ud) {
     st->destroyed = TRUE;
 }
 
+static gboolean on_custom_loop_watchdog(gpointer ud) {
+    g_main_loop_quit(ud);
+    return G_SOURCE_REMOVE;
+}
+
+static JSValue quit_custom_loop_fn(GumQuickCall *call, gpointer ud) {
+    (void)call;
+    g_main_loop_quit(ud);
+    return JS_UNDEFINED;
+}
+
 static void test_hardening_regressions(void) {
     GError *err = NULL;
     SensorBinding b = { 0 };
@@ -1976,6 +1987,104 @@ static void test_hardening_regressions(void) {
         g_assert_true(st_close.destroyed);
 
         g_main_context_unref(ab_ctx);
+    }
+
+    /* Abrupt VM shutdown mid-I/O with multiple concurrent accept()s + catch-retry loop:
+     * flush must gate listener CLOSING before cancelling so retries cannot spin/hang shutdown. */
+    {
+        HostWorkerVm srv_vm;
+        CaptureState cap = { 0 };
+        gboolean ready = FALSE;
+        host_worker_vm_start(&srv_vm, "shutdown-accept");
+        gum_quick_vm_set_error_handler(srv_vm.vm, on_capture_error, &cap, NULL);
+        g_assert_true(gum_quick_vm_exec(srv_vm.vm,
+            "globalThis.acceptLoopReady = false;\n"
+            "(async () => {\n"
+            "  const l = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });\n"
+            "  globalThis.acceptLoopReady = true;\n"
+            "  const spin = async () => {\n"
+            "    for (let i = 0; i < 10; i++) {\n"
+            "      try { await l.accept(); } catch {\n"
+            "        try { await l.accept(); } catch { break; }\n"
+            "      }\n"
+            "    }\n"
+            "  };\n"
+            "  await Promise.all([spin(), spin(), spin()]);\n"
+            "})();\n",
+            "shutdown_accept.js", &err));
+        g_assert_no_error(err);
+
+        for (int tries = 0; tries < 200; tries++) {
+            GVariant *r = gum_quick_vm_get_global(srv_vm.vm, "acceptLoopReady", &err);
+            g_assert_no_error(err);
+            ready = r != NULL && g_variant_get_boolean(r);
+            g_clear_pointer(&r, g_variant_unref);
+            if (ready)
+                break;
+            g_usleep(5 * 1000);
+        }
+        g_assert_true(ready);
+
+        host_worker_vm_stop(&srv_vm);
+        g_assert_cmpint(cap.error_count, ==, 0);
+        capture_reset(&cap);
+    }
+
+    /* Custom GMainContext driven via plain g_main_loop_run() (without manual
+     * g_main_context_push_thread_default): GIO async calls initiated from JS
+     * callbacks must still bind completions to core->js_context and never hang. */
+    {
+        GMainContext *custom_ctx = g_main_context_new();
+        GMainLoop *custom_loop = g_main_loop_new(custom_ctx, FALSE);
+        GumQuickVm *custom_vm = gum_quick_vm_new(custom_ctx, &err);
+        g_assert_no_error(err);
+
+        CaptureState cap = { 0 };
+        gum_quick_vm_set_error_handler(custom_vm, on_capture_error, &cap, NULL);
+        gum_quick_vm_register_func(custom_vm, "quitCustomLoop",
+            quit_custom_loop_fn, 0, custom_loop, NULL);
+
+        GSource *watchdog = g_timeout_source_new(3000);
+        g_source_set_callback(watchdog, on_custom_loop_watchdog,
+            custom_loop, NULL);
+        g_source_attach(watchdog, custom_ctx);
+
+        g_assert_true(gum_quick_vm_exec(custom_vm,
+            "globalThis.customLoopOk = false;\n"
+            "setTimeout(async () => {\n"
+            "  const txt = await File.readContents('/proc/self/stat', { encoding: 'utf8' });\n"
+            "  const srv = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });\n"
+            "  const [peer, cli] = await Promise.all([\n"
+            "    srv.accept({ timeout: 2000 }),\n"
+            "    Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: srv.port, timeout: 2000 }),\n"
+            "  ]);\n"
+            "  await cli.output.writeAll(new Uint8Array([7, 8]));\n"
+            "  const got = new Uint8Array(await peer.input.readAll(2));\n"
+            "  await cli.close();\n"
+            "  await peer.close();\n"
+            "  await srv.close();\n"
+            "  globalThis.customLoopOk = (txt.length > 0 && got[0] === 7 && got[1] === 8);\n"
+            "  quitCustomLoop();\n"
+            "}, 5);\n",
+            "custom_loop_gio.js", &err));
+        g_assert_no_error(err);
+
+        /* Intentionally do NOT push custom_ctx as thread-default before running. */
+        g_main_loop_run(custom_loop);
+        g_source_destroy(watchdog);
+        g_source_unref(watchdog);
+
+        GVariant *ok = gum_quick_vm_get_global(custom_vm, "customLoopOk", &err);
+        g_assert_no_error(err);
+        g_assert_nonnull(ok);
+        g_assert_true(g_variant_get_boolean(ok));
+        g_variant_unref(ok);
+        g_assert_cmpint(cap.error_count, ==, 0);
+        capture_reset(&cap);
+
+        gum_quick_vm_close(custom_vm);
+        g_main_loop_unref(custom_loop);
+        g_main_context_unref(custom_ctx);
     }
 
     gum_quick_vm_close(rev_vm);

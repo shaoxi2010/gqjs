@@ -47,13 +47,13 @@ static const JSCFunctionListEntry gumjs_unix_entries[] =
 static const JSClassDef gumjs_unix_input_stream_def =
 {
   .class_name = "UnixInputStream",
-  .finalizer = _gum_quick_object_finalize,
+  .finalizer = _gum_quick_resource_finalize,
 };
 
 static const JSClassDef gumjs_unix_output_stream_def =
 {
   .class_name = "UnixOutputStream",
-  .finalizer = _gum_quick_object_finalize,
+  .finalizer = _gum_quick_resource_finalize,
 };
 
 static GumQuickOs *
@@ -259,7 +259,7 @@ gum_quick_unix_stream_construct (JSContext * ctx,
   stream = is_output
       ? (gpointer) g_unix_output_stream_new (fd, auto_close)
       : (gpointer) g_unix_input_stream_new (fd, auto_close);
-  _gum_quick_object_manager_add (&parent->objects, ctx, wrapper, stream);
+  _gum_quick_resource_new (core, wrapper, stream, NULL);
 
   return wrapper;
 }

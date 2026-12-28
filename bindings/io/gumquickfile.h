@@ -7,7 +7,7 @@
 #ifndef __GUM_QUICK_FILE_H__
 #define __GUM_QUICK_FILE_H__
 
-#include "gumquickobject.h"
+#include "gumquickasync.h"
 
 G_BEGIN_DECLS
 
@@ -16,8 +16,6 @@ typedef struct _GumQuickFile GumQuickFile;
 struct _GumQuickFile
 {
   GumQuickCore * core;
-
-  GumQuickObjectManager objects;
 
   JSClassID file_class;
 };

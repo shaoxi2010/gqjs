@@ -605,6 +605,154 @@
     T.eq(aborted, 'cancel-dns');
   });
 
+  T.test('Resource drain: multi-accept + concurrent close, IOStream parent-child gate & partialData', async () => {
+    /* 3 concurrent accept()s + duplicate close() + mid-closing 4th accept() rejected immediately */
+    const listener = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const a1 = listener.accept();
+    const a2 = listener.accept();
+    const a3 = listener.accept();
+    const c1 = listener.close();
+    const c2 = listener.close();
+    const a4 = listener.accept();
+
+    await Promise.all([
+      T.rejects(() => a4, /closed/i),
+      T.rejects(() => a1, /cancelled/i),
+      T.rejects(() => a2, /cancelled/i),
+      T.rejects(() => a3, /cancelled/i),
+    ]);
+    await Promise.all([c1, c2]);
+    await listener.close(); /* idempotent after CLOSED */
+
+    /* IOStream.close() gates even never-accessed child output stream while input.read() drains */
+    const srv = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const [peer, cli] = await Promise.all([
+      srv.accept({ timeout: 2000 }),
+      Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: srv.port, timeout: 2000 }),
+    ]);
+
+    const pendingRead = cli.input.read(64);
+    const closeStreamP = cli.close();
+    /* Accessing cli.output for the first time while cli is CLOSING must inherit CLOSING gate */
+    const blockedWrite = cli.output.write(new Uint8Array([1, 2, 3]));
+    const concurrentInClose = cli.input.close();
+    await Promise.all([
+      T.rejects(() => blockedWrite, /closed/i),
+      T.rejects(() => pendingRead, /cancelled/i),
+    ]);
+    T.eq(await closeStreamP, true);
+    T.eq(await concurrentInClose, true);
+    T.eq(await cli.close(), true);
+    await peer.close();
+
+    /* Reverse order: input.close() in flight followed immediately by IOStream.close() */
+    const [peer2, cli2] = await Promise.all([
+      srv.accept({ timeout: 2000 }),
+      Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: srv.port, timeout: 2000 }),
+    ]);
+    const r2 = cli2.input.read(32);
+    const inClose2 = cli2.input.close();
+    const streamClose2 = cli2.close();
+    await T.rejects(() => r2, /cancelled/i);
+    T.eq(await inClose2, true);
+    T.eq(await streamClose2, true);
+    await peer2.close();
+
+    /* readAll() cancelled mid-read attaches partialData to AbortSignal reason */
+    const [peer3, cli3] = await Promise.all([
+      srv.accept({ timeout: 2000 }),
+      Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: srv.port, timeout: 2000 }),
+    ]);
+    await peer3.output.writeAll(new Uint8Array([0xde, 0xad, 0xbe]));
+    const abortErr = await T.rejects(() => cli3.input.readAll(64, { timeout: 40 }));
+    T.eq(abortErr.name, 'TimeoutError');
+    T.eq(abortErr.code, 'TIMEOUT_ERR');
+    T.ok(abortErr.partialData instanceof ArrayBuffer);
+    T.deepEq(Array.from(new Uint8Array(abortErr.partialData)), [0xde, 0xad, 0xbe]);
+    await cli3.close();
+    await peer3.close();
+    await srv.close();
+
+    /* DatagramSocket: multiple concurrent receive() + concurrent close() + mid-close receive() */
+    const dg = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const dr1 = dg.receive(128);
+    const dr2 = dg.receive(128);
+    const dc1 = dg.close();
+    const dc2 = dg.close();
+    const dr3 = dg.receive(128);
+    await Promise.all([
+      T.rejects(() => dr3, /closed/i),
+      T.rejects(() => dr1, /cancelled/i),
+      T.rejects(() => dr2, /cancelled/i),
+    ]);
+    await Promise.all([dc1, dc2]);
+    await dg.close();
+  });
+
+  T.test('Options validation regressions (null options, function rejection, NUL family, closed setters)', async () => {
+    /* null cancel options are accepted uniformly across Socket/Stream/Datagram */
+    const resolved = await Socket.resolve('localhost', null);
+    T.ok(Array.isArray(resolved) && resolved.length >= 1);
+    const rev = await Socket.reverseResolve('127.0.0.1', null);
+    T.ok(typeof rev === 'string' && rev.length > 0);
+
+    const srv = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const [peer, cli] = await Promise.all([
+      srv.accept(null),
+      Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: srv.port }),
+    ]);
+    T.eq(await cli.output.write(new Uint8Array([1, 2]), null), 2);
+    T.bufEq(await peer.input.read(2, null), [1, 2]);
+    T.eq(await cli.output.writeAll(new Uint8Array([3, 4]), null), 2);
+    T.bufEq(await peer.input.readAll(2, null), [3, 4]);
+    T.eq(await cli.output.writeAll(new Uint8Array(0)), 0);
+    T.eq((await peer.input.readAll(0)).byteLength, 0);
+
+    const dgA = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const dgB = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const rxNullP = dgB.receive(32, null);
+    await dgA.send('hi', '127.0.0.1', dgB.port);
+    T.eq(new TextDecoder().decode((await rxNullP).data), 'hi');
+
+    /* Embedded NUL in family string is rejected */
+    await T.rejects(() => Socket.listen({ family: 'ipv4\0junk', host: '127.0.0.1', port: 0 }));
+    await T.rejects(() => Socket.connect({ family: 'ipv4\0junk', host: '127.0.0.1', port: srv.port }));
+    await T.rejects(() => Socket.bind({ family: 'ipv4\0junk', host: '127.0.0.1', port: 0 }));
+    await T.rejects(() => Socket.resolve('localhost', { family: 'ipv4\0junk' }));
+
+    /* Functions must be rejected with TypeError when passed as options */
+    const fn = () => {};
+    for (const run of [
+      () => Socket.listen(fn),
+      () => Socket.connect(fn),
+      () => Socket.bind(fn),
+      () => Socket.resolve('localhost', fn),
+      () => Socket.reverseResolve('127.0.0.1', fn),
+      () => srv.accept(fn),
+      () => peer.input.read(4, fn),
+      () => cli.output.write(new Uint8Array([1]), fn),
+      () => dgB.receive(16, fn),
+      () => Os.Unix.Socket.listen(fn),
+      () => Os.Unix.Socket.connect(fn),
+      () => Os.Unix.Socket.bind(fn),
+    ]) {
+      const err = await T.rejects(run);
+      T.ok(err instanceof TypeError, `expected TypeError, got ${err}`);
+    }
+
+    /* Closed socket setters fail cleanly instead of mutating closed GSocket */
+    await cli.close();
+    await peer.close();
+    await srv.close();
+    await dgA.close();
+    await dgB.close();
+    T.throws(() => cli.setKeepAlive(true), /closed/i);
+    T.throws(() => cli.setTimeout(100), /closed/i);
+    T.throws(() => dgA.setBroadcast(true), /closed/i);
+    T.throws(() => dgA.setMulticastTtl(2), /closed/i);
+    T.throws(() => dgA.setMulticastLoopback(false), /closed/i);
+  });
+
   try {
     await T.run('test_socket_stream');
   } finally {

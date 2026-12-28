@@ -8,7 +8,7 @@
 #ifndef __GUM_QUICK_GLIB_H__
 #define __GUM_QUICK_GLIB_H__
 
-#include "gumquickobject.h"
+#include "gumquickasync.h"
 
 G_BEGIN_DECLS
 
@@ -17,8 +17,6 @@ typedef struct _GumQuickGlib GumQuickGlib;
 struct _GumQuickGlib
 {
   GumQuickCore * core;
-
-  GumQuickObjectManager objects;
 
   JSClassID key_file_class;
   JSClassID text_encoder_class;

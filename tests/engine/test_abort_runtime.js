@@ -144,33 +144,37 @@
   T.test('Bounded microtask & nextTick drain yields to timers', async () => {
     /* Runaway queueMicrotask loop (>10000 ticks) must still let setTimeout(0) fire. */
     const microTicks = await new Promise(resolve => {
-      let stopped = false;
-      let ticks = 0;
-      setTimeout(() => { stopped = true; }, 0);
-      function spin() {
-        ticks++;
-        if (stopped)
-          resolve(ticks);
-        else
-          queueMicrotask(spin);
-      }
-      spin();
+      setTimeout(() => {
+        let stopped = false;
+        let ticks = 0;
+        setTimeout(() => { stopped = true; }, 0);
+        function spin() {
+          ticks++;
+          if (stopped)
+            resolve(ticks);
+          else
+            queueMicrotask(spin);
+        }
+        spin();
+      }, 0);
     });
     T.ok(microTicks >= 10000);
 
     /* Runaway Script.nextTick loop must also yield so timers can break it. */
     const nextTicks = await new Promise(resolve => {
-      let stopped = false;
-      let ticks = 0;
-      setTimeout(() => { stopped = true; }, 5);
-      function spin() {
-        ticks++;
-        if (stopped)
-          resolve(ticks);
-        else
-          Script.nextTick(spin);
-      }
-      spin();
+      setTimeout(() => {
+        let stopped = false;
+        let ticks = 0;
+        setTimeout(() => { stopped = true; }, 0);
+        function spin() {
+          ticks++;
+          if (stopped)
+            resolve(ticks);
+          else
+            Script.nextTick(spin);
+        }
+        spin();
+      }, 0);
     });
     T.ok(nextTicks >= 10000);
   });
@@ -287,6 +291,116 @@
       }, 0);
     });
     T.eq(ivCount, 2);
+  });
+
+  T.test('Direct C async API: no leaked internal wrappers, multi-GIO AbortSignal broadcast & timeout sugar cleanup', async () => {
+    /* Internal bootstrap hooks and legacy _xxx wrapper methods must not exist */
+    T.eq('_createCancellable' in globalThis, false);
+    T.eq('_registerAbortRuntime' in globalThis, false);
+    for (const [obj, banned] of [
+      [File, ['_readContents', '_replaceContents', '_openRead', '_openWrite']],
+      [KeyFile.prototype, ['_save']],
+      [Subprocess, ['_exec']],
+      [Subprocess.prototype, ['_wait']],
+      [IOStream.prototype, ['_close']],
+      [InputStream.prototype, ['_close', '_read', '_readAll']],
+      [OutputStream.prototype, ['_close', '_write', '_writeAll']],
+      [Socket, ['_listen', '_connect', '_bind', '_resolve', '_reverseResolve']],
+      [SocketListener.prototype, ['_close', '_accept']],
+      [SocketConnection.prototype, ['_setNoDelay']],
+      [DatagramSocket.prototype, ['_close', '_send', '_receive']],
+      [Os.Unix.Socket, ['_listen', '_connect', '_bind']],
+      [DBus, ['_get']],
+      [DBusConnection.prototype, ['_call', '_ownName']],
+    ]) {
+      for (const name of banned)
+        T.eq(name in obj, false, `legacy wrapper ${name} should be removed`);
+    }
+
+    /* One AbortController broadcasts cancellation across multiple concurrent GIO operations */
+    const ac = new AbortController();
+    const listener = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const dg = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
+    const pAccept = listener.accept({ signal: ac.signal });
+    const pRecv = dg.receive(64, { signal: ac.signal });
+    const pSleep = sleep(5000, { signal: ac.signal });
+    const pExec = Subprocess.exec(['sleep', '5'], { signal: ac.signal });
+    setTimeout(() => ac.abort('broadcast-stop'), 25);
+
+    const [e1, e2, e3, e4] = await Promise.all([
+      T.rejects(() => pAccept),
+      T.rejects(() => pRecv),
+      T.rejects(() => pSleep),
+      T.rejects(() => pExec),
+    ]);
+    T.eq(e1, 'broadcast-stop');
+    T.eq(e2, 'broadcast-stop');
+    T.eq(e3, 'broadcast-stop');
+    T.eq(e4, 'broadcast-stop');
+    await listener.close();
+    await dg.close();
+
+    /* Combined { signal, timeout }: whichever triggers first wins */
+    const acSlow = new AbortController();
+    const errTimeout = await T.rejects(() => sleep(5000, { signal: acSlow.signal, timeout: 25 }));
+    T.eq(errTimeout.name, 'TimeoutError');
+    T.eq(errTimeout.code, 'TIMEOUT_ERR');
+
+    const acFast = new AbortController();
+    setTimeout(() => acFast.abort('fast-abort'), 15);
+    const errAbort = await T.rejects(() => sleep(5000, { signal: acFast.signal, timeout: 5000 }));
+    T.eq(errAbort, 'fast-abort');
+
+    /* Fast completion with long { timeout: 60000 } disposes internal timer so VM exits immediately */
+    await sleep(5, { timeout: 60000 });
+    const tmpFile = Path.join(workDir, 'timeout_dispose.txt');
+    await File.replaceContents(tmpFile, 'ok', { timeout: 60000 });
+    T.eq(await File.readContents(tmpFile, { encoding: 'utf8', timeout: 60000 }), 'ok');
+
+    /* 2-phase AbortSignal.any: dependent is already marked aborted inside parent's abort listener */
+    const pAc = new AbortController();
+    const depSig = AbortSignal.any([pAc.signal]);
+    let seenDepAborted = false;
+    let seenDepReason = null;
+    pAc.signal.addEventListener('abort', () => {
+      seenDepAborted = depSig.aborted;
+      seenDepReason = depSig.reason;
+    });
+    pAc.abort('two-phase');
+    T.eq(seenDepAborted, true);
+    T.eq(seenDepReason, 'two-phase');
+
+    /* Same-iteration sleep(0) vs immediate AbortController.abort() must reject, never resolve */
+    const raceAc = new AbortController();
+    const raceP = sleep(0, raceAc.signal);
+    raceAc.abort('race-cancel');
+    T.eq(await T.rejects(() => raceP), 'race-cancel');
+
+    /* null options accepted & function options rejected with TypeError across async APIs */
+    await sleep(0, null);
+    await File.replaceContents(tmpFile, 'null-opt', null);
+    T.eq(new TextDecoder().decode(await File.readContents(tmpFile, null)), 'null-opt');
+    const kf = new KeyFile();
+    kf.setString('g', 'k', 'v');
+    const kfPath = Path.join(workDir, 'null_opt.ini');
+    await kf.save(kfPath, null);
+    const execNull = await Subprocess.exec(['true'], null);
+    T.eq(execNull.status, 0);
+    const spawned = Subprocess.spawn(['true']);
+    T.eq(await spawned.wait(null), 0);
+
+    const fn = () => {};
+    for (const run of [
+      () => sleep(10, fn),
+      () => File.readContents(tmpFile, fn),
+      () => File.replaceContents(tmpFile, 'x', fn),
+      () => kf.save(kfPath, fn),
+      () => Subprocess.exec(['true'], fn),
+      () => spawned.wait(fn),
+    ]) {
+      const err = await T.rejects(run);
+      T.ok(err instanceof TypeError, `expected TypeError, got ${err}`);
+    }
   });
 
   try {

@@ -24,6 +24,7 @@ G_BEGIN_DECLS
 
 typedef struct _GumQuickCore GumQuickCore;
 typedef struct _GumQuickScope GumQuickScope;
+typedef struct _GumQuickAsyncCancel GumQuickAsyncCancel;
 
 typedef struct _GumQuickScheduledCallback GumQuickScheduledCallback;
 typedef struct _GumQuickExceptionSink GumQuickExceptionSink;
@@ -66,6 +67,10 @@ struct _GumQuickCore
   GQueue deferred_tick_callbacks;
   GSource * pending_jobs_source;
 
+  GHashTable * resources;
+  GCancellable * cancellable;
+  gboolean flushing;
+
   GHashTable * subclasses;
 
   JSClassID cancellable_class;
@@ -73,17 +78,35 @@ struct _GumQuickCore
   JSClassID data_view_class;
   JSClassID shared_array_buffer_class;
 
+  JSValue abort_signal_ctor;
+  JSAtom abort_get_cancellable_atom;
+  JSAtom abort_dispose_atom;
+  JSValue abort_create_timeout_signal_fn;
+
 #define GUM_DECLARE_ATOM(id) \
     JSAtom G_PASTE (atom_for_, id)
 
+  GUM_DECLARE_ATOM (aborted);
   GUM_DECLARE_ATOM (autoClose);
   GUM_DECLARE_ATOM (ip);
   GUM_DECLARE_ATOM (length);
+  GUM_DECLARE_ATOM (partialData);
+  GUM_DECLARE_ATOM (partialSize);
   GUM_DECLARE_ATOM (path);
   GUM_DECLARE_ATOM (port);
   GUM_DECLARE_ATOM (prototype);
+  GUM_DECLARE_ATOM (reason);
+  GUM_DECLARE_ATOM (signal);
+  GUM_DECLARE_ATOM (timeout);
 
 #undef GUM_DECLARE_ATOM
+};
+
+struct _GumQuickAsyncCancel
+{
+  JSValue signal;
+  GCancellable * user_cancellable;
+  gboolean owns_signal;
 };
 
 struct _GumQuickScope
@@ -122,6 +145,26 @@ G_GNUC_INTERNAL gpointer _gum_quick_core_load_module_data (GumQuickCore * self,
 
 G_GNUC_INTERNAL gboolean _gum_quick_cancellable_unwrap (JSContext * ctx,
     JSValueConst val, GumQuickCore * core, GCancellable ** out_cancellable);
+
+G_GNUC_INTERNAL JSValue _gum_quick_promise_resolve (JSContext * ctx,
+    JSValue val);
+G_GNUC_INTERNAL JSValue _gum_quick_promise_reject_current_exception (
+    JSContext * ctx);
+G_GNUC_INTERNAL gboolean _gum_quick_cancel_options_parse (JSContext * ctx,
+    JSValueConst options_val, GumQuickCore * core,
+    GumQuickAsyncCancel * out_cancel);
+G_GNUC_INTERNAL gboolean _gum_quick_cancel_options_validate_sync (
+    JSContext * ctx, JSValueConst options_val, GumQuickCore * core,
+    JSValue * out_signal, JSValueConst * out_plain_opts);
+G_GNUC_INTERNAL JSValueConst _gum_quick_cancel_options_plain_object (
+    JSContext * ctx, JSValueConst options_val,
+    const GumQuickAsyncCancel * cancel);
+G_GNUC_INTERNAL void _gum_quick_cancel_options_clear (JSContext * ctx,
+    GumQuickCore * core, GumQuickAsyncCancel * cancel);
+G_GNUC_INTERNAL gboolean _gum_quick_signal_get_abort_reason (JSContext * ctx,
+    GumQuickCore * core, JSValueConst signal_val, JSValue * out_reason);
+G_GNUC_INTERNAL void _gum_quick_signal_dispose (JSContext * ctx,
+    GumQuickCore * core, JSValueConst signal_val);
 
 G_GNUC_INTERNAL void _gum_quick_scope_enter (GumQuickScope * self,
     GumQuickCore * core);

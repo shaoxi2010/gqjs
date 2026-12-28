@@ -20,7 +20,6 @@ _gum_quick_os_init (GumQuickOs * self,
   self->core = core;
   self->socket = socket;
   _gum_quick_core_store_module_data (core, "os", self);
-  _gum_quick_object_manager_init (&self->objects, self, core);
 
   os_obj = JS_NewObject (ctx);
 #ifdef G_OS_UNIX
@@ -36,14 +35,12 @@ void
 _gum_quick_os_flush (GumQuickOs * self)
 {
   _gum_quick_unix_signal_flush (self);
-  _gum_quick_object_manager_flush (&self->objects);
 }
 
 void
 _gum_quick_os_dispose (GumQuickOs * self)
 {
   _gum_quick_unix_signal_flush (self);
-  _gum_quick_object_manager_free (&self->objects);
   if (self->socket != NULL)
   {
     _gum_quick_socket_set_unix_ops (self->socket, NULL);

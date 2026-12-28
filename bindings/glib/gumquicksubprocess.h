@@ -8,7 +8,7 @@
 #ifndef __GUM_QUICK_SUBPROCESS_H__
 #define __GUM_QUICK_SUBPROCESS_H__
 
-#include "gumquickobject.h"
+#include "gumquickasync.h"
 
 G_BEGIN_DECLS
 
@@ -17,8 +17,6 @@ typedef struct _GumQuickSubprocess GumQuickSubprocess;
 struct _GumQuickSubprocess
 {
   GumQuickCore * core;
-
-  GumQuickObjectManager objects;
 
   JSClassID subprocess_class;
   JSAtom owner_atom;

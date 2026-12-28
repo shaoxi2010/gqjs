@@ -43,9 +43,9 @@ static JSValue gum_quick_sockaddr_to_js (JSContext * ctx,
 
 static const JSCFunctionListEntry gumjs_unix_socket_entries[] =
 {
-  JS_CFUNC_DEF ("_listen", 0, gumjs_unix_socket_listen),
-  JS_CFUNC_DEF ("_connect", 0, gumjs_unix_socket_connect),
-  JS_CFUNC_DEF ("_bind", 0, gumjs_unix_socket_bind),
+  JS_CFUNC_DEF ("listen", 0, gumjs_unix_socket_listen),
+  JS_CFUNC_DEF ("connect", 0, gumjs_unix_socket_connect),
+  JS_CFUNC_DEF ("bind", 0, gumjs_unix_socket_bind),
   JS_CFUNC_DEF ("type", 1, gumjs_unix_socket_get_type),
   JS_CFUNC_DEF ("localAddress", 1, gumjs_unix_socket_get_local_address),
   JS_CFUNC_DEF ("peerAddress", 1, gumjs_unix_socket_get_peer_address),
@@ -227,30 +227,73 @@ gum_quick_unix_parse_target (JSContext * ctx,
   return gum_quick_unix_address_new (ctx, path, unix_type, FALSE, NULL);
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_unix_socket_listen)
+static gboolean
+gum_quick_unix_socket_parse_type_opt (JSContext * ctx,
+                                      JSValueConst opts_val,
+                                      GUnixSocketAddressType * type)
+{
+  JSValue v;
+  gboolean ok;
+
+  *type = G_UNIX_SOCKET_ADDRESS_PATH;
+  if (JS_IsNull (opts_val) || JS_IsUndefined (opts_val))
+    return TRUE;
+
+  v = JS_GetPropertyStr (ctx, opts_val, "type");
+  if (JS_IsException (v))
+    return FALSE;
+  if (JS_IsUndefined (v))
+  {
+    JS_FreeValue (ctx, v);
+    return TRUE;
+  }
+  ok = gum_quick_unix_socket_address_type_get (ctx, v, type);
+  JS_FreeValue (ctx, v);
+  return ok;
+}
+
+GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_listen)
 {
   GumQuickSocket * parent = _gum_quick_socket_get_module (core);
-  GUnixSocketAddressType type;
-  JSValue type_val;
-  const gchar * path;
+  JSValue options_val = JS_UNDEFINED;
+  JSValue signal_val = JS_UNDEFINED;
+  JSValueConst plain_opts = JS_UNDEFINED;
+  GUnixSocketAddressType type = G_UNIX_SOCKET_ADDRESS_PATH;
+  gchar * path = NULL;
   const gchar * effective_path = NULL;
-  guint backlog;
-  JSValue tls_val = JS_NULL;
-  JSValue callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
+  guint backlog = GUM_SOCKET_DEFAULT_BACKLOG;
   GumQuickTlsConfig * tls_cfg = NULL;
   GSocketAddress * address = NULL;
+  JSValue reason = JS_UNDEFINED;
+  JSValue result;
 
-  if (!_gum_quick_args_parse (args, "V?s?uvF|V?", &type_val, &path, &backlog,
-      &tls_val, &callback, &cancel_val))
+  if (!_gum_quick_args_parse (args, "|v", &options_val))
     return JS_EXCEPTION;
-  if (!gum_quick_unix_socket_address_type_get (ctx, type_val, &type))
+  if (!JS_IsUndefined (options_val) &&
+      (JS_IsNull (options_val) || !JS_IsObject (options_val) ||
+          JS_IsFunction (ctx, options_val)))
+  {
+    JS_ThrowTypeError (ctx, "options must be an object");
     return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+  }
+
+  if (!_gum_quick_cancel_options_validate_sync (ctx, options_val, core,
+      &signal_val, &plain_opts))
     return JS_EXCEPTION;
-  if (!_gum_quick_tls_config_parse (ctx, tls_val, TRUE, &tls_cfg))
-    return JS_EXCEPTION;
+
+  if (!gum_quick_unix_socket_parse_type_opt (ctx, plain_opts, &type) ||
+      !_gum_quick_opt_string (ctx, plain_opts, "path", &path) ||
+      !_gum_quick_socket_opt_uint (ctx, plain_opts, "backlog", &backlog) ||
+      !_gum_quick_socket_parse_tls_opt (ctx, plain_opts, TRUE, &tls_cfg))
+    goto fail;
+
+  if (_gum_quick_signal_get_abort_reason (ctx, core, signal_val, &reason))
+  {
+    JS_Throw (ctx, reason);
+    goto fail;
+  }
+  if (JS_HasException (ctx))
+    goto fail;
 
   if (backlog > G_MAXINT)
   {
@@ -262,84 +305,123 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_socket_listen)
   if (address == NULL)
     goto fail;
 
-  _gum_quick_socket_schedule_listen (parent, address, 0, effective_path,
-      (gint) backlog, tls_cfg, callback, user_cancellable);
-  return JS_UNDEFINED;
+  JS_FreeValue (ctx, signal_val);
+  result = _gum_quick_socket_listen_perform (parent, address, 0, effective_path,
+      (gint) backlog, tls_cfg);
+  g_free (path);
+  return result;
 
 fail:
+  g_free (path);
   g_clear_object (&address);
   _gum_quick_tls_config_unref (tls_cfg);
+  JS_FreeValue (ctx, signal_val);
   return JS_EXCEPTION;
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_unix_socket_connect)
+GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_connect)
 {
   GumQuickSocket * parent = _gum_quick_socket_get_module (core);
-  GUnixSocketAddressType type;
-  JSValue type_val;
-  const gchar * path;
-  JSValue tls_val;
-  JSValue callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
+  JSValue options_val = JS_UNDEFINED;
+  JSValueConst plain_opts;
+  GumQuickAsyncCancel cancel = { JS_UNDEFINED, NULL, FALSE };
+  GUnixSocketAddressType type = G_UNIX_SOCKET_ADDRESS_PATH;
+  gchar * path = NULL;
   GumQuickTlsConfig * tls_cfg = NULL;
   GSocketAddress * address = NULL;
+  JSValue promise;
 
-  if (!_gum_quick_args_parse (args, "V?s?vF|V?", &type_val, &path, &tls_val,
-      &callback, &cancel_val))
+  if (!_gum_quick_args_parse (args, "|v", &options_val))
     return JS_EXCEPTION;
-  if (!gum_quick_unix_socket_address_type_get (ctx, type_val, &type))
+  if (!JS_IsUndefined (options_val) &&
+      (JS_IsNull (options_val) || !JS_IsObject (options_val) ||
+          JS_IsFunction (ctx, options_val)))
+  {
+    JS_ThrowTypeError (ctx, "options must be an object");
     return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
+  }
+
+  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
     return JS_EXCEPTION;
-  if (!_gum_quick_tls_config_parse (ctx, tls_val, FALSE, &tls_cfg))
-    return JS_EXCEPTION;
+
+  plain_opts = _gum_quick_cancel_options_plain_object (ctx, options_val,
+      &cancel);
+  if (!gum_quick_unix_socket_parse_type_opt (ctx, plain_opts, &type) ||
+      !_gum_quick_opt_string (ctx, plain_opts, "path", &path) ||
+      !_gum_quick_socket_parse_tls_opt (ctx, plain_opts, FALSE, &tls_cfg))
+    goto fail;
 
   address = gum_quick_unix_address_new (ctx, path, type, FALSE, NULL);
   if (address == NULL)
     goto fail;
 
-  _gum_quick_socket_schedule_connect (parent, G_SOCKET_FAMILY_UNIX, NULL, 0,
-      G_SOCKET_CONNECTABLE (address), FALSE, tls_cfg, callback,
-      user_cancellable);
-  return JS_UNDEFINED;
+  g_free (path);
+  promise = _gum_quick_socket_connect_start (parent, G_SOCKET_FAMILY_UNIX,
+      NULL, 0, G_SOCKET_CONNECTABLE (address), FALSE, tls_cfg, &cancel);
+  return promise;
 
 fail:
+  g_free (path);
   g_clear_object (&address);
   _gum_quick_tls_config_unref (tls_cfg);
+  _gum_quick_cancel_options_clear (ctx, core, &cancel);
   return JS_EXCEPTION;
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_unix_socket_bind)
+GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_bind)
 {
   GumQuickSocket * parent = _gum_quick_socket_get_module (core);
-  JSValue type_val;
-  GUnixSocketAddressType unix_type;
-  const gchar * path;
-  gboolean reuse_address;
-  JSValue callback;
-  JSValue cancel_val = JS_NULL;
-  GCancellable * user_cancellable = NULL;
+  JSValue options_val = JS_UNDEFINED;
+  JSValue signal_val = JS_UNDEFINED;
+  JSValueConst plain_opts = JS_UNDEFINED;
+  GUnixSocketAddressType unix_type = G_UNIX_SOCKET_ADDRESS_PATH;
+  gchar * path = NULL;
+  gboolean reuse_address = TRUE;
   GSocketAddress * address = NULL;
+  JSValue reason = JS_UNDEFINED;
 
-  if (!_gum_quick_args_parse (args, "V?s?tF|V?", &type_val, &path,
-      &reuse_address, &callback, &cancel_val))
+  if (!_gum_quick_args_parse (args, "|v", &options_val))
     return JS_EXCEPTION;
-  if (!gum_quick_unix_socket_address_type_get (ctx, type_val, &unix_type))
-    return JS_EXCEPTION;
-  if (!_gum_quick_cancellable_unwrap (ctx, cancel_val, core, &user_cancellable))
-    return JS_EXCEPTION;
-
-  address = gum_quick_unix_address_new (ctx, path, unix_type, TRUE, NULL);
-  if (address == NULL)
+  if (!JS_IsUndefined (options_val) &&
+      (JS_IsNull (options_val) || !JS_IsObject (options_val) ||
+          JS_IsFunction (ctx, options_val)))
   {
-    g_clear_object (&user_cancellable);
+    JS_ThrowTypeError (ctx, "options must be an object");
     return JS_EXCEPTION;
   }
 
-  _gum_quick_datagram_schedule_bind (parent, G_SOCKET_FAMILY_UNIX, address,
-      reuse_address, FALSE, FALSE, 1, callback, user_cancellable);
-  return JS_UNDEFINED;
+  if (!_gum_quick_cancel_options_validate_sync (ctx, options_val, core,
+      &signal_val, &plain_opts))
+    return JS_EXCEPTION;
+
+  if (!gum_quick_unix_socket_parse_type_opt (ctx, plain_opts, &unix_type) ||
+      !_gum_quick_opt_string (ctx, plain_opts, "path", &path) ||
+      !_gum_quick_opt_bool (ctx, plain_opts, "reuseAddress", &reuse_address))
+    goto fail;
+
+  if (_gum_quick_signal_get_abort_reason (ctx, core, signal_val, &reason))
+  {
+    JS_Throw (ctx, reason);
+    goto fail;
+  }
+  if (JS_HasException (ctx))
+    goto fail;
+
+  address = gum_quick_unix_address_new (ctx, path, unix_type, TRUE, NULL);
+  if (address == NULL)
+    goto fail;
+
+  g_free (path);
+  JS_FreeValue (ctx, signal_val);
+
+  return _gum_quick_datagram_bind_perform (parent, G_SOCKET_FAMILY_UNIX,
+      address, reuse_address, FALSE, FALSE, 1);
+
+fail:
+  g_free (path);
+  g_clear_object (&address);
+  JS_FreeValue (ctx, signal_val);
+  return JS_EXCEPTION;
 }
 
 /* ── Unix FD socket introspection (type / localAddress / peerAddress) ────── */

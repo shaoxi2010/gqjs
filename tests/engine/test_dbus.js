@@ -436,11 +436,27 @@
       T.eq(e5.dbusName, 'org.gumqjs.Error.Marshal');
       await T.rejects(() => proxy.get('BadMaybeProp'), /unsupported by the D-Bus wire protocol/);
 
-      /* Regression: DBusProxy constructor validation, AbortSignal defaultOptions & async rejection */
+      /* Regression: DBusProxy constructor validation, omitted/null defaultOptions, AbortSignal & async rejection */
       T.throws(() => new DBusProxy(conn, '', errPath, errIface));
+      const defaultProxy = new DBusProxy(conn, errBus, errPath, errIface);
+      try {
+        T.eq(await defaultProxy.get('Level'), 15);
+      } finally {
+        defaultProxy.dispose();
+      }
       const abortedProxy = new DBusProxy(conn, errBus, errPath, errIface, AbortSignal.abort('proxy-aborted'));
       const abortReason = await T.rejects(() => abortedProxy.get('Level'));
       T.eq(abortReason, 'proxy-aborted');
+
+      /* null options accepted & function options rejected with TypeError on DBus async APIs */
+      T.eq(await DBus.session(null), conn);
+      const nullOptBus = `org.gumqjs.NullOpt${Process.getPid()}`;
+      const nullOptId = await conn.ownName(nullOptBus, null);
+      T.eq(conn.unownName(nullOptId), true);
+      const fn = () => {};
+      T.ok((await T.rejects(() => DBus.session(fn))) instanceof TypeError);
+      T.ok((await T.rejects(() => conn.call(errBus, errPath, errIface, 'SyncCustom', null, null, fn))) instanceof TypeError);
+      T.ok((await T.rejects(() => conn.ownName(nullOptBus, fn))) instanceof TypeError);
 
       const badSetP = proxy.set('Level', -1, 'u');
       T.ok(badSetP instanceof Promise, 'proxy.set invalid Variant should reject asynchronously');

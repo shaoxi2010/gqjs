@@ -8,7 +8,7 @@
 #ifndef __GUM_QUICK_OS_H__
 #define __GUM_QUICK_OS_H__
 
-#include "gumquickobject.h"
+#include "gumquickasync.h"
 #include "gumquicksocket.h"
 #include "gumquickstream.h"
 
@@ -24,7 +24,6 @@ struct _GumQuickOs
   GumQuickCore * core;
   GumQuickSocket * socket;
 
-  GumQuickObjectManager objects;
   JSClassID unix_input_stream_class;
   JSClassID unix_output_stream_class;
 

@@ -12,6 +12,7 @@
 
 #include "gumquickcore.h"
 
+#include "gumquickasync.h"
 #include "gumquickmacros.h"
 #include "gumquickvariant.h"
 #include "gumquickvm-priv.h"
@@ -82,7 +83,9 @@ GUMJS_DECLARE_FUNCTION (gumjs_set_timeout)
 GUMJS_DECLARE_FUNCTION (gumjs_set_interval)
 GUMJS_DECLARE_FUNCTION (gumjs_clear_timer)
 GUMJS_DECLARE_FUNCTION (gumjs_set_timer_keep_alive)
+GUMJS_DECLARE_FUNCTION (gumjs_sleep)
 GUMJS_DECLARE_FUNCTION (gumjs_create_cancellable)
+GUMJS_DECLARE_FUNCTION (gumjs_register_abort_runtime)
 GUMJS_DECLARE_FINALIZER (gumjs_cancellable_finalize)
 GUMJS_DECLARE_FUNCTION (gumjs_cancellable_cancel)
 GUMJS_DECLARE_GETTER (gumjs_cancellable_get_is_cancelled)
@@ -128,7 +131,9 @@ static const JSCFunctionListEntry gumjs_root_entries[] =
   JS_CFUNC_DEF ("clearTimeout", 1, gumjs_clear_timer),
   JS_CFUNC_DEF ("clearInterval", 1, gumjs_clear_timer),
   JS_CFUNC_DEF ("_setTimerKeepAlive", 2, gumjs_set_timer_keep_alive),
+  JS_CFUNC_DEF ("sleep", 1, gumjs_sleep),
   JS_CFUNC_DEF ("_createCancellable", 0, gumjs_create_cancellable),
+  JS_CFUNC_DEF ("_registerAbortRuntime", 4, gumjs_register_abort_runtime),
   JS_CFUNC_DEF ("gc", 0, gumjs_gc),
   JS_CFUNC_DEF ("_emitLog", 2, gumjs_emit_log),
   JS_CFUNC_DEF ("_emitError", 5, gumjs_emit_error),
@@ -211,6 +216,8 @@ _gum_quick_core_init (GumQuickCore * self,
   g_queue_init (&self->deferred_tick_callbacks);
   self->pending_jobs_source = NULL;
 
+  _gum_quick_resources_init (self);
+
   self->subclasses = g_hash_table_new (NULL, NULL);
 
   JS_SetPropertyFunctionList (ctx, ns, gumjs_root_entries,
@@ -225,6 +232,10 @@ _gum_quick_core_init (GumQuickCore * self,
 
   self->data_view_class = 0;
   self->shared_array_buffer_class = 0;
+  self->abort_signal_ctor = JS_UNDEFINED;
+  self->abort_get_cancellable_atom = JS_ATOM_NULL;
+  self->abort_dispose_atom = JS_ATOM_NULL;
+  self->abort_create_timeout_signal_fn = JS_UNDEFINED;
   {
     JSValue ab = JS_NewArrayBufferCopy (ctx, NULL, 0);
     if (!JS_IsException (ab))
@@ -293,6 +304,8 @@ _gum_quick_core_flush (GumQuickCore * self,
   self->flush_data = flush_data;
   self->flush_data_destroy = flush_data_destroy;
   self->user_pin_count = 0;
+
+  _gum_quick_resources_flush (self);
 
   gum_quick_core_clear_deferred_jobs (self);
 
@@ -386,12 +399,31 @@ _gum_quick_core_dispose (GumQuickCore * self)
   g_clear_pointer (&self->unhandled_exception_sink,
       gum_quick_exception_sink_free);
 
+  JS_FreeValue (ctx, self->abort_signal_ctor);
+  self->abort_signal_ctor = JS_UNDEFINED;
+  if (self->abort_get_cancellable_atom != JS_ATOM_NULL)
+  {
+    JS_FreeAtom (ctx, self->abort_get_cancellable_atom);
+    self->abort_get_cancellable_atom = JS_ATOM_NULL;
+  }
+  if (self->abort_dispose_atom != JS_ATOM_NULL)
+  {
+    JS_FreeAtom (ctx, self->abort_dispose_atom);
+    self->abort_dispose_atom = JS_ATOM_NULL;
+  }
+  JS_FreeValue (ctx, self->abort_create_timeout_signal_fn);
+  self->abort_create_timeout_signal_fn = JS_UNDEFINED;
+
+  _gum_quick_resources_dispose (self);
+
   gum_quick_core_teardown_atoms (self);
 }
 
 void
 _gum_quick_core_finalize (GumQuickCore * self)
 {
+  _gum_quick_resources_finalize (self);
+
   g_hash_table_unref (self->subclasses);
   self->subclasses = NULL;
 
@@ -461,6 +493,9 @@ _gum_quick_scope_enter (GumQuickScope * self,
   {
     g_assert (core->current_scope == NULL);
     core->current_scope = self;
+
+    if (core->js_context != NULL)
+      g_main_context_push_thread_default (core->js_context);
 
     JS_UpdateStackTop (core->rt);
 
@@ -829,6 +864,9 @@ _gum_quick_scope_leave (GumQuickScope * self)
     _gum_quick_scope_perform_pending_io (self);
     _gum_quick_vm_on_scope_left (core->vm);
 
+    if (core->js_context != NULL)
+      g_main_context_pop_thread_default (core->js_context);
+
     core->current_scope = NULL;
   }
   else if (core->current_scope != NULL && core->current_scope != self)
@@ -1133,6 +1171,566 @@ GUMJS_DEFINE_FUNCTION (gumjs_create_cancellable)
   return wrapper;
 }
 
+typedef struct _GumQuickSleepData GumQuickSleepData;
+
+struct _GumQuickSleepData
+{
+  GSource * timer_source;
+  GSource * cancel_source;
+};
+
+static void
+gum_quick_sleep_data_free (gpointer ptr)
+{
+  GumQuickSleepData * data = ptr;
+
+  if (data->timer_source != NULL)
+  {
+    g_source_destroy (data->timer_source);
+    g_source_unref (data->timer_source);
+  }
+  if (data->cancel_source != NULL)
+  {
+    g_source_destroy (data->cancel_source);
+    g_source_unref (data->cancel_source);
+  }
+  g_slice_free (GumQuickSleepData, data);
+}
+
+static gboolean
+gum_quick_sleep_on_cancel (GCancellable * cancellable,
+                           gpointer user_data)
+{
+  GumQuickAsyncTask * task = user_data;
+  GError * error = NULL;
+
+  (void) cancellable;
+  g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+      "sleep cancelled");
+  _gum_quick_async_task_reject_error (task, &error);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+gum_quick_sleep_on_timeout (gpointer user_data)
+{
+  GumQuickAsyncTask * task = user_data;
+
+  if (g_cancellable_is_cancelled (task->cancel.cancellable))
+    return gum_quick_sleep_on_cancel (task->cancel.cancellable, task);
+
+  _gum_quick_async_task_resolve (task, JS_UNDEFINED);
+  return G_SOURCE_REMOVE;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_sleep)
+{
+  double ms = 0.0;
+  JSValue options_val = JS_UNDEFINED;
+  GumQuickAsyncCancel cancel;
+  GumQuickAsyncTask * task;
+  GumQuickSleepData * data;
+  JSValue promise;
+  guint delay;
+
+  if (args->count == 0)
+  {
+    JS_ThrowRangeError (ctx,
+        "sleep duration must be a non-negative finite number");
+    return JS_EXCEPTION;
+  }
+
+  if (JS_ToFloat64 (ctx, &ms, args->elements[0]) != 0)
+    return JS_EXCEPTION;
+
+  if (!isfinite (ms) || ms < 0.0)
+  {
+    JS_ThrowRangeError (ctx,
+        "sleep duration must be a non-negative finite number");
+    return JS_EXCEPTION;
+  }
+
+  if (args->count > 1)
+    options_val = args->elements[1];
+
+  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
+    return _gum_quick_promise_reject_current_exception (ctx);
+
+  task = _gum_quick_async_task_new (core, &cancel, &promise);
+  if (task == NULL)
+    return _gum_quick_promise_reject_current_exception (ctx);
+
+  delay = (ms >= (double) G_MAXINT32) ? (guint) G_MAXINT32 : (guint) trunc (ms);
+
+  data = g_slice_new0 (GumQuickSleepData);
+  data->timer_source = (delay == 0)
+      ? g_idle_source_new ()
+      : g_timeout_source_new (delay);
+  g_source_set_callback (data->timer_source, gum_quick_sleep_on_timeout,
+      task, NULL);
+
+  data->cancel_source = g_cancellable_source_new (task->cancel.cancellable);
+  g_source_set_callback (data->cancel_source,
+      G_SOURCE_FUNC (gum_quick_sleep_on_cancel), task, NULL);
+
+  _gum_quick_async_task_set_data (task, data, gum_quick_sleep_data_free);
+
+  g_source_attach (data->timer_source, core->js_context);
+  g_source_attach (data->cancel_source, core->js_context);
+
+  return promise;
+}
+
+static void
+gum_quick_delete_global_str (JSContext * ctx,
+                             JSValueConst global_obj,
+                             const char * name)
+{
+  JSAtom atom = JS_NewAtom (ctx, name);
+  if (atom != JS_ATOM_NULL)
+  {
+    JS_DeleteProperty (ctx, global_obj, atom, 0);
+    JS_FreeAtom (ctx, atom);
+  }
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_register_abort_runtime)
+{
+  JSAtom get_cancellable_atom, dispose_atom;
+  JSValue global_obj;
+
+  /* One-shot registration called once from built-in abort.js during boot. */
+  if (!JS_IsUndefined (core->abort_signal_ctor) || args->count < 4)
+    return JS_UNDEFINED;
+
+  get_cancellable_atom = JS_ValueToAtom (ctx, args->elements[1]);
+  if (get_cancellable_atom == JS_ATOM_NULL)
+    return JS_EXCEPTION;
+  dispose_atom = JS_ValueToAtom (ctx, args->elements[2]);
+  if (dispose_atom == JS_ATOM_NULL)
+  {
+    JS_FreeAtom (ctx, get_cancellable_atom);
+    return JS_EXCEPTION;
+  }
+
+  core->abort_signal_ctor = JS_DupValue (ctx, args->elements[0]);
+  core->abort_get_cancellable_atom = get_cancellable_atom;
+  core->abort_dispose_atom = dispose_atom;
+  core->abort_create_timeout_signal_fn = JS_DupValue (ctx, args->elements[3]);
+
+  global_obj = JS_GetGlobalObject (ctx);
+  gum_quick_delete_global_str (ctx, global_obj, "_registerAbortRuntime");
+  gum_quick_delete_global_str (ctx, global_obj, "_createCancellable");
+  JS_FreeValue (ctx, global_obj);
+
+  return JS_UNDEFINED;
+}
+
+JSValue
+_gum_quick_promise_resolve (JSContext * ctx,
+                            JSValue val)
+{
+  JSValue funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
+  JSValue promise, res;
+
+  promise = JS_NewPromiseCapability (ctx, funcs);
+  if (JS_IsException (promise))
+  {
+    JS_FreeValue (ctx, val);
+    return JS_EXCEPTION;
+  }
+
+  res = JS_Call (ctx, funcs[0], JS_UNDEFINED, 1, &val);
+  JS_FreeValue (ctx, funcs[0]);
+  JS_FreeValue (ctx, funcs[1]);
+  JS_FreeValue (ctx, val);
+  if (JS_IsException (res))
+  {
+    JS_FreeValue (ctx, promise);
+    return JS_EXCEPTION;
+  }
+  JS_FreeValue (ctx, res);
+  return promise;
+}
+
+JSValue
+_gum_quick_promise_reject_current_exception (JSContext * ctx)
+{
+  JSValue exc = JS_GetException (ctx);
+  JSValue funcs[2];
+  JSValue promise, res;
+
+  if (JS_IsUninitialized (exc))
+    exc = JS_UNDEFINED;
+
+  /* Never swallow uncatchable VM termination (e.g. Process.exit()). */
+  if (JS_IsUncatchableError (ctx, exc))
+    return JS_Throw (ctx, exc);
+
+  promise = JS_NewPromiseCapability (ctx, funcs);
+  if (JS_IsException (promise))
+  {
+    JS_FreeValue (ctx, exc);
+    return JS_EXCEPTION;
+  }
+
+  res = JS_Call (ctx, funcs[1], JS_UNDEFINED, 1, &exc);
+  JS_FreeValue (ctx, funcs[0]);
+  JS_FreeValue (ctx, funcs[1]);
+  JS_FreeValue (ctx, exc);
+  if (JS_IsException (res))
+  {
+    JS_FreeValue (ctx, promise);
+    return JS_EXCEPTION;
+  }
+  JS_FreeValue (ctx, res);
+  return promise;
+}
+
+void
+_gum_quick_signal_dispose (JSContext * ctx,
+                           GumQuickCore * core,
+                           JSValueConst signal_val)
+{
+  JSValue dispose_fn, res;
+
+  if (JS_IsUndefined (signal_val) || JS_IsNull (signal_val) ||
+      core->abort_dispose_atom == JS_ATOM_NULL)
+    return;
+
+  dispose_fn = JS_GetProperty (ctx, signal_val, core->abort_dispose_atom);
+  if (JS_IsException (dispose_fn))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return;
+  }
+
+  if (JS_IsFunction (ctx, dispose_fn))
+  {
+    res = JS_Call (ctx, dispose_fn, signal_val, 0, NULL);
+    if (JS_IsException (res))
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    else
+      JS_FreeValue (ctx, res);
+  }
+  JS_FreeValue (ctx, dispose_fn);
+}
+
+void
+_gum_quick_cancel_options_clear (JSContext * ctx,
+                                 GumQuickCore * core,
+                                 GumQuickAsyncCancel * cancel)
+{
+  if (cancel == NULL)
+    return;
+
+  if (cancel->owns_signal && !JS_IsUndefined (cancel->signal) &&
+      ctx != NULL && core != NULL)
+    _gum_quick_signal_dispose (ctx, core, cancel->signal);
+
+  JS_FreeValue (ctx, cancel->signal);
+  cancel->signal = JS_UNDEFINED;
+  g_clear_object (&cancel->user_cancellable);
+  cancel->owns_signal = FALSE;
+}
+
+gboolean
+_gum_quick_signal_get_abort_reason (JSContext * ctx,
+                                    GumQuickCore * core,
+                                    JSValueConst signal_val,
+                                    JSValue * out_reason)
+{
+  JSValue aborted_val, reason;
+  int is_aborted;
+
+  if (JS_IsUndefined (signal_val) || JS_IsNull (signal_val))
+    return FALSE;
+
+  aborted_val = JS_GetProperty (ctx, signal_val,
+      GUM_QUICK_CORE_ATOM (core, aborted));
+  if (JS_IsException (aborted_val))
+  {
+    JSValue exc = JS_GetException (ctx);
+    if (JS_IsUncatchableError (ctx, exc))
+      JS_Throw (ctx, exc);
+    else
+      JS_FreeValue (ctx, exc);
+    return FALSE;
+  }
+  is_aborted = JS_ToBool (ctx, aborted_val);
+  JS_FreeValue (ctx, aborted_val);
+  if (is_aborted <= 0)
+    return FALSE;
+
+  reason = JS_GetProperty (ctx, signal_val, GUM_QUICK_CORE_ATOM (core, reason));
+  if (JS_IsException (reason))
+  {
+    reason = JS_GetException (ctx);
+    if (JS_IsUninitialized (reason))
+      reason = JS_UNDEFINED;
+  }
+
+  *out_reason = reason;
+  return TRUE;
+}
+
+static gboolean
+gum_quick_cancel_options_extract (JSContext * ctx,
+                                  JSValueConst options_val,
+                                  GumQuickCore * core,
+                                  JSValue * out_signal,
+                                  gboolean * out_has_timeout,
+                                  double * out_timeout_ms,
+                                  JSValueConst * out_plain_opts)
+{
+  JSValue signal_val = JS_UNDEFINED;
+  gboolean has_timeout = FALSE;
+  double timeout_ms = 0.0;
+  JSValueConst plain_opts = JS_UNDEFINED;
+  int is_sig = 0;
+
+  *out_signal = JS_UNDEFINED;
+  *out_has_timeout = FALSE;
+  *out_timeout_ms = 0.0;
+  if (out_plain_opts != NULL)
+    *out_plain_opts = JS_UNDEFINED;
+
+  if (JS_IsUndefined (options_val) || JS_IsNull (options_val))
+    return TRUE;
+
+  if (!JS_IsUndefined (core->abort_signal_ctor))
+  {
+    is_sig = JS_IsInstanceOf (ctx, options_val, core->abort_signal_ctor);
+    if (is_sig < 0)
+      return FALSE;
+  }
+
+  if (is_sig > 0)
+  {
+    signal_val = JS_DupValue (ctx, options_val);
+  }
+  else if (!JS_IsObject (options_val) || JS_IsFunction (ctx, options_val))
+  {
+    JS_ThrowTypeError (ctx, "options must be an object or AbortSignal");
+    return FALSE;
+  }
+  else
+  {
+    JSValue raw_sig, raw_timeout;
+
+    plain_opts = options_val;
+
+    raw_sig = JS_GetProperty (ctx, options_val,
+        GUM_QUICK_CORE_ATOM (core, signal));
+    if (JS_IsException (raw_sig))
+      return FALSE;
+
+    if (!JS_IsUndefined (raw_sig) && !JS_IsNull (raw_sig))
+    {
+      int ok = !JS_IsUndefined (core->abort_signal_ctor)
+          ? JS_IsInstanceOf (ctx, raw_sig, core->abort_signal_ctor)
+          : 0;
+      if (ok <= 0)
+      {
+        JS_FreeValue (ctx, raw_sig);
+        if (ok == 0)
+          JS_ThrowTypeError (ctx, "options.signal must be an AbortSignal");
+        return FALSE;
+      }
+      signal_val = raw_sig;
+    }
+    else
+    {
+      JS_FreeValue (ctx, raw_sig);
+    }
+
+    raw_timeout = JS_GetProperty (ctx, options_val,
+        GUM_QUICK_CORE_ATOM (core, timeout));
+    if (JS_IsException (raw_timeout))
+    {
+      JS_FreeValue (ctx, signal_val);
+      return FALSE;
+    }
+
+    if (!JS_IsUndefined (raw_timeout) && !JS_IsNull (raw_timeout))
+    {
+      if (JS_ToFloat64 (ctx, &timeout_ms, raw_timeout) != 0)
+      {
+        JS_FreeValue (ctx, raw_timeout);
+        JS_FreeValue (ctx, signal_val);
+        return FALSE;
+      }
+      JS_FreeValue (ctx, raw_timeout);
+
+      if (!isfinite (timeout_ms) || timeout_ms < 0.0)
+      {
+        JS_FreeValue (ctx, signal_val);
+        JS_ThrowRangeError (ctx,
+            "options.timeout must be a non-negative finite number");
+        return FALSE;
+      }
+      has_timeout = TRUE;
+    }
+    else
+    {
+      JS_FreeValue (ctx, raw_timeout);
+    }
+  }
+
+  /* Short-circuit already-aborted user signal before allocating timeout sugar. */
+  if (!JS_IsUndefined (signal_val))
+  {
+    JSValue reason = JS_UNDEFINED;
+    if (_gum_quick_signal_get_abort_reason (ctx, core, signal_val, &reason))
+    {
+      JS_FreeValue (ctx, signal_val);
+      JS_Throw (ctx, reason);
+      return FALSE;
+    }
+    if (JS_HasException (ctx))
+    {
+      JS_FreeValue (ctx, signal_val);
+      return FALSE;
+    }
+  }
+
+  *out_signal = signal_val;
+  *out_has_timeout = has_timeout;
+  *out_timeout_ms = timeout_ms;
+  if (out_plain_opts != NULL)
+    *out_plain_opts = plain_opts;
+  return TRUE;
+}
+
+gboolean
+_gum_quick_cancel_options_validate_sync (JSContext * ctx,
+                                         JSValueConst options_val,
+                                         GumQuickCore * core,
+                                         JSValue * out_signal,
+                                         JSValueConst * out_plain_opts)
+{
+  JSValue signal_val = JS_UNDEFINED;
+  gboolean has_timeout = FALSE;
+  double timeout_ms = 0.0;
+
+  if (out_signal != NULL)
+    *out_signal = JS_UNDEFINED;
+  if (out_plain_opts != NULL)
+    *out_plain_opts = JS_UNDEFINED;
+
+  if (!gum_quick_cancel_options_extract (ctx, options_val, core,
+      &signal_val, &has_timeout, &timeout_ms, out_plain_opts))
+    return FALSE;
+
+  if (out_signal != NULL)
+    *out_signal = signal_val;
+  else
+    JS_FreeValue (ctx, signal_val);
+  return TRUE;
+}
+
+JSValueConst
+_gum_quick_cancel_options_plain_object (JSContext * ctx,
+                                        JSValueConst options_val,
+                                        const GumQuickAsyncCancel * cancel)
+{
+  if (!JS_IsObject (options_val) || JS_IsFunction (ctx, options_val))
+    return JS_UNDEFINED;
+  if (cancel != NULL && !JS_IsUndefined (cancel->signal) &&
+      JS_IsSameValue (ctx, options_val, cancel->signal))
+    return JS_UNDEFINED;
+  return options_val;
+}
+
+gboolean
+_gum_quick_cancel_options_parse (JSContext * ctx,
+                                 JSValueConst options_val,
+                                 GumQuickCore * core,
+                                 GumQuickAsyncCancel * out_cancel)
+{
+  JSValue signal_val = JS_UNDEFINED;
+  gboolean owns_signal = FALSE;
+  gboolean has_timeout = FALSE;
+  double timeout_ms = 0.0;
+
+  out_cancel->signal = JS_UNDEFINED;
+  out_cancel->user_cancellable = NULL;
+  out_cancel->owns_signal = FALSE;
+
+  if (!gum_quick_cancel_options_extract (ctx, options_val, core,
+      &signal_val, &has_timeout, &timeout_ms, NULL))
+    return FALSE;
+
+  /* Synthesize a disposable internal AbortSignal for { timeout } sugar. */
+  if (has_timeout)
+  {
+    JSValue argv[2];
+    JSValue merged;
+
+    if (!JS_IsFunction (ctx, core->abort_create_timeout_signal_fn))
+    {
+      JS_FreeValue (ctx, signal_val);
+      _gum_quick_throw_literal (ctx, "AbortSignal runtime not initialized");
+      return FALSE;
+    }
+
+    argv[0] = JS_NewFloat64 (ctx, timeout_ms);
+    argv[1] = signal_val;
+    merged = JS_Call (ctx, core->abort_create_timeout_signal_fn, JS_UNDEFINED,
+        2, argv);
+    JS_FreeValue (ctx, argv[0]);
+    JS_FreeValue (ctx, signal_val);
+    if (JS_IsException (merged))
+      return FALSE;
+
+    signal_val = merged;
+    owns_signal = TRUE;
+  }
+
+  if (!JS_IsUndefined (signal_val))
+  {
+    JSValue getter, cwrap;
+    GCancellable * c = NULL;
+
+    getter = JS_GetProperty (ctx, signal_val, core->abort_get_cancellable_atom);
+    if (JS_IsException (getter))
+    {
+      if (owns_signal)
+        _gum_quick_signal_dispose (ctx, core, signal_val);
+      JS_FreeValue (ctx, signal_val);
+      return FALSE;
+    }
+
+    cwrap = JS_Call (ctx, getter, signal_val, 0, NULL);
+    JS_FreeValue (ctx, getter);
+    if (JS_IsException (cwrap))
+    {
+      if (owns_signal)
+        _gum_quick_signal_dispose (ctx, core, signal_val);
+      JS_FreeValue (ctx, signal_val);
+      return FALSE;
+    }
+
+    if (!_gum_quick_cancellable_unwrap (ctx, cwrap, core, &c) || c == NULL)
+    {
+      JS_FreeValue (ctx, cwrap);
+      if (owns_signal)
+        _gum_quick_signal_dispose (ctx, core, signal_val);
+      JS_FreeValue (ctx, signal_val);
+      if (!JS_HasException (ctx))
+        _gum_quick_throw_literal (ctx, "failed to bind AbortSignal cancellable");
+      return FALSE;
+    }
+
+    out_cancel->user_cancellable = g_object_ref (c);
+    out_cancel->signal = signal_val;
+    out_cancel->owns_signal = owns_signal;
+    JS_FreeValue (ctx, cwrap);
+  }
+
+  return TRUE;
+}
+
 GUMJS_DEFINE_FINALIZER (gumjs_cancellable_finalize)
 {
   GCancellable * c = JS_GetOpaque (val, core->cancellable_class);
@@ -1270,6 +1868,9 @@ gum_quick_core_schedule_callback (GumQuickCore * self,
     if (!_gum_quick_args_parse (args, "F|Zt", &func, &delay, &keep_alive))
       return JS_EXCEPTION;
   }
+
+  if (self->flushing)
+    return JS_NewUint32 (self->ctx, 0);
 
   do
   {
@@ -1424,12 +2025,18 @@ gum_quick_core_setup_atoms (GumQuickCore * self)
 #define GUM_SETUP_ATOM_NAMED(id, name) \
     GUM_QUICK_CORE_ATOM (self, id) = JS_NewAtom (ctx, name)
 
+  GUM_SETUP_ATOM (aborted);
   GUM_SETUP_ATOM (autoClose);
   GUM_SETUP_ATOM (ip);
   GUM_SETUP_ATOM (length);
+  GUM_SETUP_ATOM (partialData);
+  GUM_SETUP_ATOM (partialSize);
   GUM_SETUP_ATOM (path);
   GUM_SETUP_ATOM (port);
   GUM_SETUP_ATOM (prototype);
+  GUM_SETUP_ATOM (reason);
+  GUM_SETUP_ATOM (signal);
+  GUM_SETUP_ATOM (timeout);
 
 #undef GUM_SETUP_ATOM_NAMED
 #undef GUM_SETUP_ATOM
@@ -1444,12 +2051,18 @@ gum_quick_core_teardown_atoms (GumQuickCore * self)
     JS_FreeAtom (ctx, GUM_QUICK_CORE_ATOM (self, id)); \
     GUM_QUICK_CORE_ATOM (self, id) = JS_ATOM_NULL
 
+  GUM_TEARDOWN_ATOM (aborted);
   GUM_TEARDOWN_ATOM (autoClose);
   GUM_TEARDOWN_ATOM (ip);
   GUM_TEARDOWN_ATOM (length);
+  GUM_TEARDOWN_ATOM (partialData);
+  GUM_TEARDOWN_ATOM (partialSize);
   GUM_TEARDOWN_ATOM (path);
   GUM_TEARDOWN_ATOM (port);
   GUM_TEARDOWN_ATOM (prototype);
+  GUM_TEARDOWN_ATOM (reason);
+  GUM_TEARDOWN_ATOM (signal);
+  GUM_TEARDOWN_ATOM (timeout);
 
 #undef GUM_TEARDOWN_ATOM
 }
