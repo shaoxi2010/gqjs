@@ -1,13 +1,15 @@
 /*
  * SPDX-License-Identifier: LGPL-2.0-or-later WITH WxWindows-exception-3.1
  *
- * Example 01: Native loadable .so addon using GumQuickModuleDef (4-phase Context-Aware)
+ * Example 01: Native loadable .so addon using GumQuickModuleDef (Context-Aware)
  *
  * Demonstrates replacing raw FFI with a type-safe C .so module that exports:
  *  - Sync C helpers using GumQuickCall (`add`, `fnv1a`)
- *  - An async GumQuickPromise operation attached to the VM's GMainContext
- *  - A first-class 4-phase native class (`DeviceChannel`) supporting ES6 subclasses
- *  - Full per-VM state isolation & 4-phase teardown (init/flush/dispose/finalize)
+ *  - A GSource-driven cancellable async Promise (`readSensorAsync`) via
+ *    `gum_quick_promise_attach_source()` with zero manual flush/activity tracking
+ *  - A first-class GumQuickResource native class (`DeviceChannel`) supporting
+ *    ES6 subclasses, serialized GLib GTask thread-pool work (`sampleAsync`),
+ *    and draining async `close()`
  *
  * Build standalone (after `meson install`):
  *   gcc -shared -fPIC examples/01_native_addon.c $(pkg-config --cflags --libs gumqjs) \
@@ -16,41 +18,38 @@
 
 #include <gumquick.h>
 
+#include <math.h>
 #include <string.h>
 
 typedef struct {
     GumQuickVm *vm;
     JSClassID channel_class_id;
-    GPtrArray *pending_sources;
-    gint active_ops;
 } AddonState;
 
 typedef struct {
     gchar *name;
     gdouble sum;
     gint count;
-    gboolean closed;
 } DeviceChannel;
 
 typedef struct {
-    AddonState *state;
-    GumQuickPromise *promise;
-    GSource *source;
-    gchar *channel;
-} SensorReadJob;
+    gdouble sample;
+    guint delay_ms;
+} SampleWork;
 
-static void channel_finalizer(JSRuntime *rt, JSValue val) {
-    (void)rt;
-    DeviceChannel *ch = JS_GetOpaque(val, JS_GetClassID(val));
-    if (ch == NULL)
-        return;
+static void channel_destroy(gpointer handle) {
+    DeviceChannel *ch = handle;
     g_free(ch->name);
     g_free(ch);
 }
 
+static const GumQuickResourceOps k_channel_ops = {
+    .destroy = channel_destroy,
+};
+
 static const JSClassDef k_channel_class_def = {
     .class_name = "DeviceChannel",
-    .finalizer = channel_finalizer,
+    .finalizer = gum_quick_resource_finalizer,
 };
 
 static JSValue channel_ctor(GumQuickCall *call, gpointer ud) {
@@ -65,7 +64,8 @@ static JSValue channel_ctor(GumQuickCall *call, gpointer ud) {
 
     DeviceChannel *ch = g_new0(DeviceChannel, 1);
     ch->name = g_strdup(name);
-    JS_SetOpaque(obj, ch);
+    gum_quick_resource_new(call->vm, obj, ch, &k_channel_ops, NULL,
+                           GUM_QUICK_RESOURCE_FLAG_SERIALIZED);
     return obj;
 }
 
@@ -74,10 +74,8 @@ static JSValue channel_push(GumQuickCall *call, gpointer ud) {
     DeviceChannel *ch = NULL;
     gdouble sample = 0.0;
 
-    if (!gum_quick_vm_unwrap(call->vm, call->this_val, st->channel_class_id, (gpointer *)&ch))
+    if (!gum_quick_call_unwrap_resource(call, st->channel_class_id, TRUE, NULL, (gpointer *)&ch))
         return JS_EXCEPTION;
-    if (ch->closed)
-        return gum_quick_call_throw(call, "channel '%s' is closed", ch->name);
     if (!gum_quick_call_parse_args(call, "n", &sample))
         return JS_EXCEPTION;
 
@@ -86,11 +84,75 @@ static JSValue channel_push(GumQuickCall *call, gpointer ud) {
     return JS_NewInt32(call->ctx, ch->count);
 }
 
+static gboolean channel_sample_work(gpointer handle, gpointer task_data,
+                                    GCancellable *cancellable, GError **error) {
+    SampleWork *w = task_data;
+    guint elapsed = 0;
+
+    (void)handle;
+    /* Demonstrate business error returned from GTask worker thread -> rejected Promise. */
+    if (!isfinite(w->sample) || w->sample < 0.0) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "sample must be a finite non-negative number (got %g)", w->sample);
+        return FALSE;
+    }
+
+    /* Blocking hardware read runs on GLib's thread pool without blocking JS. */
+    while (elapsed < w->delay_ms) {
+        if (g_cancellable_set_error_if_cancelled(cancellable, error))
+            return FALSE;
+        guint step = MIN(5u, w->delay_ms - elapsed);
+        g_usleep((gulong)step * 1000ul);
+        elapsed += step;
+    }
+
+    return TRUE;
+}
+
+static JSValue channel_sample_finish(JSContext *ctx, gpointer handle,
+                                     gpointer task_data, GError **error) {
+    DeviceChannel *ch = handle;
+    SampleWork *w = task_data;
+
+    /* Runs on the JS thread ONLY when work_fn returned TRUE and VM is live.
+     * Setting *error rejects the Promise (return value is ignored & freed);
+     * returning JS_EXCEPTION also rejects with the thrown JS error. */
+    if (w->sample > 1000.0) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    "sample %g exceeds channel limit 1000", w->sample);
+        return JS_UNDEFINED;
+    }
+
+    ch->sum += w->sample;
+    ch->count++;
+    return JS_NewInt32(ctx, ch->count);
+}
+
+static JSValue channel_sample_async(GumQuickCall *call, gpointer ud) {
+    AddonState *st = ud;
+    GumQuickResource *res = NULL;
+    gdouble sample = 0.0;
+    guint delay_ms = 5;
+    JSValueConst opts = JS_UNDEFINED;
+
+    if (!gum_quick_call_unwrap_resource(call, st->channel_class_id, TRUE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+    if (!gum_quick_call_parse_args(call, "n|uv", &sample, &delay_ms, &opts))
+        return gum_quick_call_reject_exception(call);
+
+    SampleWork *w = g_new0(SampleWork, 1);
+    w->sample = sample;
+    w->delay_ms = delay_ms;
+    return gum_quick_call_run_in_thread(call, res, opts, w, g_free,
+                                        channel_sample_work, channel_sample_finish);
+}
+
 static JSValue channel_stats(GumQuickCall *call, gpointer ud) {
     AddonState *st = ud;
+    GumQuickResource *res = NULL;
     DeviceChannel *ch = NULL;
 
-    if (!gum_quick_vm_unwrap(call->vm, call->this_val, st->channel_class_id, (gpointer *)&ch))
+    if (!gum_quick_call_unwrap_resource(call, st->channel_class_id, FALSE, &res, (gpointer *)&ch))
         return JS_EXCEPTION;
 
     GVariantBuilder b;
@@ -99,23 +161,24 @@ static JSValue channel_stats(GumQuickCall *call, gpointer ud) {
     g_variant_builder_add(&b, "{sv}", "count", g_variant_new_int32(ch->count));
     g_variant_builder_add(&b, "{sv}", "avg",
                           g_variant_new_double(ch->count > 0 ? ch->sum / ch->count : 0.0));
-    g_variant_builder_add(&b, "{sv}", "closed", g_variant_new_boolean(ch->closed));
+    g_variant_builder_add(&b, "{sv}", "closed",
+                          g_variant_new_boolean(!gum_quick_resource_is_open(res)));
     return gum_quick_variant_take_to_js(call->ctx, g_variant_builder_end(&b));
 }
 
 static JSValue channel_close(GumQuickCall *call, gpointer ud) {
     AddonState *st = ud;
-    DeviceChannel *ch = NULL;
-    if (!gum_quick_vm_unwrap(call->vm, call->this_val, st->channel_class_id, (gpointer *)&ch))
-        return JS_EXCEPTION;
-    ch->closed = TRUE;
-    return JS_UNDEFINED;
+    GumQuickResource *res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, st->channel_class_id, FALSE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+    return gum_quick_call_close_resource_async(call, res, JS_UNDEFINED);
 }
 
 static const GumQuickFuncDef k_channel_methods[] = {
-    { "push",  channel_push,  1 },
-    { "stats", channel_stats, 0 },
-    { "close", channel_close, 0 },
+    { "push",        channel_push,         1 },
+    { "sampleAsync", channel_sample_async, 1 },
+    { "stats",       channel_stats,        0 },
+    { "close",       channel_close,        0 },
     { NULL, NULL, 0 }
 };
 
@@ -145,51 +208,48 @@ static JSValue addon_fnv1a(GumQuickCall *call, gpointer ud) {
     return JS_NewUint32(call->ctx, h);
 }
 
-static void sensor_job_free(gpointer ud) {
-    SensorReadJob *job = ud;
-    if (job->state != NULL && job->source != NULL) {
-        g_ptr_array_remove_fast(job->state->pending_sources, job->source);
-        job->state->active_ops--;
-    }
-    g_clear_pointer(&job->promise, gum_quick_promise_unref);
-    g_free(job->channel);
-    g_free(job);
-}
-
 static gboolean sensor_job_complete(gpointer ud) {
-    SensorReadJob *job = ud;
+    GumQuickPromise *promise = ud;
+    const gchar *channel = gum_quick_promise_get_user_data(promise);
+
+    /* Demonstrate structured GError rejection (preserves err.code='ENOENT' & err.domain). */
+    if (channel[0] == '\0' || g_strcmp0(channel, "offline") == 0) {
+        GError *err = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                                  "sensor channel '%s' is offline", channel);
+        gum_quick_promise_reject(promise, err);
+        g_error_free(err);
+        return G_SOURCE_REMOVE;
+    }
+
     GVariantBuilder b;
     g_variant_builder_init(&b, G_VARIANT_TYPE_VARDICT);
-    g_variant_builder_add(&b, "{sv}", "channel", g_variant_new_string(job->channel));
+    g_variant_builder_add(&b, "{sv}", "channel", g_variant_new_string(channel));
     g_variant_builder_add(&b, "{sv}", "celsius", g_variant_new_double(36.75));
-    gum_quick_promise_resolve(job->promise, g_variant_builder_end(&b));
+    gum_quick_promise_resolve(promise, g_variant_builder_end(&b));
     return G_SOURCE_REMOVE;
 }
 
 static JSValue addon_read_sensor_async(GumQuickCall *call, gpointer ud) {
-    AddonState *st = ud;
+    (void)ud;
     const gchar *channel = NULL;
     guint delay_ms = 5;
+    JSValueConst opts = JS_UNDEFINED;
 
-    if (!gum_quick_call_parse_args(call, "s|u", &channel, &delay_ms))
-        return JS_EXCEPTION;
+    if (!gum_quick_call_parse_args(call, "s|uv", &channel, &delay_ms, &opts))
+        return gum_quick_call_reject_exception(call);
 
     GumQuickPromise *promise = NULL;
-    JSValue js_promise = gum_quick_call_new_promise(call, &promise);
-    if (JS_IsException(js_promise))
-        return JS_EXCEPTION;
+    JSValue js_promise = gum_quick_call_new_promise_full(
+        call, NULL, opts, GUM_QUICK_PROMISE_FLAG_NONE, &promise);
+    if (promise == NULL)
+        return js_promise;
 
-    SensorReadJob *job = g_new0(SensorReadJob, 1);
-    job->state = st;
-    job->promise = promise;
-    job->channel = g_strdup(channel);
+    gum_quick_promise_set_user_data(promise, g_strdup(channel), g_free);
 
     GSource *src = g_timeout_source_new(delay_ms);
-    job->source = src;
-    g_ptr_array_add(st->pending_sources, g_source_ref(src));
-    st->active_ops++;
-    g_source_set_callback(src, sensor_job_complete, job, sensor_job_free);
-    g_source_attach(src, gum_quick_vm_get_context(call->vm));
+    g_source_set_callback(src, sensor_job_complete, promise,
+                          (GDestroyNotify)gum_quick_promise_unref);
+    gum_quick_promise_attach_source(promise, src);
     g_source_unref(src);
     return js_promise;
 }
@@ -206,7 +266,6 @@ static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
     (void)error;
     AddonState *st = g_new0(AddonState, 1);
     st->vm = vm;
-    st->pending_sources = g_ptr_array_new_with_free_func((GDestroyNotify)g_source_unref);
 
     gum_quick_vm_define_funcs(vm, exports, k_addon_funcs, st, NULL);
 
@@ -218,7 +277,6 @@ static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
                                                 channel_ctor, 1, proto, st);
     if (JS_IsException(ctor) ||
         JS_DefinePropertyValueStr(ctx, exports, "DeviceChannel", ctor, JS_PROP_C_W_E) < 0) {
-        g_clear_pointer(&st->pending_sources, g_ptr_array_unref);
         g_free(st);
         return FALSE;
     }
@@ -227,24 +285,8 @@ static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
     return TRUE;
 }
 
-static void addon_flush(GumQuickVm *vm, JSContext *ctx, gpointer ud) {
-    (void)vm; (void)ctx;
-    AddonState *st = ud;
-    while (st->pending_sources->len > 0) {
-        GSource *src = g_ptr_array_index(st->pending_sources, st->pending_sources->len - 1);
-        g_source_destroy(src);
-    }
-}
-
 static void addon_finalize(gpointer ud) {
-    AddonState *st = ud;
-    g_clear_pointer(&st->pending_sources, g_ptr_array_unref);
-    g_free(st);
-}
-
-static gboolean addon_has_pending_activity(gpointer ud) {
-    AddonState *st = ud;
-    return st->active_ops > 0;
+    g_free(ud);
 }
 
 static const gchar * const k_addon_exports[] = {
@@ -255,9 +297,7 @@ static const GumQuickModuleDef k_native_addon_def = {
     .abi_version = GUM_QUICK_MODULE_ABI_VERSION,
     .name = "native_addon",
     .init = addon_init,
-    .flush = addon_flush,
     .finalize = addon_finalize,
-    .has_pending_activity = addon_has_pending_activity,
     .export_names = k_addon_exports,
 };
 
