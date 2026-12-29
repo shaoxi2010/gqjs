@@ -432,7 +432,8 @@ _gum_quick_promise_new (GumQuickCore * core,
       _gum_quick_throw_literal (ctx, "VM is unloading");
       return NULL;
     }
-    parent_cancellable = core->cancellable;
+    /* _gum_quick_promises_flush() cancels active_promises directly. */
+    parent_cancellable = NULL;
   }
 
   js_promise = JS_NewPromiseCapability (ctx, funcs);
