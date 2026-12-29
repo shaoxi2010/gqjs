@@ -829,7 +829,7 @@ bus.unexportObject(expId);
     - `bindText(index, value)`
     - `bindBlob(index, bytes)`（支持 `ArrayBuffer`/`TypedArray`/`number[]`/`string`，含 0 字节 `BLOB`）
     - `bindNull(index)`
-  - 执行：`stmt.step(): any[] | null`（有行返回列值数组，结束返回 `null`；整数列返回 JS `number`，超出 $\pm(2^{53}-1)$ 时建议在 SQL 中 `CAST(col AS TEXT)` 后转 `BigInt`；若所属 `db` 已 `close()` 则抛 `'database is closed'`）、`stmt.reset(): void`（重置以便再次绑定执行）
+  - 执行：`stmt.step(): any[] | null`（有行返回列值数组，结束返回 `null`；整数列返回 JS `number`，超出 $\pm(2^{53}-1)$ 时建议在 SQL 中 `CAST(col AS TEXT)` 后转 `BigInt`；若所属 `db` 已 `close()` 则抛 `'resource is closed'`）、`stmt.reset(): void`（重置以便再次绑定执行）
 
 ```js
 const db = SqliteDatabase.open(':memory:');
