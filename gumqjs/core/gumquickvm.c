@@ -1604,12 +1604,14 @@ gum_quick_vm_run (GumQuickVm * self,
 void
 gum_quick_vm_quit (GumQuickVm * self)
 {
-  GMainContext * ctx;
+  GMainContext * ctx = NULL;
 
   g_return_if_fail (GUM_IS_QUICK_VM (self));
-  /* Ref ctx BEFORE setting quit_requested so worker closing VM cannot UAF self. */
-  ctx = (self->js_context != NULL) ? g_main_context_ref (self->js_context) : NULL;
+  g_mutex_lock (&self->state_mutex);
+  if (!g_atomic_int_get (&self->closed) && self->js_context != NULL)
+    ctx = g_main_context_ref (self->js_context);
   g_atomic_int_set (&self->quit_requested, TRUE);
+  g_mutex_unlock (&self->state_mutex);
   if (ctx != NULL)
   {
     g_main_context_wakeup (ctx);
