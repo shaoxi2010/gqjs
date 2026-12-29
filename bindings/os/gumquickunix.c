@@ -135,9 +135,10 @@ gum_quick_unix_mmap_ab_free (JSRuntime * rt,
                              void * opaque,
                              void * ptr)
 {
+  gsize len = GPOINTER_TO_SIZE (opaque);
   (void) rt;
-  if (ptr != NULL)
-    munmap (ptr, GPOINTER_TO_SIZE (opaque));
+  if (ptr != NULL && len > 0)
+    munmap (ptr, len);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
@@ -147,7 +148,6 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   struct stat st;
   size_t len;
   void * mapped;
-  JSValue ab;
 
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
@@ -212,14 +212,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   }
   close (fd);
 
-  ab = JS_NewArrayBuffer (ctx, (uint8_t *) mapped, len,
-      gum_quick_unix_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE);
-  if (JS_IsException (ab))
-  {
-    munmap (mapped, len);
-    return JS_EXCEPTION;
-  }
-  return ab;
+  return _gum_quick_array_buffer_new_external (ctx, core, (uint8_t *) mapped,
+      len, gum_quick_unix_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE);
 }
 
 static JSValue
@@ -230,9 +224,10 @@ gum_quick_unix_stream_construct (JSContext * ctx,
                                  gboolean is_output)
 {
   GumQuickOs * parent = gumjs_get_os_module (core);
-  JSValue wrapper, proto;
+  JSValue wrapper;
   gint fd;
   gboolean auto_close;
+  int fl;
   gpointer stream;
 
   JSClassID klass = is_output
@@ -242,17 +237,19 @@ gum_quick_unix_stream_construct (JSContext * ctx,
   if (!gum_quick_unix_stream_ctor_args_parse (args, &fd, &auto_close))
     return JS_EXCEPTION;
 
-  proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
-  if (JS_IsException (proto))
-    return JS_EXCEPTION;
-  if (!JS_IsObject (proto))
+  if (fcntl (fd, F_GETFD) < 0)
   {
-    JS_FreeValue (ctx, proto);
-    proto = JS_GetClassProto (ctx, klass);
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved,
+        "invalid file descriptor %d: %s", fd, g_strerror (saved));
   }
-  wrapper = JS_NewObjectProtoClass (ctx, proto, klass);
-  JS_FreeValue (ctx, proto);
+
+  /* Ensure non-blocking mode so GIO polling never stalls the JS event loop. */
+  fl = fcntl (fd, F_GETFL);
+  if (fl >= 0 && (fl & O_NONBLOCK) == 0)
+    fcntl (fd, F_SETFL, fl | O_NONBLOCK);
+
+  wrapper = _gum_quick_create_instance (ctx, new_target, klass, core);
   if (JS_IsException (wrapper))
     return JS_EXCEPTION;
 
@@ -293,23 +290,8 @@ gum_quick_unix_stream_ctor_args_parse (GumQuickArgs * args,
   }
 
   *auto_close = FALSE;
-  if (!JS_IsNull (options))
-  {
-    JSContext * ctx = args->ctx;
-    GumQuickCore * core = args->core;
-    JSValue val;
-    gboolean valid = TRUE;
-
-    val = JS_GetProperty (ctx, options, GUM_QUICK_CORE_ATOM (core, autoClose));
-    if (JS_IsException (val))
-      return FALSE;
-    if (!JS_IsUndefined (val))
-      valid = _gum_quick_boolean_get (ctx, val, auto_close);
-    JS_FreeValue (ctx, val);
-
-    if (!valid)
-      return FALSE;
-  }
+  if (!_gum_quick_opt_bool (args->ctx, options, "autoClose", auto_close))
+    return FALSE;
 
   return TRUE;
 }

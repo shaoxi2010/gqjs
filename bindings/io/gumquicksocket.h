@@ -22,6 +22,7 @@ struct _GumQuickUnixAddressOps
   JSValue (* address_to_path) (JSContext * ctx, GSocketAddress * addr);
   GSocketAddress * (* parse_target) (JSContext * ctx, const gchar * path,
       JSValue type_val);
+  gchar * (* get_unlink_path) (GSocketAddress * addr);
 };
 
 struct _GumQuickSocket
@@ -43,6 +44,7 @@ struct _GumQuickTlsConfig
   gboolean reject_unauthorized;
   GTlsAuthenticationMode auth_mode;
   gchar * server_name;
+  gchar ** alpn_protocols;
   GTlsCertificate * certificate;
   GTlsDatabase * ca_database;
 };
@@ -76,6 +78,7 @@ G_GNUC_INTERNAL JSValue _gum_quick_gsocket_address_to_js (JSContext * ctx,
 G_GNUC_INTERNAL JSValue _gum_quick_socket_wrap_resource (JSContext * ctx,
     JSClassID klass, gpointer handle, const GumQuickResourceOps * ops,
     guint32 flags, GumQuickCore * core);
+G_GNUC_INTERNAL void _gum_quick_socket_unlink_path_destroy (gpointer data);
 G_GNUC_INTERNAL JSValue _gum_quick_socket_listen_perform (
     GumQuickSocket * parent, GSocketAddress * address, guint16 port,
     const gchar * path, gint backlog, GumQuickTlsConfig * tls_cfg);

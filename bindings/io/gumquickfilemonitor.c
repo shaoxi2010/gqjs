@@ -8,6 +8,7 @@
 #include "gumquickfilemonitor.h"
 
 #include "gumquickmacros.h"
+#include "gumquickresource.h"
 
 #include <gio/gio.h>
 
@@ -15,31 +16,35 @@ typedef struct _GumQuickFileMonitor GumQuickFileMonitor;
 
 struct _GumQuickFileMonitor
 {
-  gint ref_count;
-  GumQuickFileMonitorModule * parent;
+  GumQuickCore * core;
   GFileMonitor * monitor;
   gulong handler_id;
   JSValue callback;
-  gint cancelled;
 };
 
 GUMJS_DECLARE_FUNCTION (gumjs_watch_file)
-GUMJS_DECLARE_FINALIZER (gumjs_file_monitor_finalize)
 GUMJS_DECLARE_GETTER (gumjs_file_monitor_get_is_cancelled)
 GUMJS_DECLARE_FUNCTION (gumjs_file_monitor_cancel)
 GUMJS_DECLARE_FUNCTION (gumjs_file_monitor_set_rate_limit)
 
-static GumQuickFileMonitor * gum_quick_file_monitor_ref (
-    GumQuickFileMonitor * mon);
-static void gum_quick_file_monitor_unref (GumQuickFileMonitor * mon);
+static void gum_quick_file_monitor_on_cancel (gpointer handle);
+static gboolean gum_quick_file_monitor_close_sync (gpointer handle,
+    GError ** error);
+static void gum_quick_file_monitor_destroy (gpointer handle);
 static void gum_quick_file_monitor_unref_closure (gpointer data,
     GClosure * closure);
-static void gum_quick_file_monitor_cancel_internal (GumQuickFileMonitor * mon);
+
+static const GumQuickResourceOps gum_quick_file_monitor_ops =
+{
+  .on_cancel = gum_quick_file_monitor_on_cancel,
+  .close_sync = gum_quick_file_monitor_close_sync,
+  .destroy = gum_quick_file_monitor_destroy,
+};
 
 static const JSClassDef gumjs_file_monitor_def =
 {
   .class_name = "FileMonitor",
-  .finalizer = gumjs_file_monitor_finalize,
+  .finalizer = gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_file_monitor_entries[] =
@@ -58,7 +63,6 @@ _gum_quick_file_monitor_init (GumQuickFileMonitorModule * self,
   JSValue fs_obj, proto;
 
   self->core = core;
-  self->monitors = g_hash_table_new (NULL, NULL);
   _gum_quick_core_store_module_data (core, "file_monitor", self);
 
   _gum_quick_create_class (ctx, &gumjs_file_monitor_def, core,
@@ -76,31 +80,28 @@ _gum_quick_file_monitor_init (GumQuickFileMonitorModule * self,
 void
 _gum_quick_file_monitor_flush (GumQuickFileMonitorModule * self)
 {
-  if (self->monitors == NULL)
-    return;
-
-  GList * list = g_hash_table_get_values (self->monitors);
-  for (GList * cur = list; cur != NULL; cur = cur->next)
-    gum_quick_file_monitor_cancel_internal ((GumQuickFileMonitor *) cur->data);
-  g_list_free (list);
+  /* Managed via GumQuickResource (GUM_QUICK_RESOURCE_FLAG_KEEP_ALIVE). */
+  (void) self;
 }
 
 void
 _gum_quick_file_monitor_dispose (GumQuickFileMonitorModule * self)
 {
-  _gum_quick_file_monitor_flush (self);
+  (void) self;
 }
 
 void
 _gum_quick_file_monitor_finalize (GumQuickFileMonitorModule * self)
 {
-  g_clear_pointer (&self->monitors, g_hash_table_unref);
+  (void) self;
 }
 
 gboolean
 _gum_quick_file_monitor_has_pending_activity (GumQuickFileMonitorModule * self)
 {
-  return self->monitors != NULL && g_hash_table_size (self->monitors) > 0;
+  /* Keep-alive accounting is handled centrally by GumQuickResource. */
+  (void) self;
+  return FALSE;
 }
 
 static GumQuickFileMonitorModule *
@@ -129,46 +130,26 @@ file_monitor_event_name (GFileMonitorEvent ev)
   }
 }
 
-static GumQuickFileMonitor *
-gum_quick_file_monitor_ref (GumQuickFileMonitor * mon)
-{
-  g_atomic_int_inc (&mon->ref_count);
-  return mon;
-}
-
-static void
-gum_quick_file_monitor_unref (GumQuickFileMonitor * mon)
-{
-  if (!g_atomic_int_dec_and_test (&mon->ref_count))
-    return;
-  g_clear_object (&mon->monitor);
-  g_free (mon);
-}
-
 static void
 gum_quick_file_monitor_unref_closure (gpointer data,
                                       GClosure * closure)
 {
   (void) closure;
-  gum_quick_file_monitor_unref ((GumQuickFileMonitor *) data);
+  gum_quick_resource_unref ((GumQuickResource *) data);
 }
 
 static void
-gum_quick_file_monitor_cancel_internal (GumQuickFileMonitor * mon)
+gum_quick_file_monitor_on_cancel (gpointer handle)
 {
-  GumQuickFileMonitorModule * parent;
-  JSContext * ctx;
+  gum_quick_file_monitor_close_sync (handle, NULL);
+}
 
-  gum_quick_file_monitor_ref (mon);
-
-  if (!g_atomic_int_compare_and_exchange (&mon->cancelled, FALSE, TRUE))
-  {
-    gum_quick_file_monitor_unref (mon);
-    return;
-  }
-
-  parent = mon->parent;
-  ctx = parent->core->ctx;
+static gboolean
+gum_quick_file_monitor_close_sync (gpointer handle,
+                                   GError ** error)
+{
+  GumQuickFileMonitor * mon = handle;
+  (void) error;
 
   if (mon->handler_id != 0 && mon->monitor != NULL)
   {
@@ -180,17 +161,36 @@ gum_quick_file_monitor_cancel_internal (GumQuickFileMonitor * mon)
     g_file_monitor_cancel (mon->monitor);
     g_clear_object (&mon->monitor);
   }
-
-  if (!JS_IsNull (mon->callback))
+  if (!JS_IsNull (mon->callback) && mon->core != NULL && mon->core->ctx != NULL)
   {
-    JS_FreeValue (ctx, mon->callback);
+    JS_FreeValue (mon->core->ctx, mon->callback);
     mon->callback = JS_NULL;
   }
 
-  if (parent->monitors != NULL && g_hash_table_remove (parent->monitors, mon))
-    gum_quick_file_monitor_unref (mon);
+  return TRUE;
+}
 
-  gum_quick_file_monitor_unref (mon);
+static void
+gum_quick_file_monitor_destroy (gpointer handle)
+{
+  GumQuickFileMonitor * mon = handle;
+
+  if (mon->handler_id != 0 && mon->monitor != NULL)
+  {
+    g_signal_handler_disconnect (mon->monitor, mon->handler_id);
+    mon->handler_id = 0;
+  }
+  if (mon->monitor != NULL)
+  {
+    g_file_monitor_cancel (mon->monitor);
+    g_clear_object (&mon->monitor);
+  }
+  if (!JS_IsNull (mon->callback) && mon->core != NULL && mon->core->ctx != NULL)
+  {
+    JS_FreeValue (mon->core->ctx, mon->callback);
+    mon->callback = JS_NULL;
+  }
+  g_free (mon);
 }
 
 static void
@@ -200,30 +200,29 @@ on_file_monitor_changed (GFileMonitor * monitor,
                          GFileMonitorEvent event_type,
                          gpointer user_data)
 {
-  GumQuickFileMonitor * mon = gum_quick_file_monitor_ref (user_data);
-  GumQuickCore * core;
-  JSContext * ctx;
+  GumQuickResource * res = gum_quick_resource_ref (user_data);
+  GumQuickFileMonitor * mon = res->handle;
+  GumQuickCore * core = res->core;
   GumQuickScope scope;
-  gchar * path, * other_path;
-  JSValue argv[3];
 
   (void) monitor;
-  if (g_atomic_int_get (&mon->cancelled))
+  if (!gum_quick_resource_is_open (res) || core == NULL || core->ctx == NULL ||
+      core->flushing)
   {
-    gum_quick_file_monitor_unref (mon);
+    gum_quick_resource_unref (res);
     return;
   }
 
-  core = mon->parent->core;
-  ctx = core->ctx;
-
   _gum_quick_scope_enter (&scope, core);
 
-  if (!g_atomic_int_get (&mon->cancelled) && !JS_IsNull (mon->callback))
+  if (gum_quick_resource_is_open (res) && !core->flushing &&
+      !JS_IsNull (mon->callback))
   {
+    JSContext * ctx = core->ctx;
     JSValue cb = JS_DupValue (ctx, mon->callback);
-    path = (file != NULL) ? g_file_get_path (file) : NULL;
-    other_path = (other_file != NULL) ? g_file_get_path (other_file) : NULL;
+    gchar * path = (file != NULL) ? g_file_get_path (file) : NULL;
+    gchar * other_path = (other_file != NULL) ? g_file_get_path (other_file) : NULL;
+    JSValue argv[3];
 
     argv[0] = JS_NewString (ctx, file_monitor_event_name (event_type));
     argv[1] = (path != NULL) ? JS_NewString (ctx, path) : JS_NULL;
@@ -232,16 +231,28 @@ on_file_monitor_changed (GFileMonitor * monitor,
     g_free (path);
     g_free (other_path);
 
-    _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 3, argv);
+    if (JS_IsException (argv[0]) || JS_IsException (argv[1]) ||
+        JS_IsException (argv[2]))
+    {
+      if (JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+    else
+    {
+      _gum_quick_scope_call_void (&scope, cb, JS_UNDEFINED, 3, argv);
+    }
 
-    JS_FreeValue (ctx, argv[2]);
-    JS_FreeValue (ctx, argv[1]);
-    JS_FreeValue (ctx, argv[0]);
+    if (!JS_IsException (argv[2]))
+      JS_FreeValue (ctx, argv[2]);
+    if (!JS_IsException (argv[1]))
+      JS_FreeValue (ctx, argv[1]);
+    if (!JS_IsException (argv[0]))
+      JS_FreeValue (ctx, argv[0]);
     JS_FreeValue (ctx, cb);
   }
 
   _gum_quick_scope_leave (&scope);
-  gum_quick_file_monitor_unref (mon);
+  gum_quick_resource_unref (res);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
@@ -261,7 +272,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
   GFileMonitor * monitor;
   GError * error = NULL;
   GumQuickFileMonitor * mon;
+  GumQuickResource * res;
   JSValue wrapper;
+
+  if (core->flushing)
+    return _gum_quick_throw_literal (ctx, "VM is unloading");
 
   if (!_gum_quick_args_parse (args, "sF|O?", &path, &callback, &opts_val))
     return JS_EXCEPTION;
@@ -306,66 +321,54 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
     return JS_EXCEPTION;
   }
 
-  /* Refs: parent->monitors, JS wrapper, and the GLib signal closure. */
   mon = g_new0 (GumQuickFileMonitor, 1);
-  mon->ref_count = 2;
-  mon->parent = parent;
+  mon->core = core;
   mon->monitor = monitor;
   mon->callback = JS_DupValue (ctx, callback);
-  mon->cancelled = FALSE;
+
+  res = _gum_quick_resource_new (core, wrapper, mon,
+      &gum_quick_file_monitor_ops, NULL, GUM_QUICK_RESOURCE_FLAG_KEEP_ALIVE);
   mon->handler_id = g_signal_connect_data (monitor, "changed",
-      G_CALLBACK (on_file_monitor_changed), gum_quick_file_monitor_ref (mon),
+      G_CALLBACK (on_file_monitor_changed), gum_quick_resource_ref (res),
       gum_quick_file_monitor_unref_closure, 0);
 
-  g_hash_table_insert (parent->monitors, mon, mon);
-
-  JS_SetOpaque (wrapper, mon);
   return wrapper;
-}
-
-GUMJS_DEFINE_FINALIZER (gumjs_file_monitor_finalize)
-{
-  GumQuickFileMonitor * mon = JS_GetOpaque (val,
-      gumjs_get_parent_module (core)->monitor_class);
-  if (mon != NULL)
-    gum_quick_file_monitor_unref (mon);
 }
 
 GUMJS_DEFINE_GETTER (gumjs_file_monitor_get_is_cancelled)
 {
-  GumQuickFileMonitor * mon;
-  if (!_gum_quick_unwrap (ctx, this_val,
-      gumjs_get_parent_module (core)->monitor_class, core,
-      (gpointer *) &mon))
+  GumQuickResource * res = NULL;
+  if (!_gum_quick_resource_unwrap (ctx, this_val,
+      gumjs_get_parent_module (core)->monitor_class, core, FALSE, &res, NULL))
     return JS_EXCEPTION;
-  return JS_NewBool (ctx, g_atomic_int_get (&mon->cancelled));
+  return JS_NewBool (ctx, !gum_quick_resource_is_open (res));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_file_monitor_cancel)
 {
-  GumQuickFileMonitor * mon;
-  if (!_gum_quick_unwrap (ctx, this_val,
-      gumjs_get_parent_module (core)->monitor_class, core,
-      (gpointer *) &mon))
+  GumQuickResource * res = NULL;
+  if (!_gum_quick_resource_unwrap (ctx, this_val,
+      gumjs_get_parent_module (core)->monitor_class, core, FALSE, &res, NULL))
     return JS_EXCEPTION;
-  gum_quick_file_monitor_cancel_internal (mon);
+  gum_quick_resource_close_sync (res, NULL);
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_file_monitor_set_rate_limit)
 {
-  GumQuickFileMonitor * mon;
+  GumQuickResource * res = NULL;
+  GumQuickFileMonitor * mon = NULL;
   gint limit_ms;
 
-  if (!_gum_quick_unwrap (ctx, this_val,
-      gumjs_get_parent_module (core)->monitor_class, core,
+  if (!_gum_quick_resource_unwrap (ctx, this_val,
+      gumjs_get_parent_module (core)->monitor_class, core, FALSE, &res,
       (gpointer *) &mon))
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "i", &limit_ms))
     return JS_EXCEPTION;
   if (limit_ms < 0)
     return _gum_quick_throw_literal (ctx, "rateLimit must be non-negative");
-  if (!g_atomic_int_get (&mon->cancelled) && mon->monitor != NULL)
+  if (gum_quick_resource_is_open (res) && mon->monitor != NULL)
     g_file_monitor_set_rate_limit (mon->monitor, limit_ms);
   return JS_UNDEFINED;
 }

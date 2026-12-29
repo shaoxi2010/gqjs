@@ -9,12 +9,14 @@
 
 #include "gumquickmacros.h"
 
+#include <errno.h>
 #include <math.h>
 #include <string.h>
 
 #ifdef G_OS_UNIX
 # include <glib-unix.h>
 # include <signal.h>
+# include <sys/types.h>
 #endif
 
 typedef struct _GumQuickSignalWatcher GumQuickSignalWatcher;
@@ -34,10 +36,12 @@ struct _GumQuickSignalWatcher
   GumQuickOs * parent;
   gint slot_index;
   JSValue callback;
+  gboolean once;
   gint cancelled;
 };
 
 GUMJS_DECLARE_FUNCTION (gumjs_unix_on_signal)
+GUMJS_DECLARE_FUNCTION (gumjs_unix_kill)
 GUMJS_DECLARE_FINALIZER (gumjs_signal_watcher_finalize)
 GUMJS_DECLARE_GETTER (gumjs_signal_watcher_get_is_cancelled)
 GUMJS_DECLARE_FUNCTION (gumjs_signal_watcher_cancel)
@@ -74,6 +78,21 @@ gum_quick_signal_to_slot_index (gint signum)
   (void) signum;
   return -1;
 #endif
+}
+
+static const gchar *
+gum_quick_signal_slot_name (gint idx)
+{
+  switch (idx)
+  {
+    case 0: return "SIGHUP";
+    case 1: return "SIGINT";
+    case 2: return "SIGTERM";
+    case 3: return "SIGUSR1";
+    case 4: return "SIGUSR2";
+    case 5: return "SIGWINCH";
+    default: return "UNKNOWN";
+  }
 }
 
 static GumQuickOs *
@@ -171,6 +190,9 @@ _gum_quick_unix_signal_init (GumQuickOs * self,
 
   JS_DefinePropertyValueStr (ctx, unix_obj, "onSignal",
       JS_NewCFunction (ctx, gumjs_unix_on_signal, "onSignal", 2),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr (ctx, unix_obj, "kill",
+      JS_NewCFunction (ctx, gumjs_unix_kill, "kill", 1),
       JS_PROP_C_W_E);
 }
 
@@ -300,8 +322,8 @@ gum_quick_signal_dispatch_slot (GumQuickSignalSlot * slot)
   for (guint i = 0; i < snapshot->len; i++)
   {
     GumQuickSignalWatcher * w = g_ptr_array_index (snapshot, i);
-    JSValue cb, res;
-    gboolean keep = TRUE;
+    JSValue cb, sig_arg, res;
+    gboolean once;
 
     if (g_atomic_int_get (&w->cancelled) || w->parent == NULL ||
         JS_IsNull (w->callback))
@@ -311,19 +333,27 @@ gum_quick_signal_dispatch_slot (GumQuickSignalSlot * slot)
     }
 
     dispatched_any = TRUE;
+    once = w->once;
     cb = JS_DupValue (ctx, w->callback);
-    res = _gum_quick_scope_call (&scope, cb, JS_UNDEFINED, 0, NULL);
+    if (once && !g_atomic_int_get (&w->cancelled))
+      gum_quick_signal_watcher_cancel_internal (w);
+
+    sig_arg = JS_NewString (ctx, gum_quick_signal_slot_name (slot->index));
+    if (JS_IsException (sig_arg))
+    {
+      if (JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      JS_FreeValue (ctx, cb);
+      gum_quick_signal_watcher_unref (w);
+      continue;
+    }
+
+    res = _gum_quick_scope_call (&scope, cb, JS_UNDEFINED, 1, &sig_arg);
+    JS_FreeValue (ctx, sig_arg);
     JS_FreeValue (ctx, cb);
 
     if (!JS_IsException (res))
-    {
-      if (JS_IsBool (res) && !JS_ToBool (ctx, res))
-        keep = FALSE;
       JS_FreeValue (ctx, res);
-    }
-
-    if (!keep && !g_atomic_int_get (&w->cancelled))
-      gum_quick_signal_watcher_cancel_internal (w);
 
     gum_quick_signal_watcher_unref (w);
 
@@ -479,18 +509,137 @@ _gum_quick_unix_signal_sync_source (GumQuickOs * self,
 #endif
 }
 
+#ifdef G_OS_UNIX
+static gboolean
+parse_unix_kill_signal (JSContext * ctx,
+                        JSValueConst val,
+                        gint * out_signum)
+{
+  static const struct
+  {
+    const gchar * name;
+    gint signum;
+  } signal_table[] =
+  {
+    { "SIGHUP",   SIGHUP },
+    { "SIGINT",   SIGINT },
+    { "SIGQUIT",  SIGQUIT },
+    { "SIGABRT",  SIGABRT },
+    { "SIGKILL",  SIGKILL },
+    { "SIGUSR1",  SIGUSR1 },
+    { "SIGUSR2",  SIGUSR2 },
+    { "SIGPIPE",  SIGPIPE },
+    { "SIGALRM",  SIGALRM },
+    { "SIGTERM",  SIGTERM },
+    { "SIGCHLD",  SIGCHLD },
+    { "SIGCONT",  SIGCONT },
+    { "SIGSTOP",  SIGSTOP },
+    { "SIGTSTP",  SIGTSTP },
+#ifdef SIGWINCH
+    { "SIGWINCH", SIGWINCH },
+#endif
+  };
+
+  if (JS_IsUndefined (val))
+  {
+    *out_signum = SIGTERM;
+    return TRUE;
+  }
+
+  if (JS_IsString (val))
+  {
+    size_t name_len = 0;
+    const char * name = JS_ToCStringLen (ctx, &name_len, val);
+    gint found = -1;
+
+    if (name == NULL)
+      return FALSE;
+
+    if (memchr (name, '\0', name_len) == NULL)
+    {
+      for (gsize i = 0; i < G_N_ELEMENTS (signal_table); i++)
+      {
+        if (strcmp (name, signal_table[i].name) == 0)
+        {
+          found = signal_table[i].signum;
+          break;
+        }
+      }
+    }
+
+    JS_FreeCString (ctx, name);
+    if (found < 0)
+    {
+      _gum_quick_throw_literal (ctx, "unsupported signal");
+      return FALSE;
+    }
+    *out_signum = found;
+    return TRUE;
+  }
+
+  if (JS_IsNumber (val))
+  {
+    double d = 0.0;
+    if (JS_ToFloat64 (ctx, &d, val) != 0)
+      return FALSE;
+    if (!isfinite (d) || floor (d) != d || d < 0.0 || d >= (double) NSIG)
+    {
+      _gum_quick_throw_literal (ctx, "invalid signal number");
+      return FALSE;
+    }
+    *out_signum = (gint) d;
+    return TRUE;
+  }
+
+  _gum_quick_throw_literal (ctx, "expected a signal name or number");
+  return FALSE;
+}
+#endif
+
+GUMJS_DEFINE_FUNCTION (gumjs_unix_kill)
+{
+#ifdef G_OS_UNIX
+  gint pid;
+  JSValue sig_val = JS_UNDEFINED;
+  gint signum = SIGTERM;
+
+  if (!_gum_quick_args_parse (args, "i|v", &pid, &sig_val))
+    return JS_EXCEPTION;
+  if (!parse_unix_kill_signal (ctx, sig_val, &signum))
+    return JS_EXCEPTION;
+
+  if (kill ((pid_t) pid, signum) != 0)
+  {
+    int saved = errno;
+    return _gum_quick_throw_errno (ctx, saved, "kill(%d, %d) failed: %s",
+        pid, signum, g_strerror (saved));
+  }
+
+  return JS_UNDEFINED;
+#else
+  return _gum_quick_throw_literal (ctx, "Os.Unix.kill requires UNIX");
+#endif
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_unix_on_signal)
 {
 #ifdef G_OS_UNIX
   GumQuickOs * parent = gumjs_get_os_module (core);
   JSValue sig_val, callback;
+  JSValue opts_val = JS_NULL;
+  gboolean once = FALSE;
   gint signum = 0;
   gint idx;
   GumQuickSignalSlot * slot;
   GumQuickSignalWatcher * w;
   JSValue wrapper;
 
-  if (!_gum_quick_args_parse (args, "vF", &sig_val, &callback))
+  if (core->flushing)
+    return _gum_quick_throw_literal (ctx, "VM is unloading");
+
+  if (!_gum_quick_args_parse (args, "vF|O?", &sig_val, &callback, &opts_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_opt_bool (ctx, opts_val, "once", &once))
     return JS_EXCEPTION;
 
   if (!parse_unix_signal (ctx, sig_val, &signum))
@@ -516,6 +665,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_on_signal)
   w->parent = parent;
   w->slot_index = idx;
   w->callback = JS_DupValue (ctx, callback);
+  w->once = once;
 
   g_ptr_array_add (slot->watchers, w);
   g_atomic_int_set (&parent->signal_active_counts[idx],

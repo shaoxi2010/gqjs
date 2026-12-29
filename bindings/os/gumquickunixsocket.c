@@ -36,8 +36,7 @@ static JSValue gum_quick_unix_address_to_path (JSContext * ctx,
     GSocketAddress * addr);
 static GSocketAddress * gum_quick_unix_parse_target (JSContext * ctx,
     const gchar * path, JSValue type_val);
-static JSValue gum_quick_inet_addr_to_js (JSContext * ctx, GumQuickCore * core,
-    const gchar * ip, guint16 port);
+static gchar * gum_quick_unix_get_unlink_path (GSocketAddress * addr);
 static JSValue gum_quick_sockaddr_to_js (JSContext * ctx,
     struct sockaddr * addr, socklen_t len, GumQuickCore * core);
 
@@ -56,6 +55,7 @@ static const GumQuickUnixAddressOps gum_quick_unix_address_ops =
   .address_to_js = gum_quick_unix_address_to_js,
   .address_to_path = gum_quick_unix_address_to_path,
   .parse_target = gum_quick_unix_parse_target,
+  .get_unlink_path = gum_quick_unix_get_unlink_path,
 };
 
 void
@@ -173,18 +173,33 @@ gum_quick_unix_address_new (JSContext * ctx,
   return g_unix_socket_address_new_with_type (path, -1, type);
 }
 
+static const gchar *
+gum_quick_unix_address_type_name (GUnixSocketAddressType type)
+{
+  switch (type)
+  {
+    case G_UNIX_SOCKET_ADDRESS_ANONYMOUS:       return "anonymous";
+    case G_UNIX_SOCKET_ADDRESS_PATH:            return "path";
+    case G_UNIX_SOCKET_ADDRESS_ABSTRACT:        return "abstract";
+    case G_UNIX_SOCKET_ADDRESS_ABSTRACT_PADDED: return "abstract-padded";
+    default:                                    return "path";
+  }
+}
+
 static JSValue
 gum_quick_unix_address_to_js (JSContext * ctx,
                               GSocketAddress * addr,
                               GumQuickCore * core)
 {
   GUnixSocketAddress * uaddr;
-  JSValue obj, path_val;
+  GUnixSocketAddressType addr_type;
+  JSValue obj, path_val, type_val;
 
   if (!G_IS_UNIX_SOCKET_ADDRESS (addr))
     return JS_NULL;
 
   uaddr = G_UNIX_SOCKET_ADDRESS (addr);
+  addr_type = g_unix_socket_address_get_address_type (uaddr);
   obj = JS_NewObject (ctx);
   if (JS_IsException (obj))
     return JS_EXCEPTION;
@@ -198,7 +213,31 @@ gum_quick_unix_address_to_js (JSContext * ctx,
     JS_FreeValue (ctx, obj);
     return JS_EXCEPTION;
   }
+
+  type_val = JS_NewString (ctx, gum_quick_unix_address_type_name (addr_type));
+  if (JS_IsException (type_val) ||
+      JS_DefinePropertyValueStr (ctx, obj, "type", type_val, JS_PROP_C_W_E) < 0)
+  {
+    JS_FreeValue (ctx, obj);
+    return JS_EXCEPTION;
+  }
   return obj;
+}
+
+static gchar *
+gum_quick_unix_get_unlink_path (GSocketAddress * addr)
+{
+  GUnixSocketAddress * uaddr;
+  const gchar * path;
+
+  if (!G_IS_UNIX_SOCKET_ADDRESS (addr))
+    return NULL;
+  uaddr = G_UNIX_SOCKET_ADDRESS (addr);
+  if (g_unix_socket_address_get_address_type (uaddr) !=
+      G_UNIX_SOCKET_ADDRESS_PATH)
+    return NULL;
+  path = g_unix_socket_address_get_path (uaddr);
+  return (path != NULL && path[0] != '\0') ? g_strdup (path) : NULL;
 }
 
 static JSValue
@@ -376,7 +415,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_bind)
   JSValueConst plain_opts = JS_UNDEFINED;
   GUnixSocketAddressType unix_type = G_UNIX_SOCKET_ADDRESS_PATH;
   gchar * path = NULL;
-  gboolean reuse_address = TRUE;
+  gboolean reuse_address = FALSE;
   GSocketAddress * address = NULL;
   JSValue reason = JS_UNDEFINED;
 
@@ -427,116 +466,24 @@ fail:
 /* ── Unix FD socket introspection (type / localAddress / peerAddress) ────── */
 
 static JSValue
-gum_quick_inet_addr_to_js (JSContext * ctx,
-                           GumQuickCore * core,
-                           const gchar * ip,
-                           guint16 port)
-{
-  JSValue obj, ip_val;
-
-  obj = JS_NewObject (ctx);
-  if (JS_IsException (obj))
-    return JS_EXCEPTION;
-  ip_val = JS_NewString (ctx, ip);
-  if (JS_IsException (ip_val) ||
-      JS_DefinePropertyValue (ctx, obj, GUM_QUICK_CORE_ATOM (core, ip),
-          ip_val, JS_PROP_C_W_E) < 0 ||
-      JS_DefinePropertyValue (ctx, obj, GUM_QUICK_CORE_ATOM (core, port),
-          JS_NewInt32 (ctx, port), JS_PROP_C_W_E) < 0)
-  {
-    JS_FreeValue (ctx, obj);
-    return JS_EXCEPTION;
-  }
-  return obj;
-}
-
-static JSValue
 gum_quick_sockaddr_to_js (JSContext * ctx,
                           struct sockaddr * addr,
                           socklen_t len,
                           GumQuickCore * core)
 {
-  JSValue obj;
+  GSocketAddress * gaddr;
+  JSValue res;
 
   if ((gsize) len < offsetof (struct sockaddr, sa_family) + sizeof (addr->sa_family))
     return JS_NULL;
 
-  switch (addr->sa_family)
-  {
-    case AF_INET:
-    {
-      struct sockaddr_in * inet_addr = (struct sockaddr_in *) addr;
-      gchar ip[INET_ADDRSTRLEN];
+  gaddr = g_socket_address_new_from_native (addr, (gsize) len);
+  if (gaddr == NULL)
+    return JS_NULL;
 
-      if ((gsize) len < sizeof (struct sockaddr_in) ||
-          inet_ntop (AF_INET, &inet_addr->sin_addr, ip, sizeof (ip)) == NULL)
-        return JS_NULL;
-
-      return gum_quick_inet_addr_to_js (ctx, core, ip,
-          GUINT16_FROM_BE (inet_addr->sin_port));
-    }
-    case AF_INET6:
-    {
-      struct sockaddr_in6 * inet_addr = (struct sockaddr_in6 *) addr;
-      gchar ip[INET6_ADDRSTRLEN];
-
-      if ((gsize) len < sizeof (struct sockaddr_in6) ||
-          inet_ntop (AF_INET6, &inet_addr->sin6_addr, ip, sizeof (ip)) == NULL)
-        return JS_NULL;
-
-      return gum_quick_inet_addr_to_js (ctx, core, ip,
-          GUINT16_FROM_BE (inet_addr->sin6_port));
-    }
-    case AF_UNIX:
-    {
-      struct sockaddr_un * unix_addr = (struct sockaddr_un *) addr;
-      gsize prefix = offsetof (struct sockaddr_un, sun_path);
-      JSValue path_val;
-
-      if ((gsize) len > prefix)
-      {
-        gsize avail = (gsize) len - prefix;
-        if (avail > sizeof (unix_addr->sun_path))
-          avail = sizeof (unix_addr->sun_path);
-        if (unix_addr->sun_path[0] == '\0' && avail > 1)
-        {
-          /* Linux abstract UNIX socket namespace: exact kernel-reported length */
-          path_val = JS_NewStringLen (ctx, unix_addr->sun_path + 1, avail - 1);
-        }
-        else
-        {
-          gsize path_len = strnlen (unix_addr->sun_path, avail);
-          path_val = JS_NewStringLen (ctx, unix_addr->sun_path, path_len);
-        }
-      }
-      else
-      {
-        path_val = JS_NewString (ctx, "");
-      }
-
-      if (JS_IsException (path_val))
-        return JS_EXCEPTION;
-
-      obj = JS_NewObject (ctx);
-      if (JS_IsException (obj))
-      {
-        JS_FreeValue (ctx, path_val);
-        return JS_EXCEPTION;
-      }
-
-      if (JS_DefinePropertyValue (ctx, obj, GUM_QUICK_CORE_ATOM (core, path),
-              path_val, JS_PROP_C_W_E) < 0)
-      {
-        JS_FreeValue (ctx, obj);
-        return JS_EXCEPTION;
-      }
-      break;
-    }
-    default:
-      return JS_NULL;
-  }
-
-  return obj;
+  res = _gum_quick_gsocket_address_to_js (ctx, gaddr, core);
+  g_object_unref (gaddr);
+  return res;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_unix_socket_get_type)

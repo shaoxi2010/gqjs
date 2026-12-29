@@ -18,7 +18,6 @@ struct _GumQuickFileMonitorModule
 {
   GumQuickCore * core;
 
-  GHashTable * monitors;
   JSClassID monitor_class;
 };
 

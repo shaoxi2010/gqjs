@@ -8,10 +8,12 @@
 #include "gumquickfs.h"
 
 #include "gumquickmacros.h"
+#include "gumquickresource.h"
 
 #include <errno.h>
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <string.h>
 #include <sys/stat.h>
 
 typedef struct _GumQuickDir GumQuickDir;
@@ -41,11 +43,19 @@ GUMJS_DECLARE_FUNCTION (gumjs_fs_read_link)
 GUMJS_DECLARE_FUNCTION (gumjs_fs_symlink)
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_dir_construct)
-GUMJS_DECLARE_FINALIZER (gumjs_dir_finalize)
 GUMJS_DECLARE_FUNCTION (gumjs_dir_open)
 GUMJS_DECLARE_FUNCTION (gumjs_dir_read_name)
 GUMJS_DECLARE_FUNCTION (gumjs_dir_rewind)
 GUMJS_DECLARE_FUNCTION (gumjs_dir_close)
+
+static gboolean gum_quick_dir_close_sync (gpointer handle, GError ** error);
+static void gum_quick_dir_destroy (gpointer handle);
+
+static const GumQuickResourceOps gum_quick_dir_ops =
+{
+  .close_sync = gum_quick_dir_close_sync,
+  .destroy = gum_quick_dir_destroy,
+};
 
 static const JSCFunctionListEntry gumjs_fs_entries[] =
 {
@@ -73,7 +83,7 @@ static const JSCFunctionListEntry gumjs_fs_entries[] =
 static const JSClassDef gumjs_dir_def =
 {
   .class_name = "Dir",
-  .finalizer = gumjs_dir_finalize,
+  .finalizer = gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_dir_static_entries[] =
@@ -158,9 +168,24 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_list_dir)
     g_dir_close (dir);
     return JS_EXCEPTION;
   }
-  while ((name = g_dir_read_name (dir)) != NULL)
+  while (TRUE)
   {
-    JSValue entry = JS_NewString (ctx, name);
+    JSValue entry;
+    errno = 0;
+    name = g_dir_read_name (dir);
+    if (name == NULL)
+    {
+      if (errno != 0)
+      {
+        int saved = errno;
+        g_dir_close (dir);
+        JS_FreeValue (ctx, arr);
+        return _gum_quick_throw_errno (ctx, saved, "listDir '%s' failed: %s",
+            path, g_strerror (saved));
+      }
+      break;
+    }
+    entry = JS_NewString (ctx, name);
     if (JS_IsException (entry) ||
         JS_DefinePropertyValueUint32 (ctx, arr, idx++, entry,
             JS_PROP_C_W_E) < 0)
@@ -195,15 +220,42 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_mkdtemp)
 {
   const gchar * tmpl = NULL;
   GError * error = NULL;
-  gchar * created;
+  gchar * created = NULL;
   JSValue res;
 
   if (!_gum_quick_args_parse (args, "|s?", &tmpl))
     return JS_EXCEPTION;
 
-  created = g_dir_make_tmp (tmpl, &error);
-  if (created == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+  if (tmpl == NULL)
+  {
+    created = g_dir_make_tmp (NULL, &error);
+    if (created == NULL)
+      return _gum_quick_throw_error (ctx, &error);
+  }
+  else if (strchr (tmpl, '/') != NULL)
+  {
+    gchar * full = g_str_has_suffix (tmpl, "XXXXXX")
+        ? g_strdup (tmpl)
+        : g_strconcat (tmpl, "XXXXXX", NULL);
+    if (g_mkdtemp (full) == NULL)
+    {
+      int saved = errno;
+      g_free (full);
+      return _gum_quick_throw_errno (ctx, saved, "mkdtemp '%s' failed: %s",
+          tmpl, g_strerror (saved));
+    }
+    created = full;
+  }
+  else
+  {
+    gchar * with_x = g_str_has_suffix (tmpl, "XXXXXX")
+        ? g_strdup (tmpl)
+        : g_strconcat (tmpl, "XXXXXX", NULL);
+    created = g_dir_make_tmp (with_x, &error);
+    g_free (with_x);
+    if (created == NULL)
+      return _gum_quick_throw_error (ctx, &error);
+  }
 
   res = JS_NewString (ctx, created);
   g_free (created);
@@ -315,7 +367,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_stat)
       JS_DefinePropertyValueStr (ctx, obj, "mtime",
           JS_NewInt64 (ctx, (int64_t) st.st_mtime), JS_PROP_C_W_E) < 0 ||
       JS_DefinePropertyValueStr (ctx, obj, "ctime",
-          JS_NewInt64 (ctx, (int64_t) st.st_ctime), JS_PROP_C_W_E) < 0)
+          JS_NewInt64 (ctx, (int64_t) st.st_ctime), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "atimeMs",
+          JS_NewFloat64 (ctx, (double) st.st_atime * 1000.0),
+          JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "mtimeMs",
+          JS_NewFloat64 (ctx, (double) st.st_mtime * 1000.0),
+          JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, obj, "ctimeMs",
+          JS_NewFloat64 (ctx, (double) st.st_ctime * 1000.0),
+          JS_PROP_C_W_E) < 0)
   {
     JS_FreeValue (ctx, obj);
     return JS_EXCEPTION;
@@ -527,9 +588,27 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_symlink)
 
 /* ── Fs.Dir class ────────────────────────────────────────────────────────── */
 
+static gboolean
+gum_quick_dir_close_sync (gpointer handle,
+                          GError ** error)
+{
+  GumQuickDir * d = handle;
+  (void) error;
+  g_clear_pointer (&d->handle, g_dir_close);
+  return TRUE;
+}
+
+static void
+gum_quick_dir_destroy (gpointer handle)
+{
+  GumQuickDir * d = handle;
+  g_clear_pointer (&d->handle, g_dir_close);
+  g_slice_free (GumQuickDir, d);
+}
+
 static JSValue
 gum_quick_dir_create (JSContext * ctx,
-                      JSValueConst proto,
+                      JSValueConst new_target,
                       GumQuickFs * parent,
                       const gchar * path)
 {
@@ -541,7 +620,10 @@ gum_quick_dir_create (JSContext * ctx,
   if (handle == NULL)
     return _gum_quick_throw_error (ctx, &error);
 
-  wrapper = JS_NewObjectProtoClass (ctx, proto, parent->dir_class);
+  wrapper = JS_IsUndefined (new_target)
+      ? JS_NewObjectClass (ctx, parent->dir_class)
+      : _gum_quick_create_instance (ctx, new_target, parent->dir_class,
+          parent->core);
   if (JS_IsException (wrapper))
   {
     g_dir_close (handle);
@@ -550,7 +632,8 @@ gum_quick_dir_create (JSContext * ctx,
 
   dir = g_slice_new (GumQuickDir);
   dir->handle = handle;
-  JS_SetOpaque (wrapper, dir);
+  _gum_quick_resource_new (parent->core, wrapper, dir, &gum_quick_dir_ops, NULL,
+      GUM_QUICK_RESOURCE_FLAG_NONE);
   return wrapper;
 }
 
@@ -558,22 +641,28 @@ static gboolean
 gum_quick_dir_get (JSContext * ctx,
                    JSValueConst val,
                    GumQuickCore * core,
+                   GumQuickResource ** out_res,
                    GumQuickDir ** dir,
                    gboolean require_open)
 {
-  GumQuickDir * d;
+  GumQuickResource * res = NULL;
+  GumQuickDir * d = NULL;
 
-  if (!_gum_quick_unwrap (ctx, val, gumjs_get_parent_module (core)->dir_class,
-      core, (gpointer *) &d))
+  if (!_gum_quick_resource_unwrap (ctx, val,
+      gumjs_get_parent_module (core)->dir_class, core, FALSE, &res,
+      (gpointer *) &d))
     return FALSE;
 
-  if (require_open && d->handle == NULL)
+  if (require_open && (!gum_quick_resource_is_open (res) || d->handle == NULL))
   {
     _gum_quick_throw_literal (ctx, "directory is closed");
     return FALSE;
   }
 
-  *dir = d;
+  if (out_res != NULL)
+    *out_res = res;
+  if (dir != NULL)
+    *dir = d;
   return TRUE;
 }
 
@@ -581,59 +670,49 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_dir_construct)
 {
   GumQuickFs * parent = gumjs_get_parent_module (core);
   const gchar * path;
-  JSValue proto, res;
 
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
 
-  proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
-  if (JS_IsException (proto))
-    return JS_EXCEPTION;
-  res = gum_quick_dir_create (ctx, proto, parent, path);
-  JS_FreeValue (ctx, proto);
-  return res;
+  return gum_quick_dir_create (ctx, new_target, parent, path);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_dir_open)
 {
   GumQuickFs * parent = gumjs_get_parent_module (core);
   const gchar * path;
-  JSValue proto, res;
 
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
 
-  proto = JS_GetClassProto (ctx, parent->dir_class);
-  res = gum_quick_dir_create (ctx, proto, parent, path);
-  JS_FreeValue (ctx, proto);
-  return res;
-}
-
-GUMJS_DEFINE_FINALIZER (gumjs_dir_finalize)
-{
-  GumQuickDir * d = JS_GetOpaque (val,
-      gumjs_get_parent_module (core)->dir_class);
-  if (d == NULL)
-    return;
-  g_clear_pointer (&d->handle, g_dir_close);
-  g_slice_free (GumQuickDir, d);
+  return gum_quick_dir_create (ctx, JS_UNDEFINED, parent, path);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_dir_read_name)
 {
   GumQuickDir * self;
   const gchar * name;
-  if (!gum_quick_dir_get (ctx, this_val, core, &self, TRUE))
+  if (!gum_quick_dir_get (ctx, this_val, core, NULL, &self, TRUE))
     return JS_EXCEPTION;
+  errno = 0;
   name = g_dir_read_name (self->handle);
-  return (name != NULL) ? JS_NewString (ctx, name) : JS_NULL;
+  if (name == NULL)
+  {
+    if (errno != 0)
+    {
+      int saved = errno;
+      return _gum_quick_throw_errno (ctx, saved, "readName failed: %s",
+          g_strerror (saved));
+    }
+    return JS_NULL;
+  }
+  return JS_NewString (ctx, name);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_dir_rewind)
 {
   GumQuickDir * self;
-  if (!gum_quick_dir_get (ctx, this_val, core, &self, TRUE))
+  if (!gum_quick_dir_get (ctx, this_val, core, NULL, &self, TRUE))
     return JS_EXCEPTION;
   g_dir_rewind (self->handle);
   return JS_UNDEFINED;
@@ -641,9 +720,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_dir_rewind)
 
 GUMJS_DEFINE_FUNCTION (gumjs_dir_close)
 {
-  GumQuickDir * self;
-  if (!gum_quick_dir_get (ctx, this_val, core, &self, FALSE))
+  GumQuickResource * res;
+  if (!gum_quick_dir_get (ctx, this_val, core, &res, NULL, FALSE))
     return JS_EXCEPTION;
-  g_clear_pointer (&self->handle, g_dir_close);
+  gum_quick_resource_close_sync (res, NULL);
   return JS_UNDEFINED;
 }
