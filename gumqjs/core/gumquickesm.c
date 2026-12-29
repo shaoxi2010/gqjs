@@ -42,56 +42,151 @@ gum_quick_get_runtime_resource (void)
   return gum_quick_runtime_get_resource ();
 }
 
-GumESProgram *
-gum_es_program_new_runtime (JSContext * ctx)
+static GBytes * gum_quick_lookup_runtime_bytecode (const gchar * module_name);
+static void gum_quick_ensure_runtime_cache (void);
+
+typedef struct
 {
-  GumESProgram * program;
-  GResource * resource;
-  gchar ** children;
+  gchar * path;
+  GBytes * bytecode;
+} GumRuntimeBytecode;
 
-  program = g_slice_new0 (GumESProgram);
-  program->es_assets = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
-      (GDestroyNotify) gum_es_asset_unref);
+static GArray * g_runtime_bytecode_cache = NULL;
 
-  resource = gum_quick_get_runtime_resource ();
-  children = g_resource_enumerate_children (resource, GUM_QUICK_RUNTIME_PREFIX,
-      G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+static void
+gum_runtime_bytecode_clear (gpointer data)
+{
+  GumRuntimeBytecode * entry = data;
+  g_free (entry->path);
+  g_clear_pointer (&entry->bytecode, g_bytes_unref);
+}
 
-  if (children != NULL)
+static void
+gum_quick_ensure_runtime_cache (void)
+{
+  static gsize initialized = 0;
+
+  /* Compile built-in runtime modules once per process, keeping source intact
+   * so built-in fn.toString() works as expected. */
+  if (g_once_init_enter (&initialized))
   {
-    for (gsize i = 0; children[i] != NULL; i++)
+    GResource * resource = gum_quick_get_runtime_resource ();
+    GArray * cache = g_array_new (FALSE, FALSE, sizeof (GumRuntimeBytecode));
+    gchar ** children = g_resource_enumerate_children (resource,
+        GUM_QUICK_RUNTIME_PREFIX, G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+    JSRuntime * rt = JS_NewRuntime ();
+    JSContext * ctx = (rt != NULL) ? JS_NewContext (rt) : NULL;
+
+    g_array_set_clear_func (cache, gum_runtime_bytecode_clear);
+
+    if (rt != NULL)
+      JS_SetModuleLoaderFunc (rt, gum_compile_stub_normalize,
+          gum_compile_stub_load, NULL);
+
+    if (children != NULL && ctx != NULL)
     {
-      gchar * path = g_strconcat (GUM_QUICK_RUNTIME_PREFIX "/",
-          children[i], NULL);
-      GBytes * bytes = g_resource_lookup_data (resource, path,
-          G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
-
-      if (bytes != NULL)
+      for (gsize i = 0; children[i] != NULL; i++)
       {
-        gsize data_size = 0;
-        const guint8 * raw = g_bytes_get_data (bytes, &data_size);
-        gchar * copy = g_malloc (data_size + 1);
-        GumESAsset * asset;
+        gchar * path = g_strconcat (GUM_QUICK_RUNTIME_PREFIX "/",
+            children[i], NULL);
+        GBytes * src_bytes = g_resource_lookup_data (resource, path,
+            G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
 
-        if (data_size > 0)
-          memcpy (copy, raw, data_size);
-        copy[data_size] = '\0';
-        g_bytes_unref (bytes);
+        if (src_bytes != NULL)
+        {
+          gsize data_size = 0;
+          const guint8 * raw = g_bytes_get_data (src_bytes, &data_size);
+          gchar * copy = g_malloc (data_size + 1);
+          JSValue compiled;
 
-        asset = gum_es_asset_new (path, copy, data_size, g_free);
-        if (g_strcmp0 (children[i], GUM_QUICK_RUNTIME_ENTRYPOINT) == 0)
-          program->runtime = gum_es_asset_ref (asset);
+          if (data_size > 0)
+            memcpy (copy, raw, data_size);
+          copy[data_size] = '\0';
+          g_bytes_unref (src_bytes);
 
-        g_hash_table_insert (program->es_assets, path, asset);
-      }
-      else
-      {
+          compiled = JS_Eval (ctx, copy, data_size, path,
+              JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_STRICT |
+              JS_EVAL_FLAG_COMPILE_ONLY);
+          g_free (copy);
+
+          if (!JS_IsException (compiled))
+          {
+            size_t bc_size = 0;
+            uint8_t * bc = JS_WriteObject (ctx, &bc_size, compiled,
+                JS_WRITE_OBJ_BYTECODE);
+            if (bc != NULL)
+            {
+              GumRuntimeBytecode entry = { path, g_bytes_new (bc, bc_size) };
+              g_array_append_val (cache, entry);
+              js_free (ctx, bc);
+              path = NULL;
+            }
+            JS_FreeValue (ctx, compiled);
+          }
+          else
+          {
+            JSValue exc = JS_GetException (ctx);
+            const char * msg = JS_ToCString (ctx, exc);
+            g_warning ("runtime compile failed for %s: %s", path,
+                msg != NULL ? msg : "unknown");
+            if (msg != NULL)
+              JS_FreeCString (ctx, msg);
+            JS_FreeValue (ctx, exc);
+          }
+        }
         g_free (path);
       }
     }
 
     g_strfreev (children);
+    if (ctx != NULL)
+      JS_FreeContext (ctx);
+    if (rt != NULL)
+      JS_FreeRuntime (rt);
+
+    g_runtime_bytecode_cache = cache;
+    g_once_init_leave (&initialized, 1);
   }
+}
+
+static GBytes *
+gum_quick_lookup_runtime_bytecode (const gchar * module_name)
+{
+  gum_quick_ensure_runtime_cache ();
+  if (g_runtime_bytecode_cache == NULL)
+    return NULL;
+
+  for (guint i = 0; i < g_runtime_bytecode_cache->len; i++)
+  {
+    const GumRuntimeBytecode * entry = &g_array_index (
+        g_runtime_bytecode_cache, GumRuntimeBytecode, i);
+    if (strcmp (entry->path, module_name) == 0)
+      return entry->bytecode;
+  }
+  return NULL;
+}
+
+GHashTable *
+gum_es_program_ensure_assets (GumESProgram * self)
+{
+  if (self->es_assets == NULL)
+  {
+    self->es_assets = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+        (GDestroyNotify) gum_es_asset_unref);
+  }
+  return self->es_assets;
+}
+
+GumESProgram *
+gum_es_program_new_runtime (JSContext * ctx)
+{
+  GumESProgram * program;
+
+  program = g_slice_new0 (GumESProgram);
+  program->es_assets = NULL;
+  program->allow_runtime_load = FALSE;
+
+  gum_quick_ensure_runtime_cache ();
 
   JS_SetModuleLoaderFunc (JS_GetRuntime (ctx),
       gum_normalize_module_name,
@@ -107,9 +202,35 @@ gum_es_program_free (GumESProgram * program)
   if (program == NULL)
     return;
 
-  g_clear_pointer (&program->runtime, gum_es_asset_unref);
   g_clear_pointer (&program->es_assets, g_hash_table_unref);
   g_slice_free (GumESProgram, program);
+}
+
+static JSValue
+gum_read_runtime_module (JSContext * ctx,
+                         const gchar * module_name,
+                         GBytes * bc,
+                         GError ** error)
+{
+  gsize bc_size = 0;
+  const guint8 * bc_data = g_bytes_get_data (bc, &bc_size);
+  JSValue val = JS_ReadObject (ctx, bc_data, bc_size, JS_READ_OBJ_BYTECODE);
+  if (JS_IsException (val))
+  {
+    JSValue exc = JS_GetException (ctx);
+    _gum_quick_set_error_from_exception (ctx, exc, error);
+    JS_FreeValue (ctx, exc);
+    return JS_EXCEPTION;
+  }
+  if (JS_VALUE_GET_TAG (val) != JS_TAG_MODULE)
+  {
+    JS_FreeValue (ctx, val);
+    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Built-in runtime module '%s' is not an ES module", module_name);
+    return JS_EXCEPTION;
+  }
+  _gum_quick_populate_import_meta (ctx, JS_VALUE_GET_PTR (val), module_name);
+  return val;
 }
 
 gboolean
@@ -117,37 +238,44 @@ gum_es_program_load_runtime (GumESProgram * self,
                              JSContext * ctx,
                              GError ** error)
 {
-  JSValue entrypoint, promise;
+  const gchar * module_name =
+      GUM_QUICK_RUNTIME_PREFIX "/" GUM_QUICK_RUNTIME_ENTRYPOINT;
+  GBytes * bc = gum_quick_lookup_runtime_bytecode (module_name);
+  JSValue mod_val, promise;
   JSRuntime * rt;
   JSContext * pctx;
   int job_rc = 0;
+  gboolean prev_allow;
 
-  if (self->runtime == NULL)
+  if (bc == NULL)
   {
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
-        "Built-in runtime entrypoint resource is missing");
+    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Built-in runtime module '%s' is missing", module_name);
     return FALSE;
   }
 
-  entrypoint = gum_compile_module (ctx, self->runtime);
-  if (JS_IsException (entrypoint))
+  prev_allow = self->allow_runtime_load;
+  self->allow_runtime_load = TRUE;
+
+  mod_val = gum_read_runtime_module (ctx, module_name, bc, error);
+  if (JS_IsException (mod_val))
   {
+    self->allow_runtime_load = prev_allow;
+    return FALSE;
+  }
+
+  if (JS_ResolveModule (ctx, mod_val) < 0)
+  {
+    /* JS_ResolveModule() frees mod_val on failure via js_free_modules(). */
     JSValue exc = JS_GetException (ctx);
+    self->allow_runtime_load = prev_allow;
     _gum_quick_set_error_from_exception (ctx, exc, error);
     JS_FreeValue (ctx, exc);
     return FALSE;
   }
 
-  if (JS_ResolveModule (ctx, entrypoint) < 0)
-  {
-    /* JS_ResolveModule() frees entrypoint on failure via js_free_modules(). */
-    JSValue exc = JS_GetException (ctx);
-    _gum_quick_set_error_from_exception (ctx, exc, error);
-    JS_FreeValue (ctx, exc);
-    return FALSE;
-  }
-
-  promise = JS_EvalFunction (ctx, entrypoint);
+  promise = JS_EvalFunction (ctx, mod_val);
+  self->allow_runtime_load = prev_allow;
   if (JS_IsException (promise))
   {
     JSValue exc = JS_GetException (ctx);
@@ -156,18 +284,21 @@ gum_es_program_load_runtime (GumESProgram * self,
     return FALSE;
   }
 
-  rt = JS_GetRuntime (ctx);
-  while ((job_rc = JS_ExecutePendingJob (rt, &pctx)) > 0)
+  if (JS_PromiseState (ctx, promise) == JS_PROMISE_PENDING)
   {
-  }
-  if (job_rc < 0)
-  {
-    JSContext * err_ctx = (pctx != NULL) ? pctx : ctx;
-    JSValue exc = JS_GetException (err_ctx);
-    _gum_quick_set_error_from_exception (err_ctx, exc, error);
-    JS_FreeValue (err_ctx, exc);
-    JS_FreeValue (ctx, promise);
-    return FALSE;
+    rt = JS_GetRuntime (ctx);
+    while ((job_rc = JS_ExecutePendingJob (rt, &pctx)) > 0)
+    {
+    }
+    if (job_rc < 0)
+    {
+      JSContext * err_ctx = (pctx != NULL) ? pctx : ctx;
+      JSValue exc = JS_GetException (err_ctx);
+      _gum_quick_set_error_from_exception (err_ctx, exc, error);
+      JS_FreeValue (err_ctx, exc);
+      JS_FreeValue (ctx, promise);
+      return FALSE;
+    }
   }
 
   if (JS_PromiseState (ctx, promise) == JS_PROMISE_REJECTED)
@@ -178,24 +309,7 @@ gum_es_program_load_runtime (GumESProgram * self,
     JS_FreeValue (ctx, promise);
     return FALSE;
   }
-
   JS_FreeValue (ctx, promise);
-
-  /* Built-in runtime modules are now linked in QuickJS; drop their source
-   * assets so external scripts cannot import them and RAM is reclaimed. */
-  if (self->es_assets != NULL)
-  {
-    GHashTableIter iter;
-    gpointer key;
-    g_hash_table_iter_init (&iter, self->es_assets);
-    while (g_hash_table_iter_next (&iter, &key, NULL))
-    {
-      if (g_str_has_prefix ((const gchar *) key, GUM_QUICK_RUNTIME_PREFIX "/"))
-        g_hash_table_iter_remove (&iter);
-    }
-  }
-  g_clear_pointer (&self->runtime, gum_es_asset_unref);
-
   return TRUE;
 }
 
@@ -598,6 +712,17 @@ gum_es_compile_bytecode (const gchar * name,
   return bytes;
 }
 
+GBytes *
+gum_quick_compile_bytecode (const gchar * source,
+                            const gchar * filename,
+                            GError ** error)
+{
+  g_return_val_if_fail (source != NULL, NULL);
+  return gum_es_compile_bytecode (
+      (filename != NULL && filename[0] != '\0') ? filename : "<compile>",
+      source, error);
+}
+
 static JSModuleDef *
 gum_load_module (JSContext * ctx,
                  const char * module_name,
@@ -608,7 +733,30 @@ gum_load_module (JSContext * ctx,
   JSValue val;
   JSModuleDef * mod;
 
-  asset = g_hash_table_lookup (program->es_assets, module_name);
+  if (program->allow_runtime_load &&
+      g_str_has_prefix (module_name, GUM_QUICK_RUNTIME_PREFIX "/"))
+  {
+    GBytes * bc = gum_quick_lookup_runtime_bytecode (module_name);
+    if (bc != NULL)
+    {
+      GError * err = NULL;
+      val = gum_read_runtime_module (ctx, module_name, bc, &err);
+      if (JS_IsException (val))
+      {
+        JS_ThrowPlainError (ctx, "%s",
+            err != NULL ? err->message : "failed to load runtime module");
+        g_clear_error (&err);
+        return NULL;
+      }
+      mod = JS_VALUE_GET_PTR (val);
+      JS_FreeValue (ctx, val);
+      return mod;
+    }
+  }
+
+  asset = (program->es_assets != NULL)
+      ? g_hash_table_lookup (program->es_assets, module_name)
+      : NULL;
   if (asset != NULL)
   {
     val = gum_compile_module (ctx, asset);
@@ -931,7 +1079,9 @@ gum_normalize_module_name (JSContext * ctx,
 
   if (!is_relative)
   {
-    GumESAsset * asset = g_hash_table_lookup (self->es_assets, name);
+    GumESAsset * asset = (self->es_assets != NULL)
+        ? g_hash_table_lookup (self->es_assets, name)
+        : NULL;
     if (asset != NULL)
     {
       if (!gum_es_asset_is_accessible (base_name, asset->name))
@@ -944,7 +1094,8 @@ gum_normalize_module_name (JSContext * ctx,
     }
 
     if (g_str_has_prefix (name, GUM_QUICK_RUNTIME_PREFIX "/") &&
-        !gum_es_asset_is_accessible (base_name, name))
+        (!self->allow_runtime_load ||
+         !gum_es_asset_is_accessible (base_name, name)))
     {
       JS_ThrowReferenceError (ctx, "cannot import internal runtime module '%s'",
           name);
@@ -1095,7 +1246,13 @@ gum_normalize_module_name (JSContext * ctx,
     return NULL;
   }
 
-  if (g_hash_table_contains (self->es_assets, result) &&
+  if (self->es_assets != NULL &&
+      g_hash_table_contains (self->es_assets, result) &&
+      gum_es_asset_is_accessible (base_name, result))
+    return result;
+  if (self->allow_runtime_load &&
+      g_str_has_prefix (result, GUM_QUICK_RUNTIME_PREFIX "/") &&
+      gum_quick_lookup_runtime_bytecode (result) != NULL &&
       gum_es_asset_is_accessible (base_name, result))
     return result;
 

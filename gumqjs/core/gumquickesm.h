@@ -22,8 +22,8 @@ typedef struct _GumESAsset GumESAsset;
 
 struct _GumESProgram
 {
-  GumESAsset * runtime;
   GHashTable * es_assets;
+  gboolean allow_runtime_load;
 };
 
 struct _GumESAsset
@@ -40,6 +40,8 @@ struct _GumESAsset
 G_GNUC_INTERNAL GumESProgram * gum_es_program_new_runtime (JSContext * ctx);
 G_GNUC_INTERNAL gboolean gum_es_program_load_runtime (GumESProgram * self,
     JSContext * ctx, GError ** error);
+G_GNUC_INTERNAL GHashTable * gum_es_program_ensure_assets (
+    GumESProgram * self);
 G_GNUC_INTERNAL void gum_es_program_free (GumESProgram * program);
 
 G_GNUC_INTERNAL GBytes * gum_es_compile_bytecode (const gchar * name,

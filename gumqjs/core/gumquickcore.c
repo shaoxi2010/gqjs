@@ -1147,7 +1147,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_evaluate)
 
 GUMJS_DEFINE_FUNCTION (gumjs_script_load)
 {
-  GHashTable * es_assets = core->program->es_assets;
+  GHashTable * es_assets = gum_es_program_ensure_assets (core->program);
   const gchar * name, * source;
   JSValue perform_init, module;
   gchar * name_copy;

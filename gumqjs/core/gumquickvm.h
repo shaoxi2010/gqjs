@@ -353,6 +353,8 @@ GUM_API gboolean gum_quick_vm_dofile (GumQuickVm * self, const gchar * path,
     GError ** error);
 GUM_API GBytes * gum_quick_vm_compile (GumQuickVm * self, const gchar * source,
     const gchar * filename, GError ** error);
+GUM_API GBytes * gum_quick_compile_bytecode (const gchar * source,
+    const gchar * filename, GError ** error);
 GUM_API gboolean gum_quick_vm_load_bytes (GumQuickVm * self, GBytes * bytecode,
     GError ** error);
 

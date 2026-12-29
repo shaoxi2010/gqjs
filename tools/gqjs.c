@@ -200,31 +200,23 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    GError *err = NULL;
-    GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
-    int rc = 0;
-
-    if (vm == NULL) {
-        fprintf(stderr, "gqjs: %s\n", err ? err->message : "failed to initialize VM");
-        g_clear_error(&err);
-        return 1;
-    }
-
     if (is_compile) {
+        GError *err = NULL;
         char *src = NULL;
+        int rc = 0;
         if (!g_file_get_contents(target, &src, NULL, &err)) {
             fprintf(stderr, "gqjs compile: %s\n", err ? err->message : "failed to read file");
-            rc = 1;
-            goto beach;
+            g_clear_error(&err);
+            return 1;
         }
         char *base = g_path_get_basename(target);
-        GBytes *bc = gum_quick_vm_compile(vm, src, base, &err);
+        GBytes *bc = gum_quick_compile_bytecode(src, base, &err);
         g_free(base);
         g_free(src);
         if (bc == NULL) {
             fprintf(stderr, "gqjs compile: %s\n", err ? err->message : "compilation failed");
-            rc = 1;
-            goto beach;
+            g_clear_error(&err);
+            return 1;
         }
         gsize len = 0;
         const char *data = (const char *)g_bytes_get_data(bc, &len);
@@ -233,7 +225,18 @@ int main(int argc, char **argv) {
             rc = 1;
         }
         g_bytes_unref(bc);
-        goto beach;
+        g_clear_error(&err);
+        return rc;
+    }
+
+    GError *err = NULL;
+    GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
+    int rc = 0;
+
+    if (vm == NULL) {
+        fprintf(stderr, "gqjs: %s\n", err ? err->message : "failed to initialize VM");
+        g_clear_error(&err);
+        return 1;
     }
 
     int error_count = 0;
@@ -288,7 +291,6 @@ int main(int argc, char **argv) {
     else
         rc = exit_code;
 
-beach:
     gum_quick_vm_close(vm);
     g_clear_error(&err);
     return rc;
