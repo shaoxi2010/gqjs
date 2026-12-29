@@ -637,6 +637,7 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
 
     g_rec_mutex_lock (&self->scope_mutex);
     core->current_scope = &scope;
+    core->runtime_destroying = TRUE;
 
     gum_es_program_free (self->program);
     self->program = NULL;
@@ -992,6 +993,7 @@ gum_quick_vm_finalize (GObject * object)
 
 typedef struct
 {
+  const GumQuickVmOptions * options;
   gboolean ok;
   GError * error;
 } GumInitContextOp;
@@ -1009,6 +1011,8 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   GumQuickScope init_scope = GUM_QUICK_SCOPE_INIT (core);
   GumQuickScope scope;
 
+  const GumQuickVmOptions * opts = op->options;
+
   rt = JS_NewRuntime ();
   if (rt == NULL)
   {
@@ -1018,6 +1022,23 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
     return;
   }
   JS_SetRuntimeOpaque (rt, core);
+  core->memory_limit = (opts != NULL) ? opts->memory_limit_bytes : 0;
+  core->base_gc_threshold = (opts != NULL && opts->gc_threshold_bytes > 0)
+      ? opts->gc_threshold_bytes
+      : (gsize) (256 * 1024);
+  core->external_bytes = 0;
+  core->external_gc_threshold = core->base_gc_threshold;
+  core->in_external_gc = FALSE;
+  core->runtime_destroying = FALSE;
+  if (opts != NULL)
+  {
+    if (opts->memory_limit_bytes > 0)
+      JS_SetMemoryLimit (rt, opts->memory_limit_bytes);
+    if (opts->max_stack_size_bytes > 0)
+      JS_SetMaxStackSize (rt, opts->max_stack_size_bytes);
+    if (opts->gc_threshold_bytes > 0)
+      JS_SetGCThreshold (rt, opts->gc_threshold_bytes);
+  }
 
   ctx = JS_NewContext (rt);
   if (ctx == NULL)
@@ -1089,12 +1110,38 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   }
 }
 
+static void
+gum_quick_vm_do_gc (GumQuickVm * self,
+                    gpointer unused)
+{
+  (void) unused;
+  if (self->rt != NULL && !g_atomic_int_get (&self->unloaded))
+    JS_RunGC (self->rt);
+}
+
+void
+gum_quick_vm_gc (GumQuickVm * self)
+{
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+    return;
+  _gum_quick_vm_run_sync (self, gum_quick_vm_do_gc, NULL);
+}
+
 GumQuickVm *
 gum_quick_vm_new (GMainContext * context,
                   GError ** error)
 {
+  return gum_quick_vm_new_with_options (context, NULL, error);
+}
+
+GumQuickVm *
+gum_quick_vm_new_with_options (GMainContext * context,
+                               const GumQuickVmOptions * options,
+                               GError ** error)
+{
   GumQuickVm * self;
-  GumInitContextOp init_op = { 0 };
+  GumInitContextOp init_op = { .options = options };
   gboolean acquired = FALSE;
 
   self = g_object_new (GUM_TYPE_QUICK_VM, NULL);
@@ -1147,8 +1194,7 @@ _gum_quick_vm_getenv (GumQuickVm * self,
   if (self != NULL)
   {
     g_mutex_lock (&self->process_mutex);
-    if (self->env_overrides != NULL)
-      found = g_hash_table_lookup_extended (self->env_overrides, name, NULL, &val);
+    found = g_hash_table_lookup_extended (self->env_overrides, name, NULL, &val);
     if (found)
       out = (val != NULL) ? g_strdup ((const gchar *) val) : NULL;
     g_mutex_unlock (&self->process_mutex);

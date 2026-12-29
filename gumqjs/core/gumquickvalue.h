@@ -125,7 +125,7 @@ G_GNUC_INTERNAL void _gum_quick_array_buffer_free (JSRuntime * rt,
 G_GNUC_INTERNAL JSValue _gum_quick_array_buffer_new_external (JSContext * ctx,
     GumQuickCore * core, void * data, size_t len,
     JSFreeArrayBufferDataFunc * free_func, void * opaque,
-    gboolean allow_transfer);
+    gboolean allow_transfer, gboolean accounted);
 G_GNUC_INTERNAL JSValue _gum_quick_array_buffer_new_take_slice (
     JSContext * ctx, GumQuickCore * core, gpointer * buf_slot,
     gsize alloc_size, gsize used_size);

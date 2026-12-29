@@ -160,7 +160,19 @@ typedef void (* GumQuickAsyncCallReady) (GVariant * result, const GError * error
  *  - Pass an explicit GMainContext* (e.g. g_main_context_new() or
  *    g_main_loop_get_context(loop)) to isolate or share a custom event loop.
  */
+typedef struct
+{
+  gsize memory_limit_bytes;   /* 0 = unlimited; includes accounted external ArrayBuffers */
+  gsize max_stack_size_bytes; /* 0 = QuickJS default (256 KiB) */
+  gsize gc_threshold_bytes;   /* 0 = QuickJS default */
+} GumQuickVmOptions;
+
 GUM_API GumQuickVm * gum_quick_vm_new (GMainContext * context, GError ** error);
+GUM_API GumQuickVm * gum_quick_vm_new_with_options (GMainContext * context,
+    const GumQuickVmOptions * options, GError ** error);
+
+/* Trigger a full QuickJS cycle-collecting GC on the VM thread (no implicit malloc_trim). */
+GUM_API void gum_quick_vm_gc (GumQuickVm * self);
 
 /*
  * Cleanly unload, cancel pending async work/bindings, and consume the caller's

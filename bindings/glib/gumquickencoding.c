@@ -843,5 +843,5 @@ GUMJS_DEFINE_FUNCTION (gumjs_base64_decode)
   }
 
   return _gum_quick_array_buffer_new_external (ctx, core, decoded, out_len,
-      _gum_quick_array_buffer_free, decoded, TRUE);
+      _gum_quick_array_buffer_free, decoded, TRUE, TRUE);
 }

@@ -660,7 +660,7 @@ gum_checksum_digest_to_ab (JSContext * ctx,
 
   g_checksum_get_digest (handle, data, &length);
   return _gum_quick_array_buffer_new_external (ctx, core, data, length,
-      _gum_quick_array_buffer_free, data, TRUE);
+      _gum_quick_array_buffer_free, data, TRUE, TRUE);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_checksum_get_digest)
@@ -811,7 +811,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_hmac_get_digest)
   data = g_malloc0 (length);
   g_hmac_get_digest (self->handle, data, &length);
   return _gum_quick_array_buffer_new_external (ctx, core, data, length,
-      _gum_quick_array_buffer_free, data, TRUE);
+      _gum_quick_array_buffer_free, data, TRUE, TRUE);
 }
 
 static GumChecksum *

@@ -75,6 +75,13 @@ struct _GumQuickCore
   GCancellable * cancellable;
   gboolean flushing;
 
+  gsize memory_limit;           /* 0 = unlimited; mirrored via JS_SetMemoryLimit */
+  gsize base_gc_threshold;      /* initial GC threshold floor for external ABs */
+  gsize external_bytes;         /* live accounted external ArrayBuffer bytes */
+  gsize external_gc_threshold;  /* adaptive external GC trigger watermark */
+  gboolean in_external_gc;
+  gboolean runtime_destroying;
+
   GHashTable * subclasses;
   gchar * process_name;
 

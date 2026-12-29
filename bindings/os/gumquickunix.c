@@ -213,7 +213,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   close (fd);
 
   return _gum_quick_array_buffer_new_external (ctx, core, (uint8_t *) mapped,
-      len, gum_quick_unix_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE);
+      len, gum_quick_unix_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE, FALSE);
 }
 
 static JSValue

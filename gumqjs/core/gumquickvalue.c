@@ -1473,6 +1473,72 @@ _gum_quick_array_buffer_free (JSRuntime * rt,
   g_free (ptr);
 }
 
+typedef struct
+{
+  GumQuickCore * core;
+  gsize size;
+  JSFreeArrayBufferDataFunc * real_free;
+  void * real_opaque;
+  gboolean * freed_flag;
+  gboolean accounted;
+} GumExternalBufMeta;
+
+static inline void
+gum_quick_sync_qjs_memory_limit (GumQuickCore * core)
+{
+  gsize budget;
+
+  if (core == NULL || core->memory_limit == 0 ||
+      core->runtime_destroying || core->rt == NULL)
+    return;
+
+  /* QuickJS treats limit == 0 as unlimited; clamp exhausted budget to 1 byte. */
+  budget = (core->memory_limit > core->external_bytes)
+      ? (core->memory_limit - core->external_bytes)
+      : (gsize) 1;
+  JS_SetMemoryLimit (core->rt, budget);
+}
+
+static void
+gum_external_ab_free (JSRuntime * rt,
+                      void * opaque,
+                      void * ptr)
+{
+  GumExternalBufMeta * meta = opaque;
+  GumQuickCore * core;
+
+  /* QuickJS-NG JS_DetachArrayBuffer() clears abuf->data without clearing
+   * free_func/opaque, so js_array_buffer_finalizer() calls us again with
+   * ptr == NULL after meta was already freed on detach. */
+  if (ptr == NULL)
+    return;
+
+  core = meta->core;
+
+  if (meta->freed_flag != NULL)
+    *meta->freed_flag = TRUE;
+
+  if (meta->accounted && core != NULL)
+  {
+    core->external_bytes = (core->external_bytes >= meta->size)
+        ? (core->external_bytes - meta->size)
+        : 0;
+    if (core->external_bytes < core->external_gc_threshold / 2)
+    {
+      gsize floor = (core->base_gc_threshold > 0)
+          ? core->base_gc_threshold
+          : (gsize) (256 * 1024);
+      core->external_gc_threshold = MAX (floor,
+          core->external_bytes + (core->external_bytes >> 1));
+    }
+    gum_quick_sync_qjs_memory_limit (core);
+  }
+
+  if (meta->real_free != NULL)
+    meta->real_free (rt, meta->real_opaque, ptr);
+  g_slice_free (GumExternalBufMeta, meta);
+}
+
 JSValue
 _gum_quick_array_buffer_new_external (JSContext * ctx,
                                       GumQuickCore * core,
@@ -1480,8 +1546,11 @@ _gum_quick_array_buffer_new_external (JSContext * ctx,
                                       size_t len,
                                       JSFreeArrayBufferDataFunc * free_func,
                                       void * opaque,
-                                      gboolean allow_transfer)
+                                      gboolean allow_transfer,
+                                      gboolean accounted)
 {
+  GumExternalBufMeta * meta;
+  gboolean freed = FALSE;
   JSValue ab;
 
   /* Unconditionally takes ownership of @data: every error path invokes
@@ -1493,16 +1562,105 @@ _gum_quick_array_buffer_new_external (JSContext * ctx,
     return JS_NewArrayBufferCopy (ctx, NULL, 0);
   }
 
-  ab = JS_NewArrayBuffer (ctx, (uint8_t *) data, len, free_func, opaque, FALSE);
-  if (JS_IsException (ab))
-  {
-    if (data != NULL && free_func != NULL)
-      free_func (JS_GetRuntime (ctx), opaque, data);
-    return JS_EXCEPTION;
-  }
-
   if (core == NULL)
     core = JS_GetContextOpaque (ctx);
+
+  if (!accounted || core == NULL)
+  {
+    ab = JS_NewArrayBuffer (ctx, (uint8_t *) data, len, free_func, opaque, FALSE);
+    if (JS_IsException (ab))
+    {
+      if (data != NULL && free_func != NULL)
+        free_func (JS_GetRuntime (ctx), opaque, data);
+      return JS_EXCEPTION;
+    }
+    if (core != NULL && core->external_ab_atom != JS_ATOM_NULL)
+    {
+      if (JS_DefinePropertyValue (ctx, ab, core->external_ab_atom,
+          JS_NewInt32 (ctx, allow_transfer ? 1 : 2), 0) < 0)
+      {
+        JS_FreeValue (ctx, ab);
+        return JS_EXCEPTION;
+      }
+    }
+    return ab;
+  }
+
+  if (core->rt != NULL)
+  {
+    gboolean over_gc = (core->external_gc_threshold > 0 &&
+        len <= G_MAXSIZE - core->external_bytes &&
+        core->external_bytes + len >= core->external_gc_threshold);
+    gboolean over_limit = (core->memory_limit > 0 &&
+        (len > core->memory_limit ||
+         core->external_bytes > core->memory_limit - len));
+
+    if (!core->in_external_gc && (over_gc || over_limit))
+    {
+      gsize floor = (core->base_gc_threshold > 0)
+          ? core->base_gc_threshold
+          : (gsize) (256 * 1024);
+      core->in_external_gc = TRUE;
+      JS_RunGC (core->rt);
+      core->in_external_gc = FALSE;
+      core->external_gc_threshold = core->external_bytes +
+          MAX (floor, core->external_bytes >> 1);
+    }
+
+    if (core->memory_limit > 0 &&
+        (len > core->memory_limit ||
+         core->external_bytes > core->memory_limit - len))
+    {
+      if (data != NULL && free_func != NULL)
+        free_func (JS_GetRuntime (ctx), opaque, data);
+      /* Briefly lift limit so InternalError("out of memory") can allocate instead of becoming null. */
+      JS_SetMemoryLimit (core->rt, 0);
+      JS_ThrowInternalError (ctx, "out of memory");
+      gum_quick_sync_qjs_memory_limit (core);
+      return JS_EXCEPTION;
+    }
+  }
+
+  meta = g_slice_new0 (GumExternalBufMeta);
+  meta->core = core;
+  meta->size = len;
+  meta->real_free = free_func;
+  meta->real_opaque = opaque;
+  meta->freed_flag = &freed;
+  meta->accounted = (accounted && core != NULL);
+
+  if (meta->accounted)
+  {
+    core->external_bytes += len;
+    gum_quick_sync_qjs_memory_limit (core);
+  }
+
+  ab = JS_NewArrayBuffer (ctx, (uint8_t *) data, len,
+      gum_external_ab_free, meta, FALSE);
+  if (!freed)
+    meta->freed_flag = NULL;
+
+  if (JS_IsException (ab))
+  {
+    gboolean was_oom = FALSE;
+    if (meta->accounted && core != NULL && core->memory_limit > 0 &&
+        core->rt != NULL)
+    {
+      JSValue exc = JS_GetException (ctx);
+      was_oom = JS_IsNull (exc);
+      if (!was_oom)
+        JS_Throw (ctx, exc);
+    }
+    if (!freed)
+      gum_external_ab_free (JS_GetRuntime (ctx), meta, data);
+    if (was_oom)
+    {
+      JS_SetMemoryLimit (core->rt, 0);
+      JS_ThrowInternalError (ctx, "out of memory");
+      gum_quick_sync_qjs_memory_limit (core);
+    }
+    return JS_EXCEPTION;
+  }
 
   if (core != NULL && core->external_ab_atom != JS_ATOM_NULL)
   {
@@ -1536,7 +1694,7 @@ _gum_quick_array_buffer_new_take_slice (JSContext * ctx,
     if (shrunk != NULL)
       stolen = shrunk;
     return _gum_quick_array_buffer_new_external (ctx, core, stolen,
-        used_size, _gum_quick_array_buffer_free, stolen, TRUE);
+        used_size, _gum_quick_array_buffer_free, stolen, TRUE, TRUE);
   }
 
   return JS_NewArrayBufferCopy (ctx, *buf_slot, used_size);
@@ -2133,6 +2291,8 @@ _gum_quick_try_unwrap (JSValue val,
     JSClassID cur = concrete_class;
     while (cur != klass)
     {
+      if (core->subclasses == NULL)
+        return FALSE;
       cur = GPOINTER_TO_SIZE (g_hash_table_lookup (
           core->subclasses, GSIZE_TO_POINTER (cur)));
       if (cur == 0)
@@ -2183,6 +2343,8 @@ _gum_quick_create_subclass (JSContext * ctx,
   proto = JS_NewObjectProto (ctx, parent_prototype);
   JS_SetClassProto (ctx, id, proto);
 
+  if (core->subclasses == NULL)
+    core->subclasses = g_hash_table_new (NULL, NULL);
   g_hash_table_insert (core->subclasses, GSIZE_TO_POINTER (id),
       GSIZE_TO_POINTER (parent_class));
 

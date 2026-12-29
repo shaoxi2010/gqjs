@@ -168,7 +168,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_read_all_bytes)
     return _gum_quick_throw_error (ctx, &error);
 
   return _gum_quick_array_buffer_new_external (ctx, core, (uint8_t *) contents,
-      length, _gum_quick_array_buffer_free, contents, TRUE);
+      length, _gum_quick_array_buffer_free, contents, TRUE, TRUE);
 }
 
 static JSValue
@@ -942,7 +942,7 @@ gum_quick_read_contents_build (JSContext * ctx,
   {
     gchar * stolen = g_steal_pointer (&b->contents);
     val = _gum_quick_array_buffer_new_external (ctx, core, (uint8_t *) stolen,
-        b->length, _gum_quick_array_buffer_free, stolen, TRUE);
+        b->length, _gum_quick_array_buffer_free, stolen, TRUE, TRUE);
   }
 
   return val;
