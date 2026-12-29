@@ -91,10 +91,8 @@ static void cli_signal_watcher_stop(CliSignalWatcher *sw) {
         g_source_unref(sw->sigterm_src);
         sw->sigterm_src = NULL;
     }
-    if (sw->vm != NULL) {
-        gum_quick_vm_set_external_signal(sw->vm, SIGINT, NULL, NULL, NULL);
-        gum_quick_vm_set_external_signal(sw->vm, SIGTERM, NULL, NULL, NULL);
-    }
+    /* Do NOT reset set_external_signal(..., NULL) here: that would spawn gmain
+     * for active Os.Unix.onSignal() watchers right before gum_quick_vm_close(). */
     g_clear_pointer(&sw->ctx, g_main_context_unref);
 }
 
