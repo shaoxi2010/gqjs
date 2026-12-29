@@ -28,11 +28,9 @@ struct _GumMemoryVfs
 G_GNUC_INTERNAL GumMemoryVfs * gum_memory_vfs_new (void);
 G_GNUC_INTERNAL void gum_memory_vfs_free (GumMemoryVfs * self);
 
-G_GNUC_INTERNAL const gchar * gum_memory_vfs_add_file (GumMemoryVfs * self,
+G_GNUC_INTERNAL gchar * gum_memory_vfs_add_file (GumMemoryVfs * self,
     gpointer contents, gsize size);
 G_GNUC_INTERNAL void gum_memory_vfs_remove_file (GumMemoryVfs * self,
-    const gchar * path);
-G_GNUC_INTERNAL GBytes * gum_memory_vfs_dup_file_contents (GumMemoryVfs * self,
     const gchar * path);
 
 G_GNUC_INTERNAL gchar * gum_memory_vfs_contents_to_string (
