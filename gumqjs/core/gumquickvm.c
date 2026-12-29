@@ -140,8 +140,29 @@ _gum_quick_vm_is_live (GumQuickVm * self)
 gboolean
 _gum_quick_vm_is_on_js_thread (GumQuickVm * self)
 {
+  GMainContext * js_ctx;
+
   if (g_atomic_int_get (&self->closed))
     return FALSE;
+
+  js_ctx = self->js_context;
+  if (js_ctx != NULL)
+  {
+    if (g_main_context_is_owner (js_ctx))
+      return TRUE;
+    if (g_atomic_pointer_get (&self->owner_thread) == g_thread_self ())
+    {
+      /* Confirm another thread has not acquired js_ctx (e.g. g_main_loop_run)
+       * since owner_thread was recorded. */
+      if (g_main_context_acquire (js_ctx))
+      {
+        g_main_context_release (js_ctx);
+        return TRUE;
+      }
+      return FALSE;
+    }
+    return FALSE;
+  }
 
   return g_atomic_pointer_get (&self->owner_thread) == g_thread_self ();
 }
@@ -190,6 +211,8 @@ _gum_quick_vm_run_on_js_context (GumQuickVm * self,
 static gboolean
 gum_quick_vm_run_async_job (GumVmAsyncJob * job)
 {
+  if (g_main_context_is_owner (job->js_ctx))
+    g_atomic_pointer_set (&job->vm->owner_thread, g_thread_self ());
   g_main_context_push_thread_default (job->js_ctx);
   job->func (job->vm, job->data);
   g_main_context_pop_thread_default (job->js_ctx);
@@ -235,6 +258,7 @@ _gum_quick_vm_post_job (GumQuickVm * self,
   job->destroy = destroy;
 
   src = g_idle_source_new ();
+  g_source_set_priority (src, G_PRIORITY_DEFAULT);
   g_source_set_callback (src, (GSourceFunc) gum_quick_vm_run_async_job, job,
       (GDestroyNotify) gum_quick_vm_async_job_free);
   g_source_attach (src, js_ctx);
@@ -281,6 +305,8 @@ gum_quick_vm_sync_job_source_destroy (GumVmSyncJob * job)
 static gboolean
 gum_quick_vm_run_sync_job (GumVmSyncJob * job)
 {
+  if (g_main_context_is_owner (job->js_ctx))
+    g_atomic_pointer_set (&job->vm->owner_thread, g_thread_self ());
   g_main_context_push_thread_default (job->js_ctx);
   job->func (job->vm, job->data);
   g_main_context_pop_thread_default (job->js_ctx);
@@ -309,11 +335,26 @@ _gum_quick_vm_run_sync (GumQuickVm * self,
 
   js_ctx = g_main_context_ref (self->js_context);
 
-  if (_gum_quick_vm_is_on_js_thread (self))
+  if (g_main_context_is_owner (js_ctx))
+  {
+    g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
+    g_main_context_push_thread_default (js_ctx);
+    func (self, data);
+    g_main_context_pop_thread_default (js_ctx);
+    g_main_context_unref (js_ctx);
+    return TRUE;
+  }
+
+  /* If caller is the recorded owner and js_ctx is currently unowned, hold
+   * js_ctx acquired across inline execution so no other thread can concurrently
+   * enter g_main_loop_run() mid-call. */
+  if (g_atomic_pointer_get (&self->owner_thread) == g_thread_self () &&
+      g_main_context_acquire (js_ctx))
   {
     g_main_context_push_thread_default (js_ctx);
     func (self, data);
     g_main_context_pop_thread_default (js_ctx);
+    g_main_context_release (js_ctx);
     g_main_context_unref (js_ctx);
     return TRUE;
   }
@@ -337,6 +378,7 @@ _gum_quick_vm_run_sync (GumQuickVm * self,
   g_cond_init (&job->cond);
 
   src = g_idle_source_new ();
+  g_source_set_priority (src, G_PRIORITY_DEFAULT);
   job->source = src;
   g_source_set_callback (src, (GSourceFunc) gum_quick_vm_run_sync_job, job,
       (GDestroyNotify) gum_quick_vm_sync_job_source_destroy);
@@ -387,6 +429,8 @@ gum_quick_vm_init (GumQuickVm * self)
   self->deferred_free_vals = g_array_new (FALSE, FALSE, sizeof (JSValue));
   self->pending_sync_sources = g_ptr_array_new_with_free_func (
       (GDestroyNotify) g_source_unref);
+  self->env_overrides = g_hash_table_new_full (g_str_hash, g_str_equal,
+      g_free, g_free);
   self->native_module_policy = GUM_QUICK_NATIVE_MODULES_DISABLED;
   self->native_module_dirs = g_ptr_array_new_with_free_func (g_free);
   self->native_module_defs = g_hash_table_new_full (NULL, NULL, NULL,
@@ -632,7 +676,7 @@ static void
 gum_quick_vm_try_unload (GumQuickVm * self)
 {
   GumQuickScope scope;
-  gboolean success;
+  gboolean ready = FALSE;
 
   if (g_atomic_int_get (&self->unloaded))
     return;
@@ -659,13 +703,26 @@ gum_quick_vm_try_unload (GumQuickVm * self)
   _gum_quick_socket_flush (&self->builtins->socket);
   _gum_quick_file_flush (&self->builtins->file);
   _gum_quick_stream_flush (&self->builtins->stream);
-  success = _gum_quick_core_flush (&self->core,
-      (GumQuickFlushNotify) gum_quick_vm_try_unload,
-      g_object_ref (self), g_object_unref);
+  _gum_quick_core_flush (&self->core, NULL, NULL, NULL);
 
   _gum_quick_scope_leave (&scope);
 
-  if (success)
+  /* Latch readiness STRICTLY AFTER _gum_quick_scope_leave() drains microtasks
+   * so microtask side-effects cannot leave in-flight ops when JSRuntime frees. */
+  g_rec_mutex_lock (&self->scope_mutex);
+  if (self->core.usage_count == 0)
+  {
+    ready = TRUE;
+  }
+  else if (self->core.flush_notify == NULL)
+  {
+    self->core.flush_notify = (GumQuickFlushNotify) gum_quick_vm_try_unload;
+    self->core.flush_data = g_object_ref (self);
+    self->core.flush_data_destroy = g_object_unref;
+  }
+  g_rec_mutex_unlock (&self->scope_mutex);
+
+  if (ready)
   {
     gum_quick_vm_destroy_js_context (self);
 
@@ -767,6 +824,16 @@ gum_quick_vm_close_internal (GumQuickVm * self)
   {
     if (on_js && js_ctx != NULL)
     {
+      if (self->core.scope_depth > 0)
+      {
+        /* Re-entrant close inside an active JS callback: cannot destroy
+         * JSRuntime on the live QuickJS stack; request exit and defer unload. */
+        g_warning ("gum_quick_vm_close() called re-entrantly inside JS scope; deferring unload");
+        gum_quick_vm_set_interrupt_forever (self);
+        _gum_quick_vm_post_job (self, gum_quick_vm_do_start_unload, NULL, NULL);
+        g_clear_pointer (&js_ctx, g_main_context_unref);
+        return;
+      }
       g_main_context_push_thread_default (js_ctx);
       gum_quick_vm_do_start_unload (self, NULL);
       while (!g_atomic_int_get (&self->unloaded))
@@ -775,11 +842,27 @@ gum_quick_vm_close_internal (GumQuickVm * self)
     }
     else if (js_ctx != NULL)
     {
-      _gum_quick_vm_post_job (self, gum_quick_vm_do_start_unload, NULL, NULL);
-      g_mutex_lock (&self->unload_mutex);
-      while (!g_atomic_int_get (&self->unloaded))
-        g_cond_wait (&self->unload_cond, &self->unload_mutex);
-      g_mutex_unlock (&self->unload_mutex);
+      /* If nobody currently owns/pumps js_ctx (e.g. gum_quick_vm_run returned idle),
+       * acquire it and pump unload locally instead of deadlocking on unload_cond. */
+      if (g_main_context_acquire (js_ctx))
+      {
+        g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
+        on_js = TRUE;
+        g_main_context_push_thread_default (js_ctx);
+        gum_quick_vm_do_start_unload (self, NULL);
+        while (!g_atomic_int_get (&self->unloaded))
+          g_main_context_iteration (js_ctx, TRUE);
+        g_main_context_pop_thread_default (js_ctx);
+        g_main_context_release (js_ctx);
+      }
+      else
+      {
+        _gum_quick_vm_post_job (self, gum_quick_vm_do_start_unload, NULL, NULL);
+        g_mutex_lock (&self->unload_mutex);
+        while (!g_atomic_int_get (&self->unloaded))
+          g_cond_wait (&self->unload_cond, &self->unload_mutex);
+        g_mutex_unlock (&self->unload_mutex);
+      }
     }
   }
   else
@@ -895,6 +978,7 @@ gum_quick_vm_finalize (GObject * object)
   g_clear_pointer (&self->error_box, gum_error_handler_box_unref);
   g_strfreev (self->script_args);
   g_free (self->script_path);
+  g_clear_pointer (&self->env_overrides, g_hash_table_unref);
   g_cond_clear (&self->activity_cond);
   g_mutex_clear (&self->state_mutex);
   g_mutex_clear (&self->process_mutex);
@@ -1011,16 +1095,30 @@ gum_quick_vm_new (GMainContext * context,
 {
   GumQuickVm * self;
   GumInitContextOp init_op = { 0 };
+  gboolean acquired = FALSE;
 
   self = g_object_new (GUM_TYPE_QUICK_VM, NULL);
-  g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
   self->js_context = (context != NULL)
       ? g_main_context_ref (context)
       : g_main_context_ref_thread_default ();
 
+  /* Only bind owner_thread to caller when caller owns or can acquire js_context;
+   * if another thread actively drives context, route init onto that thread. */
+  if (context == NULL || g_main_context_is_owner (self->js_context))
+  {
+    g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
+  }
+  else if (g_main_context_acquire (self->js_context))
+  {
+    acquired = TRUE;
+    g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
+  }
+
   if (!_gum_quick_vm_run_sync (self, gum_quick_vm_do_init_context, &init_op) ||
       !init_op.ok)
   {
+    if (acquired)
+      g_main_context_release (self->js_context);
     if (init_op.error != NULL)
       g_propagate_error (error, init_op.error);
     else
@@ -1030,7 +1128,145 @@ gum_quick_vm_new (GMainContext * context,
     return NULL;
   }
 
+  if (acquired)
+    g_main_context_release (self->js_context);
+
   return self;
+}
+
+/* ── Thread-safe Per-VM Environment Overlay ─────────────────────────────── */
+
+gchar *
+_gum_quick_vm_getenv (GumQuickVm * self,
+                      const gchar * name)
+{
+  gchar * out = NULL;
+  gpointer val = NULL;
+  gboolean found = FALSE;
+
+  if (self != NULL)
+  {
+    g_mutex_lock (&self->process_mutex);
+    if (self->env_overrides != NULL)
+      found = g_hash_table_lookup_extended (self->env_overrides, name, NULL, &val);
+    if (found)
+      out = (val != NULL) ? g_strdup ((const gchar *) val) : NULL;
+    g_mutex_unlock (&self->process_mutex);
+    if (found)
+      return out;
+  }
+
+  {
+    const gchar * sys = g_getenv (name);
+    return (sys != NULL) ? g_strdup (sys) : NULL;
+  }
+}
+
+gboolean
+_gum_quick_vm_setenv (GumQuickVm * self,
+                      const gchar * name,
+                      const gchar * value,
+                      gboolean overwrite)
+{
+  if (self == NULL)
+    return FALSE;
+
+  g_mutex_lock (&self->process_mutex);
+  if (!overwrite)
+  {
+    gpointer existing = NULL;
+    gboolean found = g_hash_table_lookup_extended (self->env_overrides, name,
+        NULL, &existing);
+    if ((found && existing != NULL) || (!found && g_getenv (name) != NULL))
+    {
+      g_mutex_unlock (&self->process_mutex);
+      return TRUE;
+    }
+  }
+  g_hash_table_replace (self->env_overrides, g_strdup (name), g_strdup (value));
+  g_mutex_unlock (&self->process_mutex);
+  return TRUE;
+}
+
+void
+_gum_quick_vm_unsetenv (GumQuickVm * self,
+                        const gchar * name)
+{
+  if (self == NULL)
+    return;
+
+  g_mutex_lock (&self->process_mutex);
+  g_hash_table_replace (self->env_overrides, g_strdup (name), NULL);
+  g_mutex_unlock (&self->process_mutex);
+}
+
+gchar **
+_gum_quick_vm_listenv (GumQuickVm * self)
+{
+  GHashTable * merged = g_hash_table_new_full (g_str_hash, g_str_equal,
+      g_free, NULL);
+  gchar ** sys_env = g_listenv ();
+  GPtrArray * out = g_ptr_array_new ();
+  GHashTableIter iter;
+  gpointer k, v;
+
+  if (sys_env != NULL)
+  {
+    for (gchar ** p = sys_env; *p != NULL; p++)
+      g_hash_table_add (merged, g_strdup (*p));
+    g_strfreev (sys_env);
+  }
+
+  if (self != NULL)
+  {
+    g_mutex_lock (&self->process_mutex);
+    if (self->env_overrides != NULL)
+    {
+      g_hash_table_iter_init (&iter, self->env_overrides);
+      while (g_hash_table_iter_next (&iter, &k, &v))
+      {
+        if (v == NULL)
+          g_hash_table_remove (merged, k);
+        else
+          g_hash_table_add (merged, g_strdup ((const gchar *) k));
+      }
+    }
+    g_mutex_unlock (&self->process_mutex);
+  }
+
+  g_hash_table_iter_init (&iter, merged);
+  while (g_hash_table_iter_next (&iter, &k, NULL))
+    g_ptr_array_add (out, g_strdup ((const gchar *) k));
+  g_ptr_array_add (out, NULL);
+
+  g_hash_table_unref (merged);
+  return (gchar **) g_ptr_array_free (out, FALSE);
+}
+
+void
+_gum_quick_vm_apply_env_overrides (GumQuickVm * self,
+                                   GSubprocessLauncher * launcher)
+{
+  GHashTableIter iter;
+  gpointer k, v;
+
+  if (self == NULL || launcher == NULL)
+    return;
+
+  g_mutex_lock (&self->process_mutex);
+  if (self->env_overrides != NULL)
+  {
+    g_hash_table_iter_init (&iter, self->env_overrides);
+    while (g_hash_table_iter_next (&iter, &k, &v))
+    {
+      if (v == NULL)
+        g_subprocess_launcher_unsetenv (launcher, (const gchar *) k);
+      else
+        g_subprocess_launcher_setenv (launcher, (const gchar *) k,
+            (const gchar *) v, TRUE);
+    }
+  }
+  g_mutex_unlock (&self->process_mutex);
 }
 
 void

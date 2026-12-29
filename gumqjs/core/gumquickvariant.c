@@ -8,6 +8,7 @@
 #include "gumquickvariant.h"
 
 #include "gumquickvalue.h"
+#include "gumquickvm-priv.h"
 
 #include <errno.h>
 #include <math.h>
@@ -118,7 +119,7 @@ gumjs_variant_construct (JSContext * ctx,
   JSValue val;
   GError * error = NULL;
   GVariant * v;
-  JSValue proto, res;
+  JSValue res;
 
   if (JS_IsUndefined (new_target))
     return JS_ThrowTypeError (ctx, "Variant constructor requires 'new'");
@@ -145,23 +146,44 @@ gumjs_variant_construct (JSContext * ctx,
     return res;
   }
 
-  v = _gum_quick_js_to_variant_typed (ctx, val, G_VARIANT_TYPE (type_str),
-      core, &error);
+  /* Explicit new Variant('v', existingVariant) preserves nested v-in-v boxing
+   * (e.g. for D-Bus Properties.Set(ssv) on a 'v'-typed property). */
+  if (g_variant_type_equal (G_VARIANT_TYPE (type_str), G_VARIANT_TYPE_VARIANT))
+  {
+    GVariant * existing = gum_quick_variant_from_object (ctx, val);
+    if (existing != NULL)
+    {
+      v = g_variant_ref_sink (g_variant_new_variant (existing));
+    }
+    else
+    {
+      v = _gum_quick_js_to_variant_typed (ctx, val, G_VARIANT_TYPE (type_str),
+          core, &error);
+    }
+  }
+  else
+  {
+    v = _gum_quick_js_to_variant_typed (ctx, val, G_VARIANT_TYPE (type_str),
+        core, &error);
+  }
   _gum_quick_args_destroy (&args);
   if (v == NULL)
+  {
+    if (JS_HasException (ctx))
+    {
+      g_clear_error (&error);
+      return JS_EXCEPTION;
+    }
     return _gum_quick_throw_error (ctx, &error);
+  }
 
-  proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
-  if (JS_IsException (proto))
+  res = _gum_quick_create_instance (ctx, new_target, core->variant_class, core);
+  if (JS_IsException (res))
   {
     g_variant_unref (v);
     return JS_EXCEPTION;
   }
-
-  res = gum_quick_variant_wrap_proto (ctx, proto, core, v);
-  JS_FreeValue (ctx, proto);
-  g_variant_unref (v);
+  JS_SetOpaque (res, v);
   return res;
 }
 
@@ -389,6 +411,8 @@ gumjs_variant_children (JSContext * ctx,
         g_variant_get_type_string (v));
 
   n = g_variant_n_children (v);
+  if (n > GUM_QUICK_VARIANT_MAX_ARRAY_LEN)
+    return JS_ThrowRangeError (ctx, "GVariant container exceeds maximum length");
   arr = JS_NewArray (ctx);
   if (JS_IsException (arr))
     return JS_EXCEPTION;
@@ -556,7 +580,7 @@ _gum_quick_variant_init (GumQuickCore * core,
   JS_SetPropertyFunctionList (ctx, proto, gumjs_variant_entries,
       G_N_ELEMENTS (gumjs_variant_entries));
   JS_DefinePropertyValueStr (ctx, ns, gumjs_variant_def.class_name, ctor,
-      JS_PROP_C_W_E);
+      JS_PROP_C_W_E | JS_PROP_THROW);
 }
 
 static gboolean
@@ -593,19 +617,43 @@ variant_set_js_exception_error (JSContext * ctx,
   if (JS_HasException (ctx))
   {
     JSValue exc = JS_GetException (ctx);
-    const char * msg = JS_ToCString (ctx, exc);
-    if (msg == NULL && JS_HasException (ctx))
-      JS_FreeValue (ctx, JS_GetException (ctx));
-    g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT, "%s",
-        msg != NULL ? msg : fallback);
-    if (msg != NULL)
-      JS_FreeCString (ctx, msg);
+    if (JS_IsUncatchableError (ctx, exc))
+    {
+      /* Never swallow uncatchable termination exceptions (Process.exit/terminate). */
+      JS_Throw (ctx, exc);
+      return FALSE;
+    }
+    _gum_quick_set_error_from_exception (ctx, exc, error);
     JS_FreeValue (ctx, exc);
   }
   else
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
         fallback);
+  }
+  return FALSE;
+}
+
+static gboolean
+variant_is_rejected_non_plain_object (JSContext * ctx,
+                                      JSValueConst val,
+                                      GumQuickCore * core)
+{
+  JSClassID cid;
+
+  if (JS_IsError (ctx, val) || (int) JS_PromiseState (ctx, val) != -1)
+    return TRUE;
+
+  if (core == NULL)
+    core = JS_GetContextOpaque (ctx);
+  if (core == NULL)
+    return FALSE;
+
+  cid = JS_GetClassID (val);
+  for (guint i = 0; i < core->n_non_dict_classes; i++)
+  {
+    if (core->non_dict_classes[i] != 0 && cid == core->non_dict_classes[i])
+      return TRUE;
   }
   return FALSE;
 }
@@ -721,6 +769,14 @@ gum_quick_variant_to_js_depth (JSContext * ctx,
             rc = JS_DefinePropertyValueStr (ctx, obj,
                 g_variant_get_string (kv, NULL), jv, JS_PROP_C_W_E);
           }
+          else if (g_variant_classify (kv) == G_VARIANT_CLASS_BYTE)
+          {
+            gchar num_buf[8];
+            g_snprintf (num_buf, sizeof (num_buf), "%u",
+                (guint) g_variant_get_byte (kv));
+            rc = JS_DefinePropertyValueStr (ctx, obj, num_buf, jv,
+                JS_PROP_C_W_E);
+          }
           else
           {
             gchar * printed = g_variant_print (kv, FALSE);
@@ -747,6 +803,8 @@ gum_quick_variant_to_js_depth (JSContext * ctx,
     case G_VARIANT_CLASS_DICT_ENTRY:
     {
       gsize n = g_variant_n_children (value);
+      if (n > GUM_QUICK_VARIANT_MAX_ARRAY_LEN)
+        return JS_ThrowRangeError (ctx, "GVariant array exceeds maximum length");
       JSValue arr = JS_NewArray (ctx);
       if (JS_IsException (arr))
         return JS_EXCEPTION;
@@ -989,6 +1047,13 @@ js_to_variant_depth (JSContext * ctx,
       uint32_t count = 0;
       GVariantBuilder b;
 
+      if (variant_is_rejected_non_plain_object (ctx, value, NULL))
+      {
+        g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+            "cannot convert non-plain built-in object (Promise/Map/Set/Date/RegExp/Error) to GVariant");
+        return NULL;
+      }
+
       if (JS_GetOwnPropertyNames (ctx, &props, &count, value,
           JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0)
       {
@@ -1156,7 +1221,8 @@ js_dict_key_to_variant (JSContext * ctx,
 
   if (g_variant_type_equal (kt, G_VARIANT_TYPE_BOOLEAN))
   {
-    const char * ks = JS_ToCString (ctx, kjs);
+    size_t klen = 0;
+    const char * ks = JS_ToCStringLen (ctx, &klen, kjs);
     GVariant * kv = NULL;
 
     if (ks == NULL)
@@ -1165,9 +1231,9 @@ js_dict_key_to_variant (JSContext * ctx,
           error);
       return NULL;
     }
-    if (strcmp (ks, "true") == 0)
+    if (klen == 4 && memcmp (ks, "true", 4) == 0)
       kv = g_variant_ref_sink (g_variant_new_boolean (TRUE));
-    else if (strcmp (ks, "false") == 0)
+    else if (klen == 5 && memcmp (ks, "false", 5) == 0)
       kv = g_variant_ref_sink (g_variant_new_boolean (FALSE));
     else
       g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
@@ -1260,7 +1326,8 @@ js_dict_key_to_variant (JSContext * ctx,
 
   if (g_variant_type_equal (kt, G_VARIANT_TYPE_DOUBLE))
   {
-    const char * ks = JS_ToCString (ctx, kjs);
+    size_t klen = 0;
+    const char * ks = JS_ToCStringLen (ctx, &klen, kjs);
     gchar * end = NULL;
     double d;
 
@@ -1270,8 +1337,15 @@ js_dict_key_to_variant (JSContext * ctx,
           error);
       return NULL;
     }
+    if (klen == 0 || memchr (ks, '\0', klen) != NULL || g_ascii_isspace (ks[0]))
+    {
+      JS_FreeCString (ctx, ks);
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "invalid double dictionary key");
+      return NULL;
+    }
     d = g_ascii_strtod (ks, &end);
-    if (end == ks || *end != '\0' || g_ascii_isspace (ks[0]))
+    if (end == ks || *end != '\0')
     {
       JS_FreeCString (ctx, ks);
       g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
@@ -1650,10 +1724,11 @@ js_to_variant_typed_depth (JSContext * ctx,
       JSPropertyEnum * props = NULL;
       uint32_t count = 0;
 
-      if (!JS_IsObject (val) || JS_IsArray (val) || JS_IsFunction (ctx, val))
+      if (!JS_IsObject (val) || JS_IsArray (val) || JS_IsFunction (ctx, val) ||
+          variant_is_rejected_non_plain_object (ctx, val, core))
       {
         g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-            "expected object for dictionary");
+            "expected plain object for dictionary");
         return NULL;
       }
 

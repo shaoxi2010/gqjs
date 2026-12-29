@@ -14,9 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* quickjs-ng v0.9.0 BC_VERSION */
-#define GUM_QUICKJS_BYTECODE_MAGIC 19
-#define GUM_QUICK_RUNTIME_PREFIX "/gumqjs/runtime"
 #define GUM_QUICK_RUNTIME_ENTRYPOINT "entrypoint.js"
 
 static GResource * gum_quick_get_runtime_resource (void);
@@ -183,6 +180,22 @@ gum_es_program_load_runtime (GumESProgram * self,
   }
 
   JS_FreeValue (ctx, promise);
+
+  /* Built-in runtime modules are now linked in QuickJS; drop their source
+   * assets so external scripts cannot import them and RAM is reclaimed. */
+  if (self->es_assets != NULL)
+  {
+    GHashTableIter iter;
+    gpointer key;
+    g_hash_table_iter_init (&iter, self->es_assets);
+    while (g_hash_table_iter_next (&iter, &key, NULL))
+    {
+      if (g_str_has_prefix ((const gchar *) key, GUM_QUICK_RUNTIME_PREFIX "/"))
+        g_hash_table_iter_remove (&iter);
+    }
+  }
+  g_clear_pointer (&self->runtime, gum_es_asset_unref);
+
   return TRUE;
 }
 
@@ -515,11 +528,27 @@ gum_es_compile_bytecode (const gchar * name,
   rt = JS_NewRuntime ();
   ctx = JS_NewContext (rt);
 
-  if (name[0] == '/' || name[0] == '<' ||
-      g_str_has_suffix (name, ".js") || g_str_has_suffix (name, ".mjs"))
+  /* Strip any build-host directory prefix to a portable basename so AOT .qjs
+   * bytecode resolves relative imports against runtime script_path. */
+  if (name == NULL || name[0] == '\0')
+  {
+    filename = g_strdup ("<compile>");
+  }
+  else if (name[0] == '<')
+  {
     filename = g_strdup (name);
+  }
   else
-    filename = g_strconcat (name, ".js", NULL);
+  {
+    gchar * base = g_path_get_basename (name);
+    if (g_str_has_suffix (base, ".js") || g_str_has_suffix (base, ".mjs"))
+      filename = base;
+    else
+    {
+      filename = g_strconcat (base, ".js", NULL);
+      g_free (base);
+    }
+  }
 
   /* Single-file ESM compilation: record raw specifiers; load deps at runtime. */
   JS_SetModuleLoaderFunc (rt, gum_compile_stub_normalize,
@@ -595,7 +624,7 @@ gum_load_module (JSContext * ctx,
     GumQuickCore * core = JS_GetContextOpaque (ctx);
     GumQuickVm * vm = (core != NULL) ? core->vm : NULL;
 
-    if (vm != NULL && (g_str_has_suffix (module_name, ".so") ||
+    if (vm != NULL && (_gum_quick_is_native_module_path (module_name) ||
         _gum_quick_host_is_preloaded_native (vm, module_name)))
     {
       return _gum_quick_host_load_native_esm (vm, ctx, module_name);
@@ -641,6 +670,7 @@ _gum_quick_populate_import_meta (JSContext * ctx,
   JSValue meta;
   gchar * url = NULL;
   gchar * dir = NULL;
+  gchar * file = NULL;
 
   meta = JS_GetImportMeta (ctx, mod);
   if (JS_IsException (meta))
@@ -660,6 +690,7 @@ _gum_quick_populate_import_meta (JSContext * ctx,
     if (url == NULL)
       url = g_strconcat ("file://", name, NULL);
     dir = g_path_get_dirname (name);
+    file = g_strdup (name);
   }
   else
   {
@@ -668,7 +699,7 @@ _gum_quick_populate_import_meta (JSContext * ctx,
     if (url == NULL)
       url = g_strconcat ("file://", abs, NULL);
     dir = g_path_get_dirname (abs);
-    g_free (abs);
+    file = abs;
   }
 
   {
@@ -683,6 +714,14 @@ _gum_quick_populate_import_meta (JSContext * ctx,
         JS_DefinePropertyValueStr (ctx, meta, "dirname", dir_val, JS_PROP_C_W_E) < 0)
       JS_FreeValue (ctx, JS_GetException (ctx));
   }
+  if (file != NULL)
+  {
+    JSValue file_val = JS_NewString (ctx, file);
+    if (JS_IsException (file_val) ||
+        JS_DefinePropertyValueStr (ctx, meta, "filename", file_val, JS_PROP_C_W_E) < 0)
+      JS_FreeValue (ctx, JS_GetException (ctx));
+  }
+  g_free (file);
   g_free (dir);
   g_free (url);
   JS_FreeValue (ctx, meta);
@@ -762,7 +801,9 @@ gum_try_regular_file (const gchar * path)
 }
 
 static gchar *
-gum_resolve_disk_module_path (const gchar * candidate)
+gum_resolve_disk_module_path (const gchar * candidate,
+                              gboolean allow_native,
+                              gboolean report_disabled_native)
 {
   static const gchar * const extensions[] = { ".js", ".mjs" };
   gchar * found;
@@ -770,8 +811,10 @@ gum_resolve_disk_module_path (const gchar * candidate)
   if (candidate == NULL || !g_path_is_absolute (candidate))
     return NULL;
 
-  if (g_str_has_suffix (candidate, ".so"))
-    return _gum_quick_host_resolve_native_path (candidate, FALSE);
+  if (_gum_quick_is_native_module_path (candidate))
+    return (allow_native || report_disabled_native)
+        ? _gum_quick_host_resolve_native_path (candidate, FALSE)
+        : NULL;
 
   found = gum_try_regular_file (candidate);
   if (found != NULL)
@@ -786,9 +829,12 @@ gum_resolve_disk_module_path (const gchar * candidate)
       return found;
   }
 
-  found = _gum_quick_host_resolve_native_path (candidate, FALSE);
-  if (found != NULL)
-    return found;
+  if (allow_native)
+  {
+    found = _gum_quick_host_resolve_native_path (candidate, FALSE);
+    if (found != NULL)
+      return found;
+  }
 
   if (g_file_test (candidate, G_FILE_TEST_IS_DIR))
   {
@@ -801,6 +847,7 @@ gum_resolve_disk_module_path (const gchar * candidate)
         return found;
     }
 
+    if (allow_native)
     {
       gchar * idx_base = g_strconcat (candidate, "/index", NULL);
       found = _gum_quick_host_resolve_native_path (idx_base, FALSE);
@@ -809,6 +856,12 @@ gum_resolve_disk_module_path (const gchar * candidate)
         return found;
     }
   }
+
+  /* When native modules are disabled, only probe .so after all JS candidates
+   * (including dir/index.js) fail so .so never shadows JS, yet importing a
+   * native-only stem surfaces a clear "disabled" policy error. */
+  if (!allow_native && report_disabled_native)
+    return _gum_quick_host_resolve_native_path (candidate, TRUE);
 
   return NULL;
 }
@@ -834,7 +887,7 @@ gum_resolve_installed_js_module (const gchar * subpath)
   {
     gchar * base_dir = g_canonicalize_filename (dirs[i], NULL);
     gchar * cand = g_build_filename (base_dir, subpath, NULL);
-    gchar * resolved = gum_resolve_disk_module_path (cand);
+    gchar * resolved = gum_resolve_disk_module_path (cand, FALSE, FALSE);
     g_free (cand);
     g_free (base_dir);
     if (resolved != NULL)
@@ -842,6 +895,16 @@ gum_resolve_installed_js_module (const gchar * subpath)
   }
 
   return NULL;
+}
+
+static gboolean
+gum_es_asset_is_accessible (const gchar * base_name,
+                            const gchar * asset_name)
+{
+  if (g_str_has_prefix (asset_name, GUM_QUICK_RUNTIME_PREFIX "/"))
+    return (base_name != NULL &&
+        g_str_has_prefix (base_name, GUM_QUICK_RUNTIME_PREFIX "/"));
+  return TRUE;
 }
 
 static char *
@@ -853,6 +916,7 @@ gum_normalize_module_name (JSContext * ctx,
   GumESProgram * self = opaque;
   GumQuickCore * core = JS_GetContextOpaque (ctx);
   GumQuickVm * vm = (core != NULL) ? core->vm : NULL;
+  gboolean allow_native = _gum_quick_host_allows_native_modules (vm);
   gboolean is_relative;
   char * result;
   const char * base_dir_end;
@@ -869,7 +933,55 @@ gum_normalize_module_name (JSContext * ctx,
   {
     GumESAsset * asset = g_hash_table_lookup (self->es_assets, name);
     if (asset != NULL)
+    {
+      if (!gum_es_asset_is_accessible (base_name, asset->name))
+      {
+        JS_ThrowReferenceError (ctx, "cannot import internal runtime module '%s'",
+            name);
+        return NULL;
+      }
       return js_strdup (ctx, asset->name);
+    }
+
+    if (g_str_has_prefix (name, GUM_QUICK_RUNTIME_PREFIX "/") &&
+        !gum_es_asset_is_accessible (base_name, name))
+    {
+      JS_ThrowReferenceError (ctx, "cannot import internal runtime module '%s'",
+          name);
+      return NULL;
+    }
+
+    if (g_str_has_prefix (name, "file://"))
+    {
+      gchar * uri_path = g_filename_from_uri (name, NULL, NULL);
+      if (uri_path != NULL)
+      {
+        gchar * canon = g_canonicalize_filename (uri_path, NULL);
+        gboolean allowed = (canon != NULL &&
+            gum_es_asset_is_accessible (base_name, canon));
+        if (!allowed)
+        {
+          g_free (canon);
+          g_free (uri_path);
+          JS_ThrowReferenceError (ctx,
+              "cannot import internal runtime module '%s'", name);
+          return NULL;
+        }
+        gchar * disk = gum_resolve_disk_module_path (canon, allow_native, TRUE);
+        if (disk != NULL)
+        {
+          result = js_strdup (ctx, disk);
+          g_free (disk);
+        }
+        else
+        {
+          result = js_strdup (ctx, canon);
+        }
+        g_free (canon);
+        g_free (uri_path);
+        return result;
+      }
+    }
 
     if (g_str_has_prefix (name, "gumqjs/"))
     {
@@ -896,7 +1008,7 @@ gum_normalize_module_name (JSContext * ctx,
 
     if (g_path_is_absolute (name))
     {
-      gchar * disk = gum_resolve_disk_module_path (name);
+      gchar * disk = gum_resolve_disk_module_path (name, allow_native, TRUE);
       if (disk != NULL)
       {
         result = js_strdup (ctx, disk);
@@ -939,7 +1051,15 @@ gum_normalize_module_name (JSContext * ctx,
       gsize advance = (cursor[2] == '/') ? 3 : 2;
 
       if (result[0] == '\0')
+      {
+        /* Above root '/' on an absolute base: POSIX clamps /.. to /. */
+        if (base_is_abs)
+        {
+          cursor += advance;
+          continue;
+        }
         break;
+      }
 
       new_end = strrchr (result, '/');
       if (new_end != NULL)
@@ -966,7 +1086,17 @@ gum_normalize_module_name (JSContext * ctx,
     strcat (result, "/");
   strcat (result, cursor);
 
-  if (g_hash_table_contains (self->es_assets, result))
+  if (g_str_has_prefix (result, GUM_QUICK_RUNTIME_PREFIX "/") &&
+      !gum_es_asset_is_accessible (base_name, result))
+  {
+    js_free (ctx, result);
+    JS_ThrowReferenceError (ctx, "cannot import internal runtime module '%s'",
+        name);
+    return NULL;
+  }
+
+  if (g_hash_table_contains (self->es_assets, result) &&
+      gum_es_asset_is_accessible (base_name, result))
     return result;
 
   if (base_dir_end != NULL)
@@ -974,7 +1104,7 @@ gum_normalize_module_name (JSContext * ctx,
     gchar * abs_cand = g_path_is_absolute (result)
         ? g_strdup (result)
         : g_canonicalize_filename (result, NULL);
-    gchar * disk = gum_resolve_disk_module_path (abs_cand);
+    gchar * disk = gum_resolve_disk_module_path (abs_cand, allow_native, TRUE);
     g_free (abs_cand);
     if (disk != NULL)
     {
@@ -995,7 +1125,7 @@ gum_normalize_module_name (JSContext * ctx,
       {
         gchar * script_dir = g_path_get_dirname (script_path);
         gchar * cand = g_canonicalize_filename (name, script_dir);
-        disk = gum_resolve_disk_module_path (cand);
+        disk = gum_resolve_disk_module_path (cand, allow_native, TRUE);
         g_free (cand);
         g_free (script_dir);
       }
@@ -1005,7 +1135,7 @@ gum_normalize_module_name (JSContext * ctx,
     if (disk == NULL)
     {
       gchar * cwd_cand = g_canonicalize_filename (name, NULL);
-      disk = gum_resolve_disk_module_path (cwd_cand);
+      disk = gum_resolve_disk_module_path (cwd_cand, allow_native, TRUE);
       g_free (cwd_cand);
     }
 

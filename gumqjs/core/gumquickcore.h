@@ -66,6 +66,7 @@ struct _GumQuickCore
 
   GQueue deferred_tick_callbacks;
   GSource * pending_jobs_source;
+  GHashTable * pending_module_inits;
 
   GQueue open_resources;
   GQueue closing_resources;
@@ -75,11 +76,22 @@ struct _GumQuickCore
   gboolean flushing;
 
   GHashTable * subclasses;
+  gchar * process_name;
 
   JSClassID cancellable_class;
   JSClassID variant_class;
   JSClassID data_view_class;
   JSClassID shared_array_buffer_class;
+  JSClassID non_dict_classes[7]; /* Promise, Map, Set, Date, RegExp, WeakMap, WeakSet */
+  guint n_non_dict_classes;
+
+  JSValue ta_buffer_getter;
+  JSValue ta_byte_offset_getter;
+  JSValue ta_byte_length_getter;
+  JSValue dv_buffer_getter;
+  JSValue dv_byte_offset_getter;
+  JSValue dv_byte_length_getter;
+  JSAtom external_ab_atom;
 
   JSValue abort_signal_ctor;
   JSAtom abort_get_cancellable_atom;

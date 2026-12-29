@@ -60,6 +60,8 @@ typedef enum
 
 G_GNUC_INTERNAL gboolean _gum_quick_utf8_validate (const guint8 * data,
     gsize len, GumUtf8ValidateFlags flags, const guint8 ** out_end);
+G_GNUC_INTERNAL const guint8 * _gum_quick_utf8_replace_surrogates (
+    const guint8 * src, gsize src_len, guint8 ** out_owned);
 
 G_GNUC_INTERNAL gboolean _gum_quick_string_get (JSContext * ctx,
     JSValueConst val, const char ** str);
@@ -120,6 +122,17 @@ G_GNUC_INTERNAL gboolean _gum_quick_js_array_to_strv (JSContext * ctx,
 
 G_GNUC_INTERNAL void _gum_quick_array_buffer_free (JSRuntime * rt,
     void * opaque, void * ptr);
+G_GNUC_INTERNAL JSValue _gum_quick_array_buffer_new_external (JSContext * ctx,
+    GumQuickCore * core, void * data, size_t len,
+    JSFreeArrayBufferDataFunc * free_func, void * opaque,
+    gboolean allow_transfer);
+G_GNUC_INTERNAL JSValue _gum_quick_array_buffer_new_take_slice (
+    JSContext * ctx, GumQuickCore * core, gpointer * buf_slot,
+    gsize alloc_size, gsize used_size);
+G_GNUC_INTERNAL void _gum_quick_value_init_transfer_wrapper (JSContext * ctx,
+    GumQuickCore * core, JSValue global_obj);
+G_GNUC_INTERNAL JSValue _gum_quick_create_instance (JSContext * ctx,
+    JSValueConst new_target, JSClassID class_id, GumQuickCore * core);
 
 G_GNUC_INTERNAL JSValue _gum_quick_error_new (JSContext * ctx,
     const gchar * message, GumQuickCore * core);

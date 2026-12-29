@@ -46,6 +46,7 @@ struct _GumQuickModuleInitOperation
   gchar * name;
   JSValue module;
   JSValue perform_init;
+  GSource * source;
 
   GumQuickCore * core;
 };
@@ -96,7 +97,9 @@ GUMJS_DECLARE_FUNCTION (gumjs_set_unhandled_exception_callback)
 
 GUMJS_DECLARE_FUNCTION (gumjs_script_evaluate)
 GUMJS_DECLARE_FUNCTION (gumjs_script_load)
+GUMJS_DECLARE_FUNCTION (gumjs_script_untrack_module)
 static gboolean gum_quick_core_init_module (GumQuickModuleInitOperation * op);
+static void gum_quick_module_init_op_free (GumQuickModuleInitOperation * op);
 GUMJS_DECLARE_FUNCTION (gumjs_script_next_tick)
 GUMJS_DECLARE_FUNCTION (gumjs_script_pin)
 GUMJS_DECLARE_FUNCTION (gumjs_script_unpin)
@@ -159,6 +162,7 @@ static const JSCFunctionListEntry gumjs_script_entries[] =
   JS_PROP_STRING_DEF ("version", GQJS_VERSION, JS_PROP_C_W_E),
   JS_CFUNC_DEF ("evaluate", 0, gumjs_script_evaluate),
   JS_CFUNC_DEF ("_load", 0, gumjs_script_load),
+  JS_CFUNC_DEF ("_untrackModule", 1, gumjs_script_untrack_module),
   JS_CFUNC_DEF ("_nextTick", 0, gumjs_script_next_tick),
   JS_CFUNC_DEF ("pin", 0, gumjs_script_pin),
   JS_CFUNC_DEF ("unpin", 0, gumjs_script_unpin),
@@ -215,6 +219,7 @@ _gum_quick_core_init (GumQuickCore * self,
 
   g_queue_init (&self->deferred_tick_callbacks);
   self->pending_jobs_source = NULL;
+  self->pending_module_inits = g_hash_table_new (NULL, NULL);
 
   _gum_quick_resources_init (self);
   _gum_quick_promises_init (self);
@@ -233,6 +238,14 @@ _gum_quick_core_init (GumQuickCore * self,
 
   self->data_view_class = 0;
   self->shared_array_buffer_class = 0;
+  self->n_non_dict_classes = 0;
+  self->ta_buffer_getter = JS_UNDEFINED;
+  self->ta_byte_offset_getter = JS_UNDEFINED;
+  self->ta_byte_length_getter = JS_UNDEFINED;
+  self->dv_buffer_getter = JS_UNDEFINED;
+  self->dv_byte_offset_getter = JS_UNDEFINED;
+  self->dv_byte_length_getter = JS_UNDEFINED;
+  self->external_ab_atom = JS_ATOM_NULL;
   self->abort_signal_ctor = JS_UNDEFINED;
   self->abort_get_cancellable_atom = JS_ATOM_NULL;
   self->abort_dispose_atom = JS_ATOM_NULL;
@@ -250,6 +263,41 @@ _gum_quick_core_init (GumQuickCore * self,
         else
           JS_FreeValue (ctx, JS_GetException (ctx));
         JS_FreeValue (ctx, dv);
+
+        JSValue dv_proto = JS_GetPropertyStr (ctx, dv_ctor, "prototype");
+        if (JS_IsObject (dv_proto))
+        {
+          JSPropertyDescriptor desc;
+          JSAtom a_buf = JS_NewAtom (ctx, "buffer");
+          JSAtom a_off = JS_NewAtom (ctx, "byteOffset");
+          JSAtom a_len = JS_NewAtom (ctx, "byteLength");
+          if (JS_GetOwnProperty (ctx, &desc, dv_proto, a_buf) > 0)
+          {
+            self->dv_buffer_getter = desc.getter;
+            JS_FreeValue (ctx, desc.setter);
+            JS_FreeValue (ctx, desc.value);
+          }
+          if (JS_GetOwnProperty (ctx, &desc, dv_proto, a_off) > 0)
+          {
+            self->dv_byte_offset_getter = desc.getter;
+            JS_FreeValue (ctx, desc.setter);
+            JS_FreeValue (ctx, desc.value);
+          }
+          if (JS_GetOwnProperty (ctx, &desc, dv_proto, a_len) > 0)
+          {
+            self->dv_byte_length_getter = desc.getter;
+            JS_FreeValue (ctx, desc.setter);
+            JS_FreeValue (ctx, desc.value);
+          }
+          JS_FreeAtom (ctx, a_buf);
+          JS_FreeAtom (ctx, a_off);
+          JS_FreeAtom (ctx, a_len);
+        }
+        else if (JS_IsException (dv_proto))
+        {
+          JS_FreeValue (ctx, JS_GetException (ctx));
+        }
+        JS_FreeValue (ctx, dv_proto);
       }
       else if (JS_IsException (dv_ctor))
       {
@@ -261,6 +309,94 @@ _gum_quick_core_init (GumQuickCore * self,
     else
     {
       JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+
+    /* Cache built-in %TypedArray.prototype% native slot getters. */
+    {
+      JSValue u8_ctor = JS_GetPropertyStr (ctx, ns, "Uint8Array");
+      if (JS_IsObject (u8_ctor))
+      {
+        JSValue u8_proto = JS_GetPropertyStr (ctx, u8_ctor, "prototype");
+        if (JS_IsObject (u8_proto))
+        {
+          JSValue ta_proto = JS_GetPrototype (ctx, u8_proto);
+          if (JS_IsObject (ta_proto))
+          {
+            JSPropertyDescriptor desc;
+            JSAtom a_buf = JS_NewAtom (ctx, "buffer");
+            JSAtom a_off = JS_NewAtom (ctx, "byteOffset");
+            JSAtom a_len = JS_NewAtom (ctx, "byteLength");
+            if (JS_GetOwnProperty (ctx, &desc, ta_proto, a_buf) > 0)
+            {
+              self->ta_buffer_getter = desc.getter;
+              JS_FreeValue (ctx, desc.setter);
+              JS_FreeValue (ctx, desc.value);
+            }
+            if (JS_GetOwnProperty (ctx, &desc, ta_proto, a_off) > 0)
+            {
+              self->ta_byte_offset_getter = desc.getter;
+              JS_FreeValue (ctx, desc.setter);
+              JS_FreeValue (ctx, desc.value);
+            }
+            if (JS_GetOwnProperty (ctx, &desc, ta_proto, a_len) > 0)
+            {
+              self->ta_byte_length_getter = desc.getter;
+              JS_FreeValue (ctx, desc.setter);
+              JS_FreeValue (ctx, desc.value);
+            }
+            JS_FreeAtom (ctx, a_buf);
+            JS_FreeAtom (ctx, a_off);
+            JS_FreeAtom (ctx, a_len);
+          }
+          else if (JS_IsException (ta_proto))
+          {
+            JS_FreeValue (ctx, JS_GetException (ctx));
+          }
+          JS_FreeValue (ctx, ta_proto);
+        }
+        else if (JS_IsException (u8_proto))
+        {
+          JS_FreeValue (ctx, JS_GetException (ctx));
+        }
+        JS_FreeValue (ctx, u8_proto);
+      }
+      else if (JS_IsException (u8_ctor))
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      }
+      JS_FreeValue (ctx, u8_ctor);
+    }
+
+    /* Cache built-in non-plain-dictionary class IDs for GVariant conversion. */
+    {
+      static const char * const non_dict_names[] = {
+        "Map", "Set", "Date", "RegExp", "WeakMap", "WeakSet"
+      };
+      for (guint i = 0; i < G_N_ELEMENTS (non_dict_names); i++)
+      {
+        JSValue ctor = JS_GetPropertyStr (ctx, ns, non_dict_names[i]);
+        if (JS_IsFunction (ctx, ctor))
+        {
+          JSValue inst = JS_CallConstructor (ctx, ctor, 0, NULL);
+          if (!JS_IsException (inst))
+          {
+            JSClassID cid = JS_GetClassID (inst);
+            if (cid != 0 &&
+                self->n_non_dict_classes < G_N_ELEMENTS (self->non_dict_classes))
+              self->non_dict_classes[self->n_non_dict_classes++] = cid;
+          }
+          else
+          {
+            JS_FreeValue (ctx, JS_GetException (ctx));
+          }
+          JS_FreeValue (ctx, inst);
+        }
+        else if (JS_IsException (ctor))
+        {
+          JS_FreeValue (ctx, JS_GetException (ctx));
+        }
+        JS_FreeValue (ctx, ctor);
+      }
     }
 
     JSValue sab_ctor = JS_GetPropertyStr (ctx, ns, "SharedArrayBuffer");
@@ -280,6 +416,8 @@ _gum_quick_core_init (GumQuickCore * self,
     }
     JS_FreeValue (ctx, sab_ctor);
   }
+
+  _gum_quick_value_init_transfer_wrapper (ctx, self, ns);
 
   obj = JS_NewObject (ctx);
   JS_SetPropertyFunctionList (ctx, obj, gumjs_script_entries,
@@ -310,6 +448,32 @@ _gum_quick_core_flush (GumQuickCore * self,
   _gum_quick_promises_flush (self);
 
   gum_quick_core_clear_deferred_jobs (self);
+
+  /* Cancel pending Script.load() idle sources immediately on flush. */
+  if (self->pending_module_inits != NULL)
+  {
+    GHashTableIter mod_iter;
+    gpointer mod_key;
+    GPtrArray * ops = g_ptr_array_new ();
+
+    g_hash_table_iter_init (&mod_iter, self->pending_module_inits);
+    while (g_hash_table_iter_next (&mod_iter, &mod_key, NULL))
+    {
+      g_ptr_array_add (ops, mod_key);
+      g_hash_table_iter_steal (&mod_iter);
+    }
+    for (guint i = 0; i < ops->len; i++)
+    {
+      GumQuickModuleInitOperation * op = g_ptr_array_index (ops, i);
+      GSource * source = g_steal_pointer (&op->source);
+      if (source != NULL)
+      {
+        g_source_destroy (source);
+        g_source_unref (source);
+      }
+    }
+    g_ptr_array_unref (ops);
+  }
 
   /* Cancel all timers immediately so they cannot fire while async ops drain. */
   g_hash_table_iter_init (&iter, self->scheduled_callbacks);
@@ -351,6 +515,7 @@ gum_quick_core_notify_flushed (GumQuickCore * self,
   cb->data_destroy = data_destroy;
 
   source = g_idle_source_new ();
+  g_source_set_priority (source, G_PRIORITY_DEFAULT);
   g_source_set_callback (source, (GSourceFunc) gum_quick_flush_callback_notify,
       cb, (GDestroyNotify) gum_quick_flush_callback_free);
   g_source_attach (source, self->js_context);
@@ -416,6 +581,38 @@ _gum_quick_core_dispose (GumQuickCore * self)
   JS_FreeValue (ctx, self->abort_create_timeout_signal_fn);
   self->abort_create_timeout_signal_fn = JS_UNDEFINED;
 
+  JS_FreeValue (ctx, self->ta_buffer_getter);
+  self->ta_buffer_getter = JS_UNDEFINED;
+  JS_FreeValue (ctx, self->ta_byte_offset_getter);
+  self->ta_byte_offset_getter = JS_UNDEFINED;
+  JS_FreeValue (ctx, self->ta_byte_length_getter);
+  self->ta_byte_length_getter = JS_UNDEFINED;
+  JS_FreeValue (ctx, self->dv_buffer_getter);
+  self->dv_buffer_getter = JS_UNDEFINED;
+  JS_FreeValue (ctx, self->dv_byte_offset_getter);
+  self->dv_byte_offset_getter = JS_UNDEFINED;
+  JS_FreeValue (ctx, self->dv_byte_length_getter);
+  self->dv_byte_length_getter = JS_UNDEFINED;
+  if (self->external_ab_atom != JS_ATOM_NULL)
+  {
+    JS_FreeAtom (ctx, self->external_ab_atom);
+    self->external_ab_atom = JS_ATOM_NULL;
+  }
+
+  if (self->flush_data_destroy != NULL && self->flush_data != NULL)
+  {
+    GDestroyNotify destroy = g_steal_pointer (&self->flush_data_destroy);
+    gpointer fdata = g_steal_pointer (&self->flush_data);
+    self->flush_notify = NULL;
+    destroy (fdata);
+  }
+  else
+  {
+    self->flush_notify = NULL;
+    self->flush_data = NULL;
+    self->flush_data_destroy = NULL;
+  }
+
   _gum_quick_resources_dispose (self);
   _gum_quick_promises_dispose (self);
 
@@ -430,10 +627,13 @@ _gum_quick_core_finalize (GumQuickCore * self)
   g_hash_table_unref (self->subclasses);
   self->subclasses = NULL;
 
+  g_clear_pointer (&self->process_name, g_free);
+
   g_hash_table_unref (self->scheduled_callbacks);
   self->scheduled_callbacks = NULL;
 
   g_clear_pointer (&self->unhandled_rejections, g_hash_table_unref);
+  g_clear_pointer (&self->pending_module_inits, g_hash_table_unref);
 
   g_assert (self->current_scope == NULL);
   self->ctx = NULL;
@@ -625,7 +825,9 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
     /*
      * QuickJS-NG js_execute_sync_module() discards its internal async-function
      * promise without handling it right before js_evaluate_module() rejects
-     * m->promise with the exact same exception at native top level.
+     * m->promise with the exact same exception at native top level. Only
+     * deduplicate when the previous rejection is ALSO an internal unnamed
+     * rejection and not a user/AbortSignal cancellation (Error with ABORT_ERR/TIMEOUT_ERR).
      */
     if (self->last_unhandled_rejection_key != NULL &&
         self->last_unhandled_rejection_key != key)
@@ -640,16 +842,40 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
 
       if (from_native_top)
       {
-        GumQuickUnhandledRejection * prev = g_hash_table_lookup (
-            self->unhandled_rejections, self->last_unhandled_rejection_key);
-        if (prev != NULL && JS_IsSameValue (ctx, prev->reason, reason))
+        gboolean is_abort_reason = FALSE;
+        if (JS_IsObject (reason))
         {
-          g_hash_table_remove (self->unhandled_rejections,
-              self->last_unhandled_rejection_key);
-          JS_FreeValue (ctx, prev->promise);
-          JS_FreeValue (ctx, prev->reason);
-          g_slice_free (GumQuickUnhandledRejection, prev);
-          self->last_unhandled_rejection_key = NULL;
+          JSValue code_val = JS_GetPropertyStr (ctx, reason, "code");
+          if (!JS_IsException (code_val) && JS_IsString (code_val))
+          {
+            const char * cs = JS_ToCString (ctx, code_val);
+            if (cs != NULL)
+            {
+              is_abort_reason = (strcmp (cs, "ABORT_ERR") == 0 ||
+                  strcmp (cs, "TIMEOUT_ERR") == 0);
+              JS_FreeCString (ctx, cs);
+            }
+          }
+          else if (JS_IsException (code_val))
+          {
+            JS_FreeValue (ctx, JS_GetException (ctx));
+          }
+          JS_FreeValue (ctx, code_val);
+        }
+
+        if (!is_abort_reason)
+        {
+          GumQuickUnhandledRejection * prev = g_hash_table_lookup (
+              self->unhandled_rejections, self->last_unhandled_rejection_key);
+          if (prev != NULL && JS_IsSameValue (ctx, prev->reason, reason))
+          {
+            g_hash_table_remove (self->unhandled_rejections,
+                self->last_unhandled_rejection_key);
+            JS_FreeValue (ctx, prev->promise);
+            JS_FreeValue (ctx, prev->reason);
+            g_slice_free (GumQuickUnhandledRejection, prev);
+            self->last_unhandled_rejection_key = NULL;
+          }
         }
       }
     }
@@ -928,11 +1154,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
   GumQuickModuleInitOperation * op;
   GSource * gsource;
 
+  if (core->flushing)
+    return _gum_quick_throw_literal (ctx, "VM is unloading");
+
   if (!_gum_quick_args_parse (args, "ssF", &name, &source, &perform_init))
     return JS_EXCEPTION;
 
   if (name[0] == '\0')
     return _gum_quick_throw_literal (ctx, "module name must not be empty");
+
+  if (g_str_has_prefix (name, GUM_QUICK_RUNTIME_PREFIX "/") ||
+      g_strcmp0 (name, GUM_QUICK_RUNTIME_PREFIX) == 0)
+    return _gum_quick_throw (ctx, "module name '%s' is reserved", name);
 
   if (g_hash_table_contains (es_assets, name))
     return _gum_quick_throw (ctx, "module '%s' already exists", name);
@@ -954,20 +1187,33 @@ GUMJS_DEFINE_FUNCTION (gumjs_script_load)
    * dynamically define and evaluate a new module depending on itself.
    * Defer module evaluation to an idle tick on the VM's GMainContext.
    */
-  op = g_slice_new (GumQuickModuleInitOperation);
+  op = g_slice_new0 (GumQuickModuleInitOperation);
   op->name = g_strdup (name);
   op->module = module;
   op->perform_init = JS_DupValue (ctx, perform_init);
   op->core = core;
 
   gsource = g_idle_source_new ();
+  g_source_set_priority (gsource, G_PRIORITY_DEFAULT);
+  op->source = g_source_ref (gsource);
   g_source_set_callback (gsource, (GSourceFunc) gum_quick_core_init_module,
-      op, NULL);
+      op, (GDestroyNotify) gum_quick_module_init_op_free);
+  g_hash_table_add (core->pending_module_inits, op);
   g_source_attach (gsource, core->js_context);
   g_source_unref (gsource);
 
   _gum_quick_core_pin (core);
 
+  return JS_UNDEFINED;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_script_untrack_module)
+{
+  const gchar * name;
+  if (!_gum_quick_args_parse (args, "s", &name))
+    return JS_EXCEPTION;
+  if (core->program != NULL && core->program->es_assets != NULL)
+    g_hash_table_remove (core->program->es_assets, name);
   return JS_UNDEFINED;
 }
 
@@ -989,7 +1235,44 @@ gum_quick_wrap_rejected_promise (GumQuickCore * self,
   }
 
   _gum_quick_core_on_unhandled_exception (self, exception);
-  return JS_UNDEFINED;
+  return JS_EXCEPTION;
+}
+
+static void
+gum_quick_module_init_op_free (GumQuickModuleInitOperation * op)
+{
+  GumQuickCore * self = op->core;
+  GumQuickScope scope;
+
+  if (self != NULL && self->ctx != NULL)
+  {
+    JSContext * ctx = self->ctx;
+    _gum_quick_scope_enter (&scope, self);
+    if (self->pending_module_inits != NULL)
+      g_hash_table_remove (self->pending_module_inits, op);
+    if (!JS_IsUndefined (op->module))
+    {
+      if (self->program != NULL && self->program->es_assets != NULL)
+        g_hash_table_remove (self->program->es_assets, op->name);
+      JS_FreeValue (ctx, op->module);
+      op->module = JS_UNDEFINED;
+    }
+    if (!JS_IsUndefined (op->perform_init))
+    {
+      JS_FreeValue (ctx, op->perform_init);
+      op->perform_init = JS_UNDEFINED;
+    }
+    g_clear_pointer (&op->source, g_source_unref);
+    _gum_quick_core_unpin (self);
+    _gum_quick_scope_leave (&scope);
+  }
+  else
+  {
+    g_clear_pointer (&op->source, g_source_unref);
+  }
+
+  g_free (op->name);
+  g_slice_free (GumQuickModuleInitOperation, op);
 }
 
 static gboolean
@@ -999,14 +1282,26 @@ gum_quick_core_init_module (GumQuickModuleInitOperation * op)
   JSContext * ctx = self->ctx;
   GumQuickScope scope;
   JSModuleDef * mod;
+  JSValue mod_val;
   JSValue result;
   JSValue ns = JS_UNDEFINED;
   gboolean failed = FALSE;
 
   _gum_quick_scope_enter (&scope, self);
 
-  mod = JS_VALUE_GET_PTR (op->module);
-  result = JS_EvalFunction (ctx, op->module);
+  if (self->pending_module_inits != NULL)
+    g_hash_table_remove (self->pending_module_inits, op);
+
+  if (self->flushing || ctx == NULL)
+  {
+    _gum_quick_scope_leave (&scope);
+    return G_SOURCE_REMOVE;
+  }
+
+  mod_val = op->module;
+  op->module = JS_UNDEFINED;
+  mod = JS_VALUE_GET_PTR (mod_val);
+  result = JS_EvalFunction (ctx, mod_val);
   if (JS_IsException (result) || JS_HasException (ctx))
   {
     JSValue exception;
@@ -1038,19 +1333,15 @@ gum_quick_core_init_module (GumQuickModuleInitOperation * op)
   if (failed && self->program != NULL && self->program->es_assets != NULL)
     g_hash_table_remove (self->program->es_assets, op->name);
 
+  if (!JS_IsException (result))
   {
     JSValue argv[2] = { result, ns };
     _gum_quick_scope_call_void (&scope, op->perform_init, JS_UNDEFINED,
         2, argv);
   }
   JS_FreeValue (ctx, ns);
-  JS_FreeValue (ctx, result);
-
-  JS_FreeValue (ctx, op->perform_init);
-  g_free (op->name);
-  g_slice_free (GumQuickModuleInitOperation, op);
-
-  _gum_quick_core_unpin (self);
+  if (!JS_IsException (result))
+    JS_FreeValue (ctx, result);
 
   _gum_quick_scope_leave (&scope);
 
@@ -1120,7 +1411,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_clear_timer)
   GumQuickScheduledCallback * callback;
 
   if (args->count == 0 || !gum_quick_parse_timer_id (ctx, args->elements[0], &id))
-    return JS_NewBool (ctx, FALSE);
+    return JS_UNDEFINED;
 
   callback = gum_quick_core_try_steal_scheduled_callback (core, id);
   if (callback != NULL)
@@ -1129,7 +1420,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_clear_timer)
     g_source_destroy (callback->source);
   }
 
-  return JS_NewBool (ctx, callback != NULL);
+  return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_set_timer_keep_alive)
@@ -1196,17 +1487,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_sleep)
   {
     JS_ThrowRangeError (ctx,
         "sleep duration must be a non-negative finite number");
-    return JS_EXCEPTION;
+    return _gum_quick_promise_reject_current_exception (ctx);
   }
 
   if (JS_ToFloat64 (ctx, &ms, args->elements[0]) != 0)
-    return JS_EXCEPTION;
+    return _gum_quick_promise_reject_current_exception (ctx);
 
   if (!isfinite (ms) || ms < 0.0)
   {
     JS_ThrowRangeError (ctx,
         "sleep duration must be a non-negative finite number");
-    return JS_EXCEPTION;
+    return _gum_quick_promise_reject_current_exception (ctx);
   }
 
   if (args->count > 1)
@@ -1222,9 +1513,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_sleep)
 
   delay = (ms >= (double) G_MAXINT32) ? (guint) G_MAXINT32 : (guint) trunc (ms);
 
-  timer_source = (delay == 0)
-      ? g_idle_source_new ()
-      : g_timeout_source_new (delay);
+  timer_source = g_timeout_source_new (delay);
   g_source_set_callback (timer_source, gum_quick_sleep_on_timeout,
       p, (GDestroyNotify) gum_quick_promise_unref);
   gum_quick_promise_attach_source (p, timer_source);
@@ -1833,10 +2122,10 @@ gum_quick_core_schedule_callback (GumQuickCore * self,
   while (g_hash_table_contains (self->scheduled_callbacks,
       GUINT_TO_POINTER (id)));
 
-  if (delay == 0)
-    source = g_idle_source_new ();
-  else
-    source = g_timeout_source_new (delay > G_MAXUINT ? G_MAXUINT : (guint) delay);
+  if (repeat && delay == 0)
+    delay = 1;
+
+  source = g_timeout_source_new (delay > G_MAXUINT ? G_MAXUINT : (guint) delay);
 
   callback = gum_scheduled_callback_new (id, func, repeat, keep_alive, source,
       self);
@@ -2023,19 +2312,55 @@ static JSValue
 gum_quick_core_rethrow_parse_error (JSContext * ctx,
                                     const gchar * name)
 {
-  JSValue exception_val, message_val, line_val;
+  JSValue exception_val, stack_val, message_val, line_val, name_val;
   const char * message;
+  const char * err_name;
+  gboolean is_syntax = FALSE;
   uint32_t line = 0;
 
   exception_val = JS_GetException (ctx);
+  if (JS_IsUncatchableError (ctx, exception_val))
+    return JS_Throw (ctx, exception_val);
+
+  /* Reading .stack first triggers Error.prepareStackTrace which populates lineNumber. */
+  stack_val = JS_GetPropertyStr (ctx, exception_val, "stack");
+  if (JS_IsException (stack_val))
+    JS_FreeValue (ctx, JS_GetException (ctx));
+  else
+    JS_FreeValue (ctx, stack_val);
+
+  name_val = JS_GetPropertyStr (ctx, exception_val, "name");
+  if (!JS_IsException (name_val) && JS_IsString (name_val))
+  {
+    err_name = JS_ToCString (ctx, name_val);
+    if (err_name != NULL)
+    {
+      is_syntax = (strcmp (err_name, "SyntaxError") == 0);
+      JS_FreeCString (ctx, err_name);
+    }
+  }
+  else if (JS_IsException (name_val))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+  }
+  JS_FreeValue (ctx, name_val);
+
   message_val = JS_GetPropertyStr (ctx, exception_val, "message");
   line_val = JS_GetPropertyStr (ctx, exception_val, "lineNumber");
 
   message = JS_ToCString (ctx, message_val);
   JS_ToUint32 (ctx, &line, line_val);
 
-  _gum_quick_throw (ctx, "could not parse '%s' line %u: %s",
-      name, line, message != NULL ? message : "syntax error");
+  if (is_syntax)
+  {
+    JS_ThrowSyntaxError (ctx, "could not parse '%s' line %u: %s",
+        name, line, message != NULL ? message : "syntax error");
+  }
+  else
+  {
+    _gum_quick_throw (ctx, "could not parse '%s' line %u: %s",
+        name, line, message != NULL ? message : "syntax error");
+  }
 
   if (message != NULL)
     JS_FreeCString (ctx, message);

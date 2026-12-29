@@ -8,6 +8,7 @@ const kAddDependent = Symbol('addDependent');
 const kRemoveDependent = Symbol('removeDependent');
 const kPinDependent = Symbol('pinDependent');
 const kUnpinDependent = Symbol('unpinDependent');
+const kOnAbortSlot = Symbol('onabort');
 
 const _setTimeoutFn = _setTimeout;
 const _clearTimeoutFn = clearTimeout;
@@ -17,7 +18,7 @@ const _createCancellableFn = _createCancellable;
 function reportListenerError(err) {
   _setTimeoutFn(() => {
     throw err;
-  }, 0, false);
+  }, 0, true);
 }
 
 export function createAbortError(message = 'This operation was aborted') {
@@ -60,7 +61,16 @@ export class AbortSignal {
 
   get onabort() { return this.#onabort; }
   set onabort(fn) {
-    this.#onabort = (typeof fn === 'function') ? fn : null;
+    const next = (typeof fn === 'function') ? fn : null;
+    const prev = this.#onabort;
+    this.#onabort = next;
+    if (next !== null && prev === null && !this.#aborted) {
+      if (this.#listeners === null)
+        this.#listeners = new Map();
+      this.#listeners.set(kOnAbortSlot, null);
+    } else if (next === null && prev !== null && this.#listeners !== null) {
+      this.#listeners.delete(kOnAbortSlot);
+    }
     this.#syncKeepAlive();
   }
 
@@ -72,16 +82,32 @@ export class AbortSignal {
   addEventListener(type, callback, options) {
     if (type !== 'abort' || callback === null || callback === undefined)
       return;
-    if (typeof callback !== 'function')
-      throw new TypeError('AbortSignal listener must be a function');
+    if (typeof callback !== 'function' && typeof callback !== 'object')
+      throw new TypeError('AbortSignal listener must be a function or EventListener object');
     if (this.#aborted)
       return;
 
-    (void options);
+    let optSignal = null;
+    if (options !== null && typeof options === 'object' && options.signal !== undefined) {
+      if (!(options.signal instanceof AbortSignal))
+        throw new TypeError('addEventListener options.signal must be an AbortSignal');
+      if (options.signal.aborted)
+        return;
+      optSignal = options.signal;
+    }
+
     if (this.#listeners === null)
-      this.#listeners = new Set();
+      this.#listeners = new Map();
     if (!this.#listeners.has(callback)) {
-      this.#listeners.add(callback);
+      let cleanup = null;
+      if (optSignal !== null) {
+        const remover = () => {
+          this.removeEventListener('abort', callback);
+        };
+        optSignal.addEventListener('abort', remover);
+        cleanup = () => optSignal.removeEventListener('abort', remover);
+      }
+      this.#listeners.set(callback, cleanup);
       this.#syncKeepAlive();
     }
   }
@@ -89,8 +115,13 @@ export class AbortSignal {
   removeEventListener(type, callback) {
     if (type !== 'abort' || this.#listeners === null)
       return;
-    if (this.#listeners.delete(callback))
+    if (this.#listeners.has(callback)) {
+      const cleanup = this.#listeners.get(callback);
+      this.#listeners.delete(callback);
+      if (cleanup !== null)
+        cleanup();
       this.#syncKeepAlive();
+    }
   }
 
   [kAdjustKeepAlive](delta) {
@@ -101,8 +132,7 @@ export class AbortSignal {
   }
 
   #syncKeepAlive() {
-    const listenerCount = (this.#listeners !== null ? this.#listeners.size : 0) +
-      (this.#onabort !== null ? 1 : 0);
+    const listenerCount = (this.#listeners !== null ? this.#listeners.size : 0);
     const need = !this.#aborted && (listenerCount + this.#externalKeepAlive) > 0;
     if (need === this.#keepAliveActive)
       return;
@@ -189,7 +219,13 @@ export class AbortSignal {
     }
     this.#keepAliveActive = false;
     this.#externalKeepAlive = 0;
-    this.#listeners = null;
+    if (this.#listeners !== null) {
+      for (const cleanup of this.#listeners.values()) {
+        if (cleanup !== null)
+          cleanup();
+      }
+      this.#listeners = null;
+    }
     this.#onabort = null;
   }
 
@@ -248,24 +284,26 @@ export class AbortSignal {
 
   #dispatchAbortListeners() {
     const event = { type: 'abort', target: this };
-    const onabort = this.#onabort;
-    const listeners = this.#listeners !== null ? Array.from(this.#listeners) : null;
+    const entries = this.#listeners !== null ? Array.from(this.#listeners.entries()) : null;
 
-    if (onabort !== null) {
-      try {
-        onabort.call(this, event);
-      } catch (err) {
-        reportListenerError(err);
-      }
-    }
-    if (listeners !== null) {
-      for (let i = 0; i < listeners.length; i++) {
-        const fn = listeners[i];
-        if (this.#listeners === null || !this.#listeners.has(fn))
+    if (entries !== null) {
+      for (let i = 0; i < entries.length; i++) {
+        const [key, cleanup] = entries[i];
+        if (this.#listeners === null || !this.#listeners.has(key))
           continue;
-        this.#listeners.delete(fn);
+        this.#listeners.delete(key);
+        if (cleanup !== null)
+          cleanup();
         try {
-          fn.call(this, event);
+          if (key === kOnAbortSlot) {
+            const onabort = this.#onabort;
+            if (typeof onabort === 'function')
+              onabort.call(this, event);
+          } else if (typeof key === 'function') {
+            key.call(this, event);
+          } else if (typeof key.handleEvent === 'function') {
+            key.handleEvent(event);
+          }
         } catch (err) {
           reportListenerError(err);
         }

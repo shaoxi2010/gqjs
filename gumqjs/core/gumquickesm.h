@@ -11,6 +11,10 @@
 #include <glib.h>
 #include <quickjs.h>
 
+/* quickjs-ng v0.9.0 BC_VERSION */
+#define GUM_QUICKJS_BYTECODE_MAGIC 19
+#define GUM_QUICK_RUNTIME_PREFIX "/gumqjs/runtime"
+
 G_BEGIN_DECLS
 
 typedef struct _GumESProgram GumESProgram;

@@ -1,41 +1,81 @@
 const MAX_FORMAT_DEPTH = 4;
 const MAX_FORMAT_ITEMS = 100;
 
+const _emitLogFn = _emitLog;
+const _perfNow = performance.now.bind(performance);
+
 export class Console {
   #counters = new Map();
   #timers = new Map();
+  #groupDepth = 0;
+
+  #emit(level, text) {
+    if (this.#groupDepth > 0) {
+      const pad = '  '.repeat(this.#groupDepth);
+      text = text.split('\n').map(l => pad + l).join('\n');
+    }
+    _emitLogFn(level, text);
+  }
 
   info(...args) {
-    sendLogMessage('info', args);
+    this.#emit('info', formatArgs(args));
   }
 
   log(...args) {
-    sendLogMessage('info', args);
+    this.#emit('info', formatArgs(args));
   }
 
   debug(...args) {
-    sendLogMessage('debug', args);
+    this.#emit('debug', formatArgs(args));
   }
 
   warn(...args) {
-    sendLogMessage('warning', args);
+    this.#emit('warning', formatArgs(args));
   }
 
   error(...args) {
-    sendLogMessage('error', args);
+    this.#emit('error', formatArgs(args));
+  }
+
+  trace(...args) {
+    const label = args.length > 0 ? `Trace: ${formatArgs(args)}` : 'Trace';
+    const err = new Error();
+    const stack = typeof err.stack === 'string'
+      ? err.stack.split('\n').slice(2).join('\n')
+      : '';
+    this.#emit('info', stack ? `${label}\n${stack}` : label);
+  }
+
+  group(...args) {
+    if (args.length > 0)
+      this.#emit('info', formatArgs(args));
+    this.#groupDepth++;
+  }
+
+  groupCollapsed(...args) {
+    this.group(...args);
+  }
+
+  groupEnd() {
+    if (this.#groupDepth > 0)
+      this.#groupDepth--;
+  }
+
+  clear() {
+    this.#groupDepth = 0;
   }
 
   dir(value) {
-    _emitLog('info', formatValue(value, 0, new Set(), false));
+    this.#emit('info', formatValue(value, 0, new Set(), false));
   }
 
   assert(condition, ...args) {
     if (condition)
       return;
     if (args.length === 0)
-      _emitLog('error', 'Assertion failed');
+      this.#emit('error', 'Assertion failed');
     else
-      _emitLog('error', 'Assertion failed: ' + args.map(formatTopLevel).join(' '));
+      this.#emit('error', 'Assertion failed: ' + formatArgs(args));
   }
 
   count(label = 'default') {
@@ -60,7 +100,7 @@ export class Console {
       this.warn(`Timer '${key}' already exists`);
       return;
     }
-    this.#timers.set(key, performance.now());
+    this.#timers.set(key, _perfNow());
   }
 
   timeLog(label = 'default', ...args) {
@@ -70,7 +110,7 @@ export class Console {
       this.warn(`Timer '${key}' does not exist`);
       return;
     }
-    const elapsed = formatDuration(performance.now() - start);
+    const elapsed = formatDuration(_perfNow() - start);
     if (args.length > 0)
       this.log(`${key}: ${elapsed}`, ...args);
     else
@@ -85,7 +125,7 @@ export class Console {
       return;
     }
     this.#timers.delete(key);
-    this.log(`${key}: ${formatDuration(performance.now() - start)}`);
+    this.log(`${key}: ${formatDuration(_perfNow() - start)}`);
   }
 
   table(data) {
@@ -129,7 +169,7 @@ export class Console {
     const lines = rows.map(([k, v]) =>
       k === '...' ? `... ${v}` : `${k}: ${formatValue(v, 0, new Set(), false)}`
     );
-    _emitLog('info', lines.join('\n'));
+    this.#emit('info', lines.join('\n'));
   }
 }
 
@@ -146,9 +186,55 @@ function formatDuration(ms) {
   return ms >= 1000 ? `${(ms / 1000).toFixed(3)}s` : `${ms.toFixed(3)}ms`;
 }
 
-function sendLogMessage(level, values) {
-  const text = values.map(formatTopLevel).join(' ');
-  _emitLog(level, text);
+function formatArgs(values) {
+  if (values.length === 0)
+    return '';
+  if (values.length === 1 || typeof values[0] !== 'string')
+    return values.map(formatTopLevel).join(' ');
+
+  const fmt = values[0];
+  let out = '';
+  let argIdx = 1;
+  let last = 0;
+
+  for (let i = 0; i < fmt.length; i++) {
+    if (fmt.charCodeAt(i) !== 37 || i + 1 >= fmt.length)
+      continue;
+    const spec = fmt[i + 1];
+    if (spec === '%') {
+      out += fmt.slice(last, i) + '%';
+      i++;
+      last = i + 1;
+      continue;
+    }
+    if (argIdx >= values.length)
+      continue;
+    let rep = null;
+    const v = values[argIdx];
+    if (spec === 's') {
+      rep = typeof v === 'symbol' ? v.toString() : String(v);
+    } else if (spec === 'd') {
+      rep = typeof v === 'symbol' ? 'NaN' : (typeof v === 'bigint' ? `${v}n` : String(Number(v)));
+    } else if (spec === 'i') {
+      rep = typeof v === 'symbol' ? 'NaN' : (typeof v === 'bigint' ? `${v}n` : String(parseInt(v, 10)));
+    } else if (spec === 'f') {
+      rep = typeof v === 'symbol' ? 'NaN' : String(parseFloat(v));
+    } else if (spec === 'j') {
+      try { rep = JSON.stringify(v); } catch { rep = '[Circular]'; }
+    } else if (spec === 'o' || spec === 'O') {
+      rep = formatValue(v, 0, new Set(), false);
+    }
+    if (rep !== null) {
+      out += fmt.slice(last, i) + rep;
+      argIdx++;
+      i++;
+      last = i + 1;
+    }
+  }
+  out += fmt.slice(last);
+  for (; argIdx < values.length; argIdx++)
+    out += ' ' + formatTopLevel(values[argIdx]);
+  return out;
 }
 
 function formatTopLevel(value) {

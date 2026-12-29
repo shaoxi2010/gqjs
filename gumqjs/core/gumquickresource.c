@@ -12,6 +12,7 @@
 
 typedef struct _GumQuickCloseWaiter GumQuickCloseWaiter;
 typedef struct _GumQuickFinishCloseJob GumQuickFinishCloseJob;
+typedef struct _GumQuickResourceDestroyJob GumQuickResourceDestroyJob;
 
 struct _GumQuickCloseWaiter
 {
@@ -26,8 +27,16 @@ struct _GumQuickFinishCloseJob
   GError * error;
 };
 
+struct _GumQuickResourceDestroyJob
+{
+  GumQuickResource * res;
+};
+
+static GMutex g_resource_tree_mutex;
+
 static void gum_quick_resource_destroy_on_js_thread (GumQuickResource * self);
 static void gum_quick_resource_destroy_job (GumQuickVm * vm, gpointer data);
+static void gum_quick_resource_destroy_job_free (gpointer data);
 static void gum_quick_resource_destroy_final (GumQuickResource * self);
 
 static void gum_quick_resource_unlink_open (GumQuickResource * self);
@@ -127,17 +136,20 @@ _gum_quick_resources_dispose (GumQuickCore * core)
 
   while (core->open_resources.head != NULL)
   {
-    GumQuickResource * res = core->open_resources.head->data;
+    GumQuickResource * res = gum_quick_resource_ref (
+        core->open_resources.head->data);
     gum_quick_resource_unlink_open (res);
     gum_quick_resource_release_keep_alive (res);
     _gum_quick_resource_cancel_serial_queue (res);
     gum_quick_resource_free_waiters_only (res, ctx);
     res->core = NULL;
+    gum_quick_resource_unref (res);
   }
 
   while (core->closing_resources.head != NULL)
   {
-    GumQuickResource * res = core->closing_resources.head->data;
+    GumQuickResource * res = gum_quick_resource_ref (
+        core->closing_resources.head->data);
     g_queue_unlink (&core->closing_resources, &res->link);
     res->priv_flags &= ~GUM_RES_PRIV_IN_CLOSING_Q;
     gum_quick_resource_release_keep_alive (res);
@@ -145,7 +157,8 @@ _gum_quick_resources_dispose (GumQuickCore * core)
     gum_quick_resource_free_waiters_only (res, ctx);
     res->core = NULL;
     _gum_quick_core_unpin (core);
-    gum_quick_resource_unref (res);
+    gum_quick_resource_unref (res); /* drop queue ref */
+    gum_quick_resource_unref (res); /* drop temporary ref */
   }
 
   core->keepalive_resources = 0;
@@ -182,12 +195,16 @@ _gum_quick_resource_new (GumQuickCore * core,
   if (parent != NULL)
   {
     self->parent = gum_quick_resource_ref (parent);
+    g_mutex_lock (&g_resource_tree_mutex);
     parent->children = g_slist_prepend (parent->children, self);
+    g_mutex_unlock (&g_resource_tree_mutex);
   }
 
   parent_closed = (parent != NULL && parent->state != GUM_QUICK_RESOURCE_OPEN);
   if (parent_closed)
   {
+    if (ops != NULL && ops->close_sync != NULL)
+      ops->close_sync (handle, NULL);
     self->state = GUM_QUICK_RESOURCE_CLOSED;
   }
   else
@@ -267,7 +284,11 @@ gum_quick_resource_unref (GumQuickResource * self)
 
     if (!g_atomic_int_get (&vm->closed) && vm->js_context != NULL)
     {
-      _gum_quick_vm_post_job (vm, gum_quick_resource_destroy_job, self, NULL);
+      GumQuickResourceDestroyJob * job =
+          g_slice_new (GumQuickResourceDestroyJob);
+      job->res = self;
+      _gum_quick_vm_post_job (vm, gum_quick_resource_destroy_job, job,
+          gum_quick_resource_destroy_job_free);
       g_object_unref (vm);
       return;
     }
@@ -279,20 +300,36 @@ gum_quick_resource_unref (GumQuickResource * self)
 }
 
 static void
+gum_quick_resource_destroy_job_free (gpointer data)
+{
+  GumQuickResourceDestroyJob * job = data;
+  if (job->res != NULL)
+    gum_quick_resource_destroy_final (g_steal_pointer (&job->res));
+  g_slice_free (GumQuickResourceDestroyJob, job);
+}
+
+static void
 gum_quick_resource_destroy_job (GumQuickVm * vm,
                                 gpointer data)
 {
-  GumQuickResource * self = data;
-  gboolean need_lock = !g_atomic_int_get (&vm->unloaded) &&
-      vm->ctx != NULL && self->core != NULL;
+  GumQuickResourceDestroyJob * job = data;
+  GumQuickResource * self = g_steal_pointer (&job->res);
 
-  if (need_lock)
-    g_rec_mutex_lock (&vm->scope_mutex);
+  if (self == NULL)
+    return;
 
-  gum_quick_resource_destroy_on_js_thread (self);
-
-  if (need_lock)
-    g_rec_mutex_unlock (&vm->scope_mutex);
+  if (!g_atomic_int_get (&vm->unloaded) && vm->ctx != NULL &&
+      self->core != NULL)
+  {
+    GumQuickScope scope;
+    _gum_quick_scope_enter (&scope, self->core);
+    gum_quick_resource_destroy_on_js_thread (self);
+    _gum_quick_scope_leave (&scope);
+  }
+  else
+  {
+    gum_quick_resource_destroy_on_js_thread (self);
+  }
 }
 
 static void
@@ -302,6 +339,10 @@ gum_quick_resource_destroy_on_js_thread (GumQuickResource * self)
 
   if (core != NULL)
   {
+    gboolean locked = (core->mutex != NULL);
+    if (locked)
+      g_rec_mutex_lock (core->mutex);
+
     gum_quick_resource_release_keep_alive (self);
     gum_quick_resource_unlink_open (self);
     if ((self->priv_flags & GUM_RES_PRIV_IN_CLOSING_Q) != 0)
@@ -314,6 +355,9 @@ gum_quick_resource_destroy_on_js_thread (GumQuickResource * self)
     if (core->ctx != NULL)
       gum_quick_resource_free_waiters_only (self, core->ctx);
     self->core = NULL;
+
+    if (locked)
+      g_rec_mutex_unlock (core->mutex);
   }
 
   gum_quick_resource_destroy_final (self);
@@ -351,6 +395,7 @@ gum_quick_resource_destroy_final (GumQuickResource * self)
   parent = self->parent;
   if (parent != NULL)
   {
+    g_mutex_lock (&g_resource_tree_mutex);
     if ((self->priv_flags & GUM_RES_PRIV_HOLDS_PARENT_PENDING) != 0)
     {
       self->priv_flags &= ~GUM_RES_PRIV_HOLDS_PARENT_PENDING;
@@ -359,6 +404,7 @@ gum_quick_resource_destroy_final (GumQuickResource * self)
     }
     self->parent = NULL;
     parent->children = g_slist_remove (parent->children, self);
+    g_mutex_unlock (&g_resource_tree_mutex);
     gum_quick_resource_unref (parent);
   }
 
@@ -996,6 +1042,13 @@ _gum_quick_resource_close_async (GumQuickResource * self,
 
   if (self->state == GUM_QUICK_RESOURCE_CLOSED)
     return _gum_quick_promise_resolve (ctx, closed_value);
+
+  if (self->core != NULL && self->core->flushing)
+  {
+    JS_FreeValue (ctx, closed_value);
+    _gum_quick_throw_literal (ctx, "VM is unloading");
+    return _gum_quick_promise_reject_current_exception (ctx);
+  }
 
   /* Coalesce concurrent close() calls (and delegated children join their closing ancestor). */
   if (self->state == GUM_QUICK_RESOURCE_CLOSING)

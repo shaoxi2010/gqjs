@@ -12,6 +12,8 @@ function safeToString(value) {
   }
 }
 
+const _emitErrorFn = _emitError;
+
 _setUnhandledExceptionCallback(error => {
   const description = safeToString(error);
   let stack = null;
@@ -36,7 +38,7 @@ _setUnhandledExceptionCallback(error => {
     } catch {}
   }
 
-  _emitError(description, stack, fileName, lineNumber, columnNumber);
+  _emitErrorFn(description, stack, fileName, lineNumber, columnNumber);
 });
 
 Error.prepareStackTrace = (error, stack) => {

@@ -77,9 +77,15 @@ G_GNUC_INTERNAL void _gum_quick_promises_flush (GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_promises_dispose (GumQuickCore * core);
 
 /* Internal fast-path Promise constructors & helpers for bindings/ */
+typedef JSValue (* GumQuickPromiseBuildFunc) (JSContext * ctx,
+    GumQuickCore * core, gpointer build_data);
+
 G_GNUC_INTERNAL GumQuickPromise * _gum_quick_promise_new (
     GumQuickCore * core, GumQuickResource * resource,
     GumQuickAsyncCancel * cancel, guint32 flags, JSValue * out_promise);
+G_GNUC_INTERNAL void _gum_quick_promise_complete_in_scope (
+    GumQuickPromise * self, GumQuickPromiseBuildFunc build_fn,
+    gpointer build_data);
 G_GNUC_INTERNAL void _gum_quick_promise_reject_take_error (
     GumQuickPromise * self, GError ** error);
 G_GNUC_INTERNAL void _gum_quick_promise_reject_error_with_prop (

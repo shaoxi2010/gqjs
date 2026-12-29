@@ -86,6 +86,7 @@ struct _GumQuickVm
   GMutex process_mutex;
   gchar ** script_args;
   gchar * script_path;
+  GHashTable * env_overrides;     /* gchar* name -> gchar* val (NULL = unset) */
   gint exit_code;                 /* atomic */
   gint exit_requested;            /* atomic boolean */
 
@@ -128,6 +129,16 @@ G_GNUC_INTERNAL gboolean _gum_quick_vm_run_sync (GumQuickVm * self,
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_entered (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_left (GumQuickVm * self);
 
+G_GNUC_INTERNAL gchar * _gum_quick_vm_getenv (GumQuickVm * self,
+    const gchar * name);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_setenv (GumQuickVm * self,
+    const gchar * name, const gchar * value, gboolean overwrite);
+G_GNUC_INTERNAL void _gum_quick_vm_unsetenv (GumQuickVm * self,
+    const gchar * name);
+G_GNUC_INTERNAL gchar ** _gum_quick_vm_listenv (GumQuickVm * self);
+G_GNUC_INTERNAL void _gum_quick_vm_apply_env_overrides (GumQuickVm * self,
+    GSubprocessLauncher * launcher);
+
 /* ── Internal hooks provided by gumquickeval.c ───────────────────────────── */
 
 G_GNUC_INTERNAL void _gum_quick_eval_register_classes (JSRuntime * rt,
@@ -143,6 +154,9 @@ G_GNUC_INTERNAL void _gum_quick_vm_call_async_internal (GumQuickVm * self,
     const gchar * func_path, GumQuickCallback * cb_handle, GVariant * args,
     GumQuickAsyncCallReady callback, gpointer user_data,
     GDestroyNotify destroy);
+G_GNUC_INTERNAL void _gum_quick_deliver_async_fields (GMainContext * reply_ctx,
+    GumQuickAsyncCallReady cb, gpointer ud, GDestroyNotify destroy,
+    GVariant * result, GError * error);
 
 /* ── Internal hooks provided by gumquickhost.c ───────────────────────────── */
 
@@ -156,6 +170,10 @@ G_GNUC_INTERNAL void _gum_quick_binding_entry_free (
 G_GNUC_INTERNAL void _gum_quick_native_reg_free (gpointer data);
 G_GNUC_INTERNAL gboolean _gum_quick_is_safe_module_subpath (
     const gchar * subpath);
+G_GNUC_INTERNAL gboolean _gum_quick_is_native_module_path (
+    const gchar * path);
+G_GNUC_INTERNAL gboolean _gum_quick_host_allows_native_modules (
+    GumQuickVm * self);
 G_GNUC_INTERNAL gchar * _gum_quick_host_resolve_native_path (
     const gchar * candidate, gboolean try_dir_index);
 G_GNUC_INTERNAL gchar * _gum_quick_host_resolve_native_specifier (

@@ -27,6 +27,8 @@ struct _GumPromiseSettleJob
   gboolean is_resolve;
   gboolean has_js_value;
   JSValue js_value;
+  GumQuickPromiseBuildFunc build_fn;
+  gpointer build_data;
   GVariant * value;
   GBytes * bytes;
   GError * error;
@@ -79,22 +81,26 @@ void
 _gum_quick_cancel_link_init (GumQuickCancelLink * link,
                              GCancellable * parent)
 {
-  if (parent != NULL)
-  {
-    link->cancellable = g_object_ref (parent);
-    link->owns_cancellable = FALSE;
-  }
-  else
-  {
-    link->cancellable = g_cancellable_new ();
-    link->owns_cancellable = TRUE;
-  }
+  /* Always allocate a per-Promise child GCancellable cascaded from @parent so
+   * cancelling or abandoning one Promise (or calling g_cancellable_cancel() on
+   * gum_quick_promise_get_cancellable()) can never poison core->cancellable or
+   * resource->cancellable for sibling operations. */
+  link->cancellable = g_cancellable_new ();
+  link->owns_cancellable = TRUE;
   link->parent = NULL;
   link->user = NULL;
   link->parent_handler_id = 0;
   link->user_handler_id = 0;
   link->signal = JS_UNDEFINED;
   link->owns_signal = FALSE;
+
+  if (parent != NULL)
+  {
+    link->parent = g_object_ref (parent);
+    link->parent_handler_id = g_cancellable_connect (parent,
+        G_CALLBACK (gum_quick_cancel_propagate),
+        g_object_ref (link->cancellable), g_object_unref);
+  }
 }
 
 void
@@ -740,7 +746,7 @@ gum_quick_promise_do_abandon (GumQuickVm * vm,
       JS_FreeValue (ctx, err);
     }
 
-    if (self->cancel.cancellable != NULL)
+  if (self->cancel.owns_cancellable && self->cancel.cancellable != NULL)
       g_cancellable_cancel (self->cancel.cancellable);
 
     gum_quick_promise_js_detach (self, core);
@@ -792,9 +798,11 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
 
   gum_quick_promise_source_watch_clear (self, TRUE);
 
-  /* Destroy native task state outside JS scope and BEFORE microtasks run
-   * (all job inputs have already been copied/captured). */
-  if (self->user_data_destroy != NULL)
+  /* Only destroy user_data early if caller already dropped all user_refs;
+   * otherwise defer to gum_quick_promise_mem_unref() so worker/sync callers
+   * never hit UAF while holding a ref. */
+  if (self->user_data_destroy != NULL &&
+      g_atomic_int_get (&self->user_refs) == 0)
   {
     GDestroyNotify destroy = self->user_data_destroy;
     gpointer ud = self->user_data;
@@ -812,7 +820,9 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
     {
       JSValue arg;
 
-      if (job->has_js_value)
+      if (job->build_fn != NULL)
+        arg = job->build_fn (ctx, core, job->build_data);
+      else if (job->has_js_value)
         arg = job->js_value;
       else if (job->bytes != NULL)
         arg = gum_quick_bytes_to_js (ctx, job->bytes);
@@ -823,28 +833,44 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
 
       if (JS_IsException (arg))
       {
-        arg = gum_quick_normalize_js_error (ctx, arg);
-        _gum_quick_scope_call_void (&scope, self->reject_fn, JS_UNDEFINED, 1,
-            &arg);
+        JSValue exc = JS_GetException (ctx);
+        if (JS_IsUncatchableError (ctx, exc))
+        {
+          JS_FreeValue (ctx, exc);
+        }
+        else
+        {
+          if (JS_IsUninitialized (exc))
+            exc = JS_UNDEFINED;
+          _gum_quick_scope_call_void (&scope, self->reject_fn, JS_UNDEFINED, 1,
+              &exc);
+          JS_FreeValue (ctx, exc);
+        }
       }
       else
       {
         _gum_quick_scope_call_void (&scope, self->resolve_fn, JS_UNDEFINED, 1,
             &arg);
+        JS_FreeValue (ctx, arg);
       }
-      JS_FreeValue (ctx, arg);
     }
     else
     {
       JSValue err;
+      gboolean is_cancel_err = FALSE;
+      gboolean from_abort_signal = FALSE;
 
       if (job->has_js_value)
       {
         err = job->js_value;
+        is_cancel_err = (self->cancel.user != NULL &&
+            g_cancellable_is_cancelled (self->cancel.user));
       }
       else if (job->error != NULL)
       {
         GError * err_copy = g_error_copy (job->error);
+        is_cancel_err = g_error_matches (job->error, G_IO_ERROR,
+            G_IO_ERROR_CANCELLED);
         err = _gum_quick_error_new_take_error (ctx, &err_copy, core);
       }
       else
@@ -852,18 +878,78 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
         err = _gum_quick_error_new (ctx,
             job->error_message != NULL ? job->error_message : "operation failed",
             core);
+        is_cancel_err = (self->cancel.user != NULL &&
+            g_cancellable_is_cancelled (self->cancel.user));
       }
 
-      err = gum_quick_normalize_js_error (ctx, err);
-      err = _gum_quick_cancel_link_resolve_error (&self->cancel, ctx, core, err);
-      err = gum_quick_normalize_js_error (ctx, err);
+      if (JS_IsException (err))
+      {
+        JSValue exc = JS_GetException (ctx);
+        if (JS_IsUncatchableError (ctx, exc))
+        {
+          JS_FreeValue (ctx, exc);
+          if (job->prop_atom != JS_ATOM_NULL)
+            JS_FreeValue (ctx, job->prop_val);
+          gum_quick_promise_js_detach (self, core);
+          _gum_quick_scope_leave (&scope);
+          gum_quick_promise_mem_unref (self);
+          return;
+        }
+        err = JS_IsUninitialized (exc) ? JS_UNDEFINED : exc;
+      }
+
+      if (is_cancel_err && !JS_IsUndefined (self->cancel.signal))
+      {
+        JSValue reason = JS_UNDEFINED;
+        if (_gum_quick_signal_get_abort_reason (ctx, core, self->cancel.signal,
+            &reason))
+        {
+          JS_FreeValue (ctx, err);
+          err = reason;
+          from_abort_signal = TRUE;
+        }
+        else if (JS_HasException (ctx))
+        {
+          JSValue exc = JS_GetException (ctx);
+          if (JS_IsUncatchableError (ctx, exc))
+          {
+            JS_FreeValue (ctx, exc);
+            JS_FreeValue (ctx, err);
+            if (job->prop_atom != JS_ATOM_NULL)
+              JS_FreeValue (ctx, job->prop_val);
+            gum_quick_promise_js_detach (self, core);
+            _gum_quick_scope_leave (&scope);
+            gum_quick_promise_mem_unref (self);
+            return;
+          }
+          JS_FreeValue (ctx, exc);
+        }
+      }
 
       if (job->prop_atom != JS_ATOM_NULL)
       {
         if (JS_IsObject (err))
         {
-          if (JS_SetProperty (ctx, err, job->prop_atom, job->prop_val) < 0)
+          /* Never mutate a shared AbortSignal.reason in-place: derive a child
+           * object preserving instanceof Error, name, code, message & stack. */
+          if (from_abort_signal)
+          {
+            JSValue derived = JS_NewObjectProto (ctx, err);
+            if (!JS_IsException (derived))
+            {
+              JS_FreeValue (ctx, err);
+              err = derived;
+            }
+            else
+            {
+              JS_FreeValue (ctx, JS_GetException (ctx));
+            }
+          }
+          if (JS_DefinePropertyValue (ctx, err, job->prop_atom, job->prop_val,
+              JS_PROP_C_W_E) < 0 && JS_HasException (ctx))
+          {
             JS_FreeValue (ctx, JS_GetException (ctx));
+          }
         }
         else
         {
@@ -1069,6 +1155,62 @@ gum_quick_promise_settle_js_sync (GumQuickPromise * self,
 }
 
 void
+_gum_quick_promise_complete_in_scope (GumQuickPromise * self,
+                                      GumQuickPromiseBuildFunc build_fn,
+                                      gpointer build_data)
+{
+  GumQuickVm * vm;
+
+  if (self == NULL || build_fn == NULL)
+    return;
+
+  vm = g_weak_ref_get (&self->vm_ref);
+  if (vm == NULL)
+    return;
+
+  if (!_gum_quick_vm_is_on_js_thread (vm))
+  {
+    g_object_unref (vm);
+    g_critical ("_gum_quick_promise_complete_in_scope() must be called on the VM JS thread");
+    return;
+  }
+
+  if (g_atomic_int_get (&vm->closed) || vm->js_context == NULL)
+  {
+    g_object_unref (vm);
+    return;
+  }
+
+  if (!g_atomic_int_compare_and_exchange (&self->state,
+      GUM_PROMISE_PENDING, GUM_PROMISE_SETTLING))
+  {
+    g_object_unref (vm);
+    return;
+  }
+
+  {
+    GumPromiseSettleJob stack_job = {
+      .promise = self,
+      .is_resolve = TRUE,
+      .has_js_value = FALSE,
+      .js_value = JS_UNDEFINED,
+      .build_fn = build_fn,
+      .build_data = build_data,
+      .value = NULL,
+      .bytes = NULL,
+      .error = NULL,
+      .error_message = NULL,
+      .prop_atom = JS_ATOM_NULL,
+      .prop_val = JS_UNDEFINED,
+    };
+    _gum_quick_vm_run_on_js_context (vm, gum_quick_promise_do_settle,
+        &stack_job);
+  }
+
+  g_object_unref (vm);
+}
+
+void
 gum_quick_promise_resolve_js (GumQuickPromise * self,
                               JSValue value)
 {
@@ -1172,8 +1314,16 @@ gum_quick_thread_job_on_queued_cancel (GCancellable * cancellable,
                                        gpointer user_data)
 {
   GumQuickThreadJob * job = user_data;
+  GumQuickVm * vm = g_weak_ref_get (&job->promise->vm_ref);
   (void) cancellable;
+  if (vm != NULL)
+    g_rec_mutex_lock (&vm->scope_mutex);
   gum_quick_thread_job_cancel_queued (job);
+  if (vm != NULL)
+  {
+    g_rec_mutex_unlock (&vm->scope_mutex);
+    g_object_unref (vm);
+  }
   return G_SOURCE_REMOVE;
 }
 
@@ -1297,7 +1447,22 @@ gum_quick_thread_job_on_ready (GObject * source_object,
         }
         else if (JS_IsException (val))
         {
-          exc = gum_quick_normalize_js_error (core->ctx, val);
+          JSValue raw_exc = JS_GetException (core->ctx);
+          if (JS_IsUncatchableError (core->ctx, raw_exc))
+          {
+            JS_FreeValue (core->ctx, raw_exc);
+            gum_quick_thread_job_destroy_data (job);
+            if (g_atomic_int_compare_and_exchange (&job->promise->state,
+                    GUM_PROMISE_PENDING, GUM_PROMISE_DETACHED))
+            {
+              gum_quick_promise_source_watch_clear (job->promise, TRUE);
+              gum_quick_promise_js_detach (job->promise, core);
+            }
+            gum_quick_promise_unref (job->promise);
+            _gum_quick_scope_leave (&scope);
+            goto after_scope;
+          }
+          exc = JS_IsUninitialized (raw_exc) ? JS_UNDEFINED : raw_exc;
           threw_exc = TRUE;
         }
 
@@ -1338,10 +1503,17 @@ gum_quick_thread_job_on_ready (GObject * source_object,
     gum_quick_promise_unref (job->promise);
   }
 
+after_scope:
   /* Advance serial queue strictly AFTER settle & _gum_quick_scope_leave() so
    * await continuations preserve FIFO order and close() can cancel queued items. */
   if (serialized)
+  {
+    if (vm != NULL)
+      g_rec_mutex_lock (&vm->scope_mutex);
     gum_quick_resource_advance_serial_queue (res);
+    if (vm != NULL)
+      g_rec_mutex_unlock (&vm->scope_mutex);
+  }
 
   g_clear_pointer (&job->resource, gum_quick_resource_unref);
   g_clear_object (&vm);
