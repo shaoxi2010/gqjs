@@ -128,14 +128,16 @@ executable('my_host', 'host.c',
 
 ### 3.2 事件循环与多线程 VM 绑定模型
 
-`GumQuickVm` **零隐藏后台线程**，仅提供单一构造器 `gum_quick_vm_new(GMainContext *context, GError **error)`，完全对齐 GLib 惯例覆盖两类宿主场景：
+`GumQuickVm` **零隐藏后台线程**，提供 `gum_quick_vm_new(GMainContext *context, GError **error)` 以及带资源配额的 `gum_quick_vm_new_with_options(context, &opts, &err)`，完全对齐 GLib 惯例覆盖两类宿主场景：
 
 | 调用方式 | 绑定目标 | 适用场景 |
 | :--- | :--- | :--- |
 | `gum_quick_vm_new(NULL, &err)` | 当前线程上下文（`g_main_context_ref_thread_default()`） | CLI、GTK / Qt 主线程（自动命中 `g_main_context_default()`）、**Qt `QThread`**（自动命中 `QEventDispatcherGlib` 推入的线程上下文，无需获取 Qt 内部指针） |
 | `gum_quick_vm_new(ctx, &err)` | 调用方创建传入的 `GMainContext *`（如 `g_main_context_new()` 或 `g_main_loop_get_context(loop)`） | 守护进程自定义 `GMainLoop`、单线程多 VM 共享循环、或多线程工作池（每工作线程独立 `GMainContext` 互不干扰） |
+| `gum_quick_vm_new_with_options(ctx, &opts, &err)` | 同上，并应用 `GumQuickVmOptions` 配额 | `memory_limit_bytes`（`0` = 不限，含已记账外部堆 `ArrayBuffer`）、`max_stack_size_bytes`（`0` = QuickJS 默认 256 KiB）、`gc_threshold_bytes`（`0` = QuickJS 默认） |
 
 **循环驱动、线程所有权与控制接口**：
+- `gum_quick_vm_gc(vm)`：在 VM 所属线程触发一次完整 QuickJS 垃圾回收（不隐式调用 `malloc_trim(0)`）。
 - `gum_quick_vm_run(vm, exit_when_idle)`：在当前线程驱动该 VM 的事件循环（`exit_when_idle = TRUE` 在全部异步/保活结束后自动返回；`FALSE` 持续运行直到 `gum_quick_vm_quit(vm)`）。
 - `gum_quick_vm_quit(vm)`：**线程安全**唤醒并退出 `gum_quick_vm_run()`（即使在进入 `run()` 前一刻调用也不会丢失信号）。
 - `gum_quick_vm_pump(vm, may_block)`：推进一次事件循环迭代（适合自定义外层循环或帧循环）。
@@ -604,7 +606,7 @@ gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) \
 
 - **执行与字节码**：
   - `gum_quick_vm_exec(vm, src, filename, &err)` / `gum_quick_vm_eval(vm, src, filename, &err)` / `gum_quick_vm_dofile(vm, path, &err)`
-  - `gum_quick_vm_compile(vm, src, filename, &err)` -> `GBytes *`；`gum_quick_vm_load_bytes(vm, bytecode, &err)`（AOT 预编译/热重载）
+  - `gum_quick_vm_compile(vm, src, filename, &err)` / `gum_quick_compile_bytecode(src, filename, &err)` -> `GBytes *`（后者无需先创建 VM，`gqjs compile` 直接调用）；`gum_quick_vm_load_bytes(vm, bytecode, &err)`（AOT 预编译/热重载）
 - **全局变量与直调函数**：
   - `gum_quick_vm_set_global(vm, "App.config.fps", g_variant_new_int32(60), &err)` / `gum_quick_vm_get_global(...)`
   - `gum_quick_vm_call(vm, "counter.add", args, &err)` / `gum_quick_vm_call_va(vm, "counter.add", &err, "(ii)", 10, 5)`（点分路径自动绑定 `this`）
