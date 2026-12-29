@@ -13,6 +13,7 @@
 G_BEGIN_DECLS
 
 typedef struct _GumQuickDBus GumQuickDBus;
+typedef struct _GumQuickDBusInvocationContext GumQuickDBusInvocationContext;
 
 struct _GumQuickDBus
 {
@@ -27,6 +28,8 @@ struct _GumQuickDBus
   GHashTable * subscriptions;
   GHashTable * owned_names;
   GHashTable * watched_names;
+  GHashTable * pending_invocations;
+  const GumQuickDBusInvocationContext * current_invocation;
   gboolean flushing;
 };
 

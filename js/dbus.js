@@ -95,6 +95,8 @@ export class DBusProxy {
     let options = sigOrOptions;
     if (typeof sigOrOptions === 'string') {
       wrapped = new Variant(sigOrOptions, value);
+      if (sigOrOptions === 'v')
+        wrapped = new Variant('v', wrapped);
       options = maybeOptions;
     }
     return this.bus.call(
