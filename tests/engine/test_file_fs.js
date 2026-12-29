@@ -547,6 +547,15 @@
     const xferred = copiedAb.transfer();
     T.eq(xferred.byteLength, mappedAb.byteLength);
 
+    /* Regression: JS_DetachArrayBuffer() invokes free_func again with ptr == NULL on GC. */
+    for (let i = 0; i < 16; i++) {
+      const a = File.readAllBytes(fAsync);
+      T.eq(a.transfer(8).byteLength, 8);
+      const b = File.readAllBytes(fAsync);
+      T.eq(b.transferToFixedLength(4).byteLength, 4);
+    }
+    gc();
+
     /* Regression: File.openWrite rejects append + makeBackup and catches throwing getters */
     await T.rejects(() => File.openWrite(fAsync, { append: true, makeBackup: true }), /makeBackup/);
     const getterErr = await T.rejects(() => File.openWrite(fAsync, {

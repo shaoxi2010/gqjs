@@ -3099,6 +3099,156 @@ test_audit_p0_regressions(void)
     }
 }
 
+static void
+test_vm_options_ab_accounting_and_runtime_cache(void)
+{
+    GError *err = NULL;
+
+    /* 1. Standalone gum_quick_compile_bytecode() without creating a VM */
+    {
+        GBytes *bad = gum_quick_compile_bytecode("const = ;", "bad.js", &err);
+        g_assert_null(bad);
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+        GBytes *bc = gum_quick_compile_bytecode(
+            "globalThis.compiledValue = 40 + 2;", "ok.js", &err);
+        g_assert_no_error(err);
+        g_assert_nonnull(bc);
+
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_load_bytes(vm, bc, &err));
+        g_assert_no_error(err);
+        g_bytes_unref(bc);
+
+        GVariant *v = gum_quick_vm_get_global(vm, "compiledValue", &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(g_variant_get_int32(v), ==, 42);
+        g_variant_unref(v);
+        gum_quick_vm_close(vm);
+    }
+
+    /* 2. Built-in runtime bytecode cache preserves full source for fn.toString() */
+    for (int i = 0; i < 2; i++) {
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "if (setTimeout.toString().includes('[native code]')) throw new Error('setTimeout');\n"
+            "if (AbortController.prototype.abort.toString().includes('[native code]')) throw new Error('abort');\n"
+            "if (console.log.toString().includes('[native code]')) throw new Error('console.log');\n"
+            "if (console.constructor.name !== 'Console') throw new Error('console proto');\n",
+            "runtime_src.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_close(vm);
+    }
+
+    /* 3. GumQuickVmOptions, external ArrayBuffer accounting, transfer() UAF, mmap & stack cap */
+    {
+        gchar *tmpdir = g_dir_make_tmp("gqjs-opts-XXXXXX", &err);
+        g_assert_no_error(err);
+        gchar *f512 = g_build_filename(tmpdir, "buf512k.bin", NULL);
+        gchar *f3m = g_build_filename(tmpdir, "map3m.bin", NULL);
+
+        gsize sz512 = 512 * 1024;
+        gchar *buf = g_malloc(sz512);
+        memset(buf, 0x41, sz512);
+        g_assert_true(g_file_set_contents(f512, buf, (gssize)sz512, &err));
+        g_assert_no_error(err);
+        g_free(buf);
+
+        FILE *fp = fopen(f3m, "wb");
+        g_assert_nonnull(fp);
+        g_assert_cmpint(fseek(fp, 3 * 1024 * 1024 - 1, SEEK_SET), ==, 0);
+        g_assert_cmpint(fputc(0x5a, fp), ==, 0x5a);
+        g_assert_cmpint(fclose(fp), ==, 0);
+
+        GumQuickVmOptions opts = {
+            .memory_limit_bytes = 2 * 1024 * 1024,
+            .max_stack_size_bytes = 64 * 1024,
+            .gc_threshold_bytes = 256 * 1024,
+        };
+        GMainContext *ctx = g_main_context_new();
+        GumQuickVm *vm = gum_quick_vm_new_with_options(ctx, &opts, &err);
+        g_main_context_unref(ctx);
+        g_assert_no_error(err);
+
+        g_assert_true(gum_quick_vm_set_global(vm, "__f512", g_variant_new_string(f512), &err));
+        g_assert_true(gum_quick_vm_set_global(vm, "__f3m", g_variant_new_string(f3m), &err));
+        g_assert_no_error(err);
+
+        /* Unretained reads trigger external GC and stay under the 2 MiB limit */
+        g_assert_true(gum_quick_vm_exec(vm,
+            "for (let i = 0; i < 10; i++) {\n"
+            "  const ab = File.readAllBytes(globalThis.__f512);\n"
+            "  if (ab.byteLength !== 524288) throw new Error('bad len');\n"
+            "}\n",
+            "ab_reclaim.js", &err));
+        g_assert_no_error(err);
+
+        /* Regression: transfer() / transferToFixedLength() + GC must not double-free meta */
+        for (int i = 0; i < 8; i++) {
+            g_assert_true(gum_quick_vm_exec(vm,
+                "{\n"
+                "  const a = File.readAllBytes(globalThis.__f512);\n"
+                "  const b = a.transfer(1024);\n"
+                "  if (a.byteLength !== 0 || b.byteLength !== 1024) throw new Error('xfer');\n"
+                "  const c = File.readAllBytes(globalThis.__f512);\n"
+                "  const d = c.transferToFixedLength(512);\n"
+                "  if (c.byteLength !== 0 || d.byteLength !== 512) throw new Error('xfer2');\n"
+                "}\n",
+                "ab_transfer_uaf.js", &err));
+            g_assert_no_error(err);
+            gum_quick_vm_gc(vm);
+        }
+
+        /* Os.Unix.mmap is excluded from the heap memory limit */
+        g_assert_true(gum_quick_vm_exec(vm,
+            "const m = Os.Unix.mmap(globalThis.__f3m);\n"
+            "if (m.byteLength !== 3145728) throw new Error('mmap len');\n",
+            "mmap_excl.js", &err));
+        g_assert_no_error(err);
+
+        /* Retaining external ArrayBuffers past 2 MiB throws InternalError with stack */
+        g_assert_false(gum_quick_vm_exec(vm,
+            "const keep = [];\n"
+            "for (let i = 0; i < 10; i++) keep.push(File.readAllBytes(globalThis.__f512));\n",
+            "ab_oom.js", &err));
+        g_assert_nonnull(err);
+        g_assert_nonnull(strstr(err->message, "out of memory"));
+        g_assert_nonnull(strstr(err->message, "ab_oom.js"));
+        g_clear_error(&err);
+
+        /* max_stack_size_bytes = 64 KiB throws RangeError */
+        g_assert_false(gum_quick_vm_exec(vm,
+            "function rec() { return rec() + 1; } rec();\n",
+            "stack_cap.js", &err));
+        g_assert_nonnull(err);
+        g_assert_nonnull(strstr(err->message, "Maximum call stack size exceeded"));
+        g_clear_error(&err);
+
+        gum_quick_vm_close(vm);
+        g_unlink(f512);
+        g_unlink(f3m);
+        g_rmdir(tmpdir);
+        g_free(f512);
+        g_free(f3m);
+        g_free(tmpdir);
+    }
+
+    /* 4. Closing VM cancels concurrent resource-less Promises cleanly */
+    {
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "for (let i = 0; i < 32; i++) sleep(5000).catch(() => {});\n",
+            "cancel_many.js", &err));
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_has_pending_activity(vm));
+        gum_quick_vm_close(vm);
+    }
+}
+
 int main(void) {
     test_explicit_constructors_and_dual_loops();
     test_eval_dofile_bytecode_and_globals();
@@ -3117,6 +3267,7 @@ int main(void) {
     test_hardening_regressions();
     test_resource_lifecycle_and_async_foundation();
     test_audit_p0_regressions();
-    printf("PASS [test_host_lifecycle] 17/17 unified GumQuickVm embedding, multi-thread, exit, resource & async foundation suites\n");
+    test_vm_options_ab_accounting_and_runtime_cache();
+    printf("PASS [test_host_lifecycle] 18/18 unified GumQuickVm embedding, multi-thread, exit, resource & async foundation suites\n");
     return 0;
 }
