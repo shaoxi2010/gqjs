@@ -914,11 +914,19 @@ js_number_to_auto_variant (JSContext * ctx,
   return g_variant_ref_sink (g_variant_new_double (d));
 }
 
+static GVariant * js_to_variant_string_like (JSContext * ctx,
+    JSValueConst val, const GVariantType * t, GError ** error);
+static GVariant * js_to_variant_typed_depth (JSContext * ctx,
+    JSValueConst val, const GVariantType * t, GumQuickCore * core,
+    guint depth, GError ** error);
+
 static GVariant *
-js_to_variant_depth (JSContext * ctx,
-                     JSValueConst value,
-                     guint depth,
-                     GError ** error)
+js_to_variant_auto_depth (JSContext * ctx,
+                          JSValueConst value,
+                          GumQuickCore * core,
+                          guint depth,
+                          gboolean dbus_mode,
+                          GError ** error)
 {
   if (depth > GUM_QUICK_VARIANT_MAX_DEPTH)
   {
@@ -928,10 +936,17 @@ js_to_variant_depth (JSContext * ctx,
   }
 
   if (JS_IsUndefined (value) || JS_IsNull (value))
+  {
+    if (dbus_mode)
+    {
+      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
+          "D-Bus variant cannot be null or undefined");
+    }
     return NULL;
+  }
 
   if (JS_IsBool (value))
-    return g_variant_ref_sink (g_variant_new_boolean (JS_ToBool (ctx, value) > 0));
+    return g_variant_ref_sink (g_variant_new_boolean (JS_VALUE_GET_BOOL (value)));
 
   if (JS_IsNumber (value))
     return js_number_to_auto_variant (ctx, value, error);
@@ -940,34 +955,25 @@ js_to_variant_depth (JSContext * ctx,
     return js_bigint_to_variant (ctx, value, error);
 
   if (JS_IsString (value))
-  {
-    size_t len = 0;
-    const char * s = JS_ToCStringLen (ctx, &len, value);
-    GVariant * v;
-    if (s == NULL)
-    {
-      variant_set_js_exception_error (ctx, "failed to read JS string", error);
-      return NULL;
-    }
-    if (!variant_validate_utf8_no_nul (s, len,
-        "string contains embedded NUL byte", "invalid UTF-8 string", error))
-    {
-      JS_FreeCString (ctx, s);
-      return NULL;
-    }
-    v = g_variant_ref_sink (g_variant_new_string (s));
-    JS_FreeCString (ctx, s);
-    return v;
-  }
+    return js_to_variant_string_like (ctx, value, G_VARIANT_TYPE_STRING, error);
 
   if (JS_IsObject (value) && !JS_IsFunction (ctx, value))
   {
-    GVariant * wrapped = gum_quick_variant_from_object (ctx, value);
-    if (wrapped != NULL)
-      return g_variant_ref (wrapped);
+    if (!dbus_mode)
+    {
+      GVariant * wrapped = gum_quick_variant_from_object (ctx, value);
+      if (wrapped != NULL)
+        return g_variant_ref (wrapped);
+    }
 
     if (JS_IsArray (value))
     {
+      if (dbus_mode)
+      {
+        return js_to_variant_typed_depth (ctx, value, G_VARIANT_TYPE ("av"),
+            core, depth + 1, error);
+      }
+
       JSValue len_val = JS_GetPropertyStr (ctx, value, "length");
       uint32_t len = 0;
       GVariantBuilder b;
@@ -1002,7 +1008,8 @@ js_to_variant_depth (JSContext * ctx,
               error);
           return NULL;
         }
-        child = js_to_variant_depth (ctx, elem, depth + 1, &local_err);
+        child = js_to_variant_auto_depth (ctx, elem, core, depth + 1, FALSE,
+            &local_err);
         JS_FreeValue (ctx, elem);
         if (local_err != NULL)
         {
@@ -1025,8 +1032,8 @@ js_to_variant_depth (JSContext * ctx,
     /* ArrayBuffer / SharedArrayBuffer / TypedArray / DataView -> GVariant 'ay' */
     {
       GumQuickBufferSpan span;
-      if (_gum_quick_buffer_span_get (ctx, value, JS_GetContextOpaque (ctx),
-          &span))
+      if (_gum_quick_buffer_span_get (ctx, value,
+          core != NULL ? core : JS_GetContextOpaque (ctx), &span))
       {
         GVariant * v = g_variant_ref_sink (g_variant_new_fixed_array (
             G_VARIANT_TYPE_BYTE, span.data != NULL ? (gconstpointer) span.data : "",
@@ -1042,12 +1049,18 @@ js_to_variant_depth (JSContext * ctx,
       }
     }
 
+    if (dbus_mode)
+    {
+      return js_to_variant_typed_depth (ctx, value, G_VARIANT_TYPE ("a{sv}"),
+          core, depth + 1, error);
+    }
+
     {
       JSPropertyEnum * props = NULL;
       uint32_t count = 0;
       GVariantBuilder b;
 
-      if (variant_is_rejected_non_plain_object (ctx, value, NULL))
+      if (variant_is_rejected_non_plain_object (ctx, value, core))
       {
         g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
             "cannot convert non-plain built-in object (Promise/Map/Set/Date/RegExp/Error) to GVariant");
@@ -1106,7 +1119,8 @@ js_to_variant_depth (JSContext * ctx,
           return NULL;
         }
 
-        child = js_to_variant_depth (ctx, pv, depth + 1, &local_err);
+        child = js_to_variant_auto_depth (ctx, pv, core, depth + 1, FALSE,
+            &local_err);
         JS_FreeValue (ctx, pv);
         if (local_err != NULL)
         {
@@ -1143,16 +1157,18 @@ js_to_variant_depth (JSContext * ctx,
   }
 
   g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-      "unsupported JS value type for GVariant conversion");
+      dbus_mode ? "unsupported JS value type for D-Bus variant"
+                : "unsupported JS value type for GVariant conversion");
   return NULL;
 }
 
 GVariant *
 gum_quick_js_to_variant (JSContext * ctx,
-                       JSValueConst value,
-                       GError ** error)
+                         JSValueConst value,
+                         GError ** error)
 {
-  return js_to_variant_depth (ctx, value, 0, error);
+  return js_to_variant_auto_depth (ctx, value, JS_GetContextOpaque (ctx), 0,
+      FALSE, error);
 }
 
 static GVariant *
@@ -1530,74 +1546,12 @@ js_to_variant_typed_depth (JSContext * ctx,
   }
   if (g_variant_type_equal (t, G_VARIANT_TYPE_VARIANT))
   {
-    GVariant * inner = NULL;
-    if (JS_IsNull (val) || JS_IsUndefined (val))
-    {
-      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "D-Bus variant cannot be null or undefined");
+    GVariant * inner = js_to_variant_auto_depth (ctx, val, core, depth, TRUE,
+        error);
+    GVariant * boxed;
+    if (inner == NULL)
       return NULL;
-    }
-    if (JS_IsBool (val))
-    {
-      inner = g_variant_ref_sink (
-          g_variant_new_boolean (JS_VALUE_GET_BOOL (val)));
-    }
-    else if (JS_IsNumber (val))
-    {
-      inner = js_number_to_auto_variant (ctx, val, error);
-      if (inner == NULL)
-        return NULL;
-    }
-    else if (JS_IsBigInt (ctx, val))
-    {
-      inner = js_bigint_to_variant (ctx, val, error);
-      if (inner == NULL)
-        return NULL;
-    }
-    else if (JS_IsArray (val))
-    {
-      inner = js_to_variant_typed_depth (ctx, val, G_VARIANT_TYPE ("av"),
-          core, depth + 1, error);
-      if (inner == NULL)
-        return NULL;
-    }
-    else if (JS_IsObject (val) && !JS_IsFunction (ctx, val))
-    {
-      GumQuickBufferSpan span;
-      if (_gum_quick_buffer_span_get (ctx, val, core, &span))
-      {
-        inner = g_variant_ref_sink (g_variant_new_fixed_array (
-            G_VARIANT_TYPE_BYTE, span.data != NULL ? (gconstpointer) span.data : "",
-            span.size, 1));
-        _gum_quick_buffer_span_release (ctx, &span);
-      }
-      else if (JS_HasException (ctx))
-      {
-        variant_set_js_exception_error (ctx, "invalid or detached buffer",
-            error);
-        return NULL;
-      }
-      else
-      {
-        inner = js_to_variant_typed_depth (ctx, val, G_VARIANT_TYPE ("a{sv}"),
-            core, depth + 1, error);
-      }
-      if (inner == NULL)
-        return NULL;
-    }
-    else if (JS_IsString (val))
-    {
-      inner = js_to_variant_string_like (ctx, val, G_VARIANT_TYPE_STRING, error);
-      if (inner == NULL)
-        return NULL;
-    }
-    else
-    {
-      g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "unsupported JS value type for D-Bus variant");
-      return NULL;
-    }
-    GVariant * boxed = g_variant_ref_sink (g_variant_new_variant (inner));
+    boxed = g_variant_ref_sink (g_variant_new_variant (inner));
     g_variant_unref (inner);
     return boxed;
   }
