@@ -80,9 +80,23 @@
     T.ok(Array.isArray(Path.getSystemDataDirs()) && Path.getSystemDataDirs().length > 0);
 
     T.eq(Path.join('/etc', 'gqjs', 'config.ini'), '/etc/gqjs/config.ini');
-    T.eq(Path.join(), '');
+    T.eq(Path.join('/', 'a'), '/a');
+    T.eq(Path.join('/', '/a'), '/a');
+    T.eq(Path.join(), '.');
+    T.eq(Path.join('/a/b', '../c'), '/a/c');
+    T.eq(Path.normalize('/a//b/../c/'), '/a/c/');
+    T.eq(Path.normalize('///a/b'), '/a/b');
+    T.eq(Path.resolve('/a/b', '../c'), '/a/c');
+    T.eq(Path.resolve('/', 'a'), '/a');
     T.eq(Path.basename('/var/log/syslog'), 'syslog');
+    T.eq(Path.basename('/var/log/syslog.gz', '.gz'), 'syslog');
+    T.eq(Path.basename(''), '');
     T.eq(Path.dirname('/var/log/syslog'), '/var/log');
+    T.eq(Path.dirname('/a/b/'), '/a');
+    T.eq(Path.dirname('//a'), '/');
+    T.eq(Path.dirname('///'), '/');
+    T.eq(Path.extname('archive.tar.gz'), '.gz');
+    T.eq(Path.extname('.bashrc'), '');
     T.eq(Path.isAbsolute('/var/log'), true);
     T.eq(Path.isAbsolute('relative/path'), false);
     T.eq(Path.canonicalize('../b/./c', '/a/x'), '/a/b/c');
@@ -116,17 +130,18 @@
     T.throws(() => Subprocess.parseArgv('unterminated "quote'));
   });
 
-  T.test('Os.Unix.onSignal: string/number signal, auto-cancel, re-entrant cancel & invalid args', async () => {
+  T.test('Os.Unix.onSignal: string/number signal, { once: true }, signal name arg, re-entrant cancel & invalid args', async () => {
     let count = 0;
+    let gotSigName = null;
 
     let onSig;
     const sigPromise = new Promise(resolve => { onSig = resolve; });
 
-    const watcher = Os.Unix.onSignal('SIGUSR1', () => {
+    const watcher = Os.Unix.onSignal('SIGUSR1', sig => {
       count++;
+      gotSigName = sig;
       onSig();
-      return false; // auto-cancel after first delivery
-    });
+    }, { once: true });
     T.eq(watcher.isCancelled, false);
 
     await Subprocess.exec(['kill', '-USR1', String(Process.getPid())]);
@@ -142,25 +157,28 @@
       clearTimeout(sigTimer);
     }
     T.eq(count, 1);
-    T.eq(watcher.isCancelled, true, 'returning false must auto-cancel watcher');
+    T.eq(gotSigName, 'SIGUSR1');
+    T.eq(watcher.isCancelled, true, '{ once: true } must auto-cancel watcher');
     watcher.cancel(); // idempotent cancel
 
-    /* Re-entrant cancel() called inside signal handler itself (numeric signal 10 = SIGUSR1) */
+    /* Re-entrant cancel() called inside signal handler itself (numeric signal 10 = SIGUSR1);
+     * returning false without { once: true } does NOT auto-cancel (Node.js convention). */
     let onReentrant;
     const reentrantP = new Promise(resolve => { onReentrant = resolve; });
     let w2 = null;
-    w2 = Os.Unix.onSignal(10, () => {
+    w2 = Os.Unix.onSignal(10, sig => {
       w2.cancel();
-      onReentrant(w2.isCancelled);
-      return true;
+      onReentrant({ cancelled: w2.isCancelled, sig });
+      return false;
     });
     await Subprocess.exec(['kill', '-USR1', String(Process.getPid())]);
     let rTimer;
-    const cancelledInside = await Promise.race([
+    const reRes = await Promise.race([
       reentrantP,
       new Promise((_, rej) => { rTimer = setTimeout(() => rej(new Error('reentrant SIGUSR1 timeout')), 1500); }),
     ]).finally(() => clearTimeout(rTimer));
-    T.eq(cancelledInside, true);
+    T.eq(reRes.cancelled, true);
+    T.eq(reRes.sig, 'SIGUSR1');
     T.eq(w2.isCancelled, true);
 
     /* Validation errors */
@@ -354,16 +372,45 @@
     const h = new Checksum('sha256');
     T.throws(() => h.update());
 
-    /* Strict RFC 4648 Base64.decode & TextEncoder.encodeInto(undefined, dst) */
+    /* P0-5: Checksum closed-state guards + Crypto.timingSafeEqual + streaming Crypto.Hmac */
+    const csClosed = new Checksum('sha256');
+    csClosed.update('abc');
+    const hex = csClosed.getString();
+    T.throws(() => csClosed.getDigest(), /closed/i);
+    T.throws(() => csClosed.getString(), /closed/i);
+    T.throws(() => csClosed.peekString(), /closed/i);
+    T.eq(hex, Crypto.hash('sha256', 'abc'));
+
+    T.eq(Crypto.timingSafeEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3])), true);
+    T.eq(Crypto.timingSafeEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 4])), false);
+    T.ok(T.throws(() => Crypto.timingSafeEqual(new Uint8Array([1, 2]), new Uint8Array([1, 2, 3]))) instanceof RangeError);
+
+    const hm = new Crypto.Hmac('sha256', 'Jefe');
+    hm.update('what do ya want ');
+    hm.update('for nothing?');
+    T.eq(hm.getString(), Crypto.hmac('sha256', 'Jefe', 'what do ya want for nothing?'));
+    T.throws(() => hm.getDigest(), /closed/i);
+
+    /* Base64.decode preserves unpadded 2/3-char tails; TextEncoder.encodeInto(undefined) -> "undefined" */
     T.eq(new TextDecoder().decode(Base64.decode(' YW Jj \n')), 'abc');
+    T.eq(new TextDecoder().decode(Base64.decode('YQ')), 'a');
+    T.eq(new TextDecoder().decode(Base64.decode('YWJjZA')), 'abcd');
     T.throws(() => Base64.decode('!!!!'));
     T.throws(() => Base64.decode('a'));
     T.throws(() => Base64.decode('A=AA'));
     T.throws(() => Base64.decode('YWJj==='));
     const encBuf = new Uint8Array(16);
     const encRes = new TextEncoder().encodeInto(undefined, encBuf);
-    T.eq(encRes.read, 0);
-    T.eq(encRes.written, 0);
+    T.eq(encRes.read, 9);
+    T.eq(encRes.written, 9);
+    T.eq(new TextDecoder().decode(encBuf.subarray(0, 9)), 'undefined');
+
+    /* KeyFile hardening: setComment null guard, setValue CR/LF injection, locale space, 64-bit BigInt */
+    T.throws(() => kf.setComment(null, null, null));
+    T.throws(() => kf.setValue('g', 'k', 'ok\n[Evil]\nx=1'));
+    T.throws(() => kf.setString('g', 'title [zh]', 'bad'));
+    const kfBig = new KeyFile().loadFromData('[g]\nbig=9007199254740993\n');
+    T.eq(kfBig.getInteger('g', 'big'), 9007199254740993n);
 
     /* KeyFile invalid group/key pre-validation, INVALID_VALUE not swallowed by default, strict int32 list */
     const kf2 = new KeyFile().loadFromData('[g]\nbadint=not-a-number\n');

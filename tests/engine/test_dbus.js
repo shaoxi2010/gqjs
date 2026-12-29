@@ -553,10 +553,19 @@
     ]);
     T.eq(stealRes.status, 0);
     T.eq(stealRes.stdout.trim(), 'REPLACED');
-    const lostName = await Promise.race([
-      lostP,
-      sleep(2000).then(() => { throw new Error('onLost did not fire'); }),
-    ]);
+    const lostTimeoutAc = new AbortController();
+    let lostName;
+    try {
+      lostName = await Promise.race([
+        lostP,
+        sleep(2000, { signal: lostTimeoutAc.signal }).then(
+          () => { throw new Error('onLost did not fire'); },
+          () => new Promise(() => {}),
+        ),
+      ]);
+    } finally {
+      lostTimeoutAc.abort();
+    }
     T.eq(lostName, raceBus);
   });
 
@@ -712,7 +721,7 @@
       const preDbus = await T.rejects(() => DBus.session({ signal: AbortSignal.abort('no-dbus') }));
       T.eq(preDbus, 'no-dbus');
       const callTimeout = await T.rejects(() => conn.call(regBus, '/com/gqjs/Reg',
-        'com.gqjs.Reg', 'SlowEcho', 'i', [300], { timeout: 25 }));
+        'com.gqjs.Reg', 'SlowEcho', 'i', [120], { timeout: 25 }));
       T.ok(callTimeout instanceof Error && callTimeout.name === 'TimeoutError');
       /* Connection remains usable after single-call timeout */
       T.eq(await conn.call(regBus, '/com/gqjs/Reg', 'com.gqjs.Reg', 'SlowEcho', 'i', [5], { timeout: 2000 }), 5);
@@ -732,6 +741,76 @@
       T.throws(() => conn.exportObject('/com/gqjs/BadSig',
         '<node><interface name="com.gqjs.BadSig"><method name="M"><arg type="not_a_sig" direction="in"/></method></interface></node>', {}));
       T.eq(conn.unownName(999999), false);
+
+      /* P1-21/22: ownName cancellation (pre-aborted + live JS-thread timeout/abort), Object.prototype isolation, DBus.currentInvocation, plain error .message, 'v' property */
+      const abortedOwn = await T.rejects(() => conn.ownName(
+        `org.gumqjs.AbortOwn${Process.getPid()}`, { signal: AbortSignal.abort('own-aborted') }));
+      T.eq(abortedOwn, 'own-aborted');
+
+      /* Regression for Carbon P0: live JS-thread AbortController while ownName is in-flight must NOT deadlock */
+      const liveAc = new AbortController();
+      const liveOwnP = conn.ownName(
+        `org.gumqjs.LiveAbort${Process.getPid()}`, { signal: liveAc.signal });
+      liveAc.abort('own-live-abort');
+      const liveRes = await liveOwnP.then(
+        id => { conn.unownName(id); return { ok: true, id }; },
+        err => ({ ok: false, err }),
+      );
+      T.eq(liveRes.ok, false);
+      T.eq(liveRes.err, 'own-live-abort');
+
+      const secXml = `<node><interface name="com.gqjs.Sec">
+        <method name="toString"><arg type="s" direction="out"/></method>
+        <method name="WhoCalled"><arg type="s" direction="out"/></method>
+        <method name="ThrowPlain"><arg type="s" direction="out"/></method>
+        <property name="AnyProp" type="v" access="readwrite"/>
+      </interface></node>`;
+      let anyPropVal = new Variant('i', 7);
+      const secId = conn.exportObject('/com/gqjs/Sec', secXml, {
+        'com.gqjs.Sec': {
+          methods: {
+            WhoCalled() {
+              const ic = DBus.currentInvocation;
+              return `${ic.sender}|${ic.path}|${ic.iface}|${ic.member}`;
+            },
+            ThrowPlain() {
+              throw { dbusName: 'org.gumqjs.Error.PlainObj', message: 'plain obj reason' };
+            },
+          },
+          properties: {
+            AnyProp: {
+              get: () => anyPropVal,
+              set: v => { anyPropVal = new Variant('i', v); },
+            },
+          },
+        },
+      });
+      try {
+        T.eq(DBus.currentInvocation, null);
+        const protoErr = await T.rejects(() => conn.call(regBus, '/com/gqjs/Sec', 'com.gqjs.Sec', 'toString'));
+        T.eq(protoErr.dbusName, 'org.freedesktop.DBus.Error.UnknownMethod');
+
+        const who = await conn.call(regBus, '/com/gqjs/Sec', 'com.gqjs.Sec', 'WhoCalled');
+        T.eq(who, `${conn.uniqueName}|/com/gqjs/Sec|com.gqjs.Sec|WhoCalled`);
+        T.eq(DBus.currentInvocation, null);
+
+        const plainErr = await T.rejects(() => conn.call(regBus, '/com/gqjs/Sec', 'com.gqjs.Sec', 'ThrowPlain'));
+        T.eq(plainErr.dbusName, 'org.gumqjs.Error.PlainObj');
+        T.eq(plainErr.message, 'plain obj reason');
+
+        /* DBusProxy.set with 'v' property uses nested v-in-v boxing cleanly */
+        const { DBusProxy } = await import('gumqjs/dbus.js');
+        const secProxy = new DBusProxy(conn, regBus, '/com/gqjs/Sec', 'com.gqjs.Sec');
+        try {
+          T.eq(await secProxy.get('AnyProp'), 7);
+          await secProxy.set('AnyProp', 123, 'v');
+          T.eq(await secProxy.get('AnyProp'), 123);
+        } finally {
+          secProxy.dispose();
+        }
+      } finally {
+        conn.unexportObject(secId);
+      }
     } finally {
       conn.unexportObject(regId);
       conn.unownName(regNameId);

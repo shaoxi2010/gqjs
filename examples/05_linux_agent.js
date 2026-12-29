@@ -200,11 +200,10 @@ function removeTree(dirPath) {
     let sigReceived = false;
     let onSig;
     const sigDone = new Promise(resolve => { onSig = resolve; });
-    sigWatcher = Os.Unix.onSignal('SIGUSR1', () => {
-      sigReceived = true;
+    sigWatcher = Os.Unix.onSignal('SIGUSR1', sig => {
+      sigReceived = (sig === 'SIGUSR1');
       onSig();
-      return false; // auto-cancel after handling once
-    });
+    }, { once: true });
     await Subprocess.exec(['kill', '-USR1', String(Process.getPid())]);
     await withTimeout(sigDone, 3000, 'SIGUSR1 delivery');
     if (!sigReceived || !sigWatcher.isCancelled)

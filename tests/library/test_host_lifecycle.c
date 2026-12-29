@@ -1162,9 +1162,7 @@ static void test_multithread_parallel_vms_and_cross_thread_dispatch(void) {
                               on_worker_async_ready, &slots[i], NULL);
 
         /* Trigger JS awaiting a Promise, then settle that Promise from main thread */
-        GVariant *ignored = gum_quick_vm_call(slots[i].vm, "waitExt", NULL, &err);
-        g_assert_no_error(err);
-        g_clear_pointer(&ignored, g_variant_unref);
+        gum_quick_vm_call_async(slots[i].vm, "waitExt", NULL, NULL, NULL, NULL);
 
         g_mutex_lock(&slots[i].mutex);
         while (slots[i].ext_promise == NULL)
@@ -1922,7 +1920,7 @@ static void test_hardening_regressions(void) {
         /* Register one-shot JS watcher; queue 2 back-to-back deliveries before pumping */
         g_assert_true(gum_quick_vm_exec(ext_vm,
             "globalThis.sigHits = 0;\n"
-            "Os.Unix.onSignal('SIGTERM', () => { globalThis.sigHits++; return false; });\n",
+            "Os.Unix.onSignal('SIGTERM', () => { globalThis.sigHits++; }, { once: true });\n",
             "ext_sig.js", &err));
         g_assert_no_error(err);
 
@@ -2703,7 +2701,7 @@ static void test_resource_lifecycle_and_async_foundation(void) {
             "sync_1a.js", &err));
         g_assert_no_error(err);
         gchar *ev = fl_join(&log);
-        g_assert_cmpstr(ev, ==, "c1:close_sync,p1:close_sync");
+        g_assert_cmpstr(ev, ==, "c1:close_sync,p1:close_sync,c2:close_sync");
         g_free(ev);
 
         /* 1b. Parent GC'd first while child lives -> strict child-before-parent destroy */
@@ -2961,6 +2959,146 @@ static void test_resource_lifecycle_and_async_foundation(void) {
     fl_clear(&log);
 }
 
+static JSValue
+on_p0_abandon_promise(GumQuickCall *call, gpointer ud)
+{
+    GumQuickPromise *p = NULL;
+    JSValue promise = gum_quick_call_new_promise(call, &p);
+    (void)ud;
+    if (JS_IsException(promise))
+        return JS_EXCEPTION;
+    /* Abandon without settling: must NOT poison core->cancellable for other ops. */
+    gum_quick_promise_unref(p);
+    return promise;
+}
+
+static JSValue
+on_p0_check_cancellable(GumQuickCall *call, gpointer ud)
+{
+    GumQuickPromise *p = NULL;
+    JSValue promise = gum_quick_call_new_promise(call, &p);
+    gboolean cancelled;
+    (void)ud;
+    if (JS_IsException(promise))
+        return JS_EXCEPTION;
+    cancelled = g_cancellable_is_cancelled(gum_quick_promise_get_cancellable(p));
+    gum_quick_promise_resolve(p, g_variant_new_boolean(!cancelled));
+    gum_quick_promise_unref(p);
+    return promise;
+}
+
+static void
+test_audit_p0_regressions(void)
+{
+    GError *err = NULL;
+
+    /* P0-1: Abandoning a Promise without user AbortSignal must not poison VM cancellable */
+    {
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_register_func(vm, "abandonOp", on_p0_abandon_promise, 0, NULL, NULL);
+        gum_quick_vm_register_func(vm, "checkLiveOp", on_p0_check_cancellable, 0, NULL, NULL);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.p0Result = null;\n"
+            "(async () => {\n"
+            "  let abandoned = false;\n"
+            "  try { await abandonOp(); } catch (_) { abandoned = true; }\n"
+            "  const ok = await checkLiveOp();\n"
+            "  await sleep(5);\n"
+            "  globalThis.p0Result = `${abandoned}:${ok}`;\n"
+            "})();\n",
+            "p0_1.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+
+        GVariant *rv = gum_quick_vm_get_global(vm, "p0Result", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "true:true");
+        g_variant_unref(rv);
+        gum_quick_vm_close(vm);
+    }
+
+    /* P0-6: Process.setenv/unsetenv are isolated per-VM and never mutate process environ */
+    {
+        GumQuickVm *vm_a = new_private_vm(&err);
+        g_assert_no_error(err);
+        GumQuickVm *vm_b = new_private_vm(&err);
+        g_assert_no_error(err);
+
+        g_assert_true(gum_quick_vm_exec(vm_a,
+            "Process.env.GQJS_P0_ISO = 'alpha';\n"
+            "globalThis.aOwn = Process.getenv('GQJS_P0_ISO');\n"
+            "globalThis.aSub = null;\n"
+            "(async () => {\n"
+            "  const r = await Subprocess.exec(['sh', '-c', 'printf %s \"$GQJS_P0_ISO\"']);\n"
+            "  globalThis.aSub = r.stdout;\n"
+            "})();\n",
+            "p0_6_a.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm_a, TRUE);
+
+        GVariant *va = gum_quick_vm_get_global(vm_a, "aOwn", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(va, NULL), ==, "alpha");
+        g_variant_unref(va);
+
+        GVariant *vsub = gum_quick_vm_get_global(vm_a, "aSub", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(vsub, NULL), ==, "alpha");
+        g_variant_unref(vsub);
+
+        g_assert_null(g_getenv("GQJS_P0_ISO"));
+
+        GVariant *vb = gum_quick_vm_eval(vm_b,
+            "Process.getenv('GQJS_P0_ISO') === null", "p0_6_b.js", &err);
+        g_assert_no_error(err);
+        g_assert_true(g_variant_get_boolean(vb));
+        g_variant_unref(vb);
+
+        gum_quick_vm_close(vm_a);
+        gum_quick_vm_close(vm_b);
+    }
+
+    /* Non-plain built-in JS objects must not silently collapse to empty @a{sv} {} */
+    {
+        const char *exprs[] = {
+            "Promise.resolve(1)",
+            "new Map([['a', 1]])",
+            "new Set([1, 2])",
+            "new Date()",
+            "/abc/",
+            "new Error('boom')",
+        };
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        for (gsize i = 0; i < G_N_ELEMENTS(exprs); i++) {
+            GVariant *res = gum_quick_vm_eval(vm, exprs[i], "variant_reject.js", &err);
+            g_assert_null(res);
+            g_assert_nonnull(err);
+            g_clear_error(&err);
+        }
+
+        /* Regression for Carbon Core #6b: set_global on frozen/read-only leaf fails cleanly */
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.frozenBox = Object.freeze({ x: 1 });\n",
+            "freeze.js", &err));
+        g_assert_no_error(err);
+        g_assert_false(gum_quick_vm_set_global(vm, "frozenBox.x",
+            g_variant_new_int32(2), &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+        /* Regression for Carbon Core #1: unscheduled Script.load cancelled during VM close (no op->source UAF) */
+        g_assert_true(gum_quick_vm_exec(vm,
+            "Script.load('/pending_unload.js', 'export const v = 1;').catch(() => {});\n",
+            "pending_load.js", &err));
+        g_assert_no_error(err);
+
+        gum_quick_vm_close(vm);
+    }
+}
+
 int main(void) {
     test_explicit_constructors_and_dual_loops();
     test_eval_dofile_bytecode_and_globals();
@@ -2978,6 +3116,7 @@ int main(void) {
     test_host_safe_exit_and_script_args();
     test_hardening_regressions();
     test_resource_lifecycle_and_async_foundation();
-    printf("PASS [test_host_lifecycle] 16/16 unified GumQuickVm embedding, multi-thread, exit, resource & async foundation suites\n");
+    test_audit_p0_regressions();
+    printf("PASS [test_host_lifecycle] 17/17 unified GumQuickVm embedding, multi-thread, exit, resource & async foundation suites\n");
     return 0;
 }

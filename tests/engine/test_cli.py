@@ -67,12 +67,12 @@ def main():
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "WATCH_KEEPALIVE_OK"
 
-    # 8. Os.Unix.onSignal keepalive exits once signal handled & auto-cancelled
+    # 8. Os.Unix.onSignal keepalive exits once signal handled & auto-cancelled via { once: true }
     proc_sig = subprocess.Popen(
         [
             GQJS,
             "eval",
-            'Os.Unix.onSignal("SIGUSR1", () => { console.log("USR1_OK"); return false; }); '
+            'Os.Unix.onSignal("SIGUSR1", sig => { console.log("USR1_OK:" + sig); }, { once: true }); '
             'console.log("SIG_ARMED");',
         ],
         stdout=subprocess.PIPE,
@@ -85,7 +85,7 @@ def main():
         proc_sig.send_signal(signal.SIGUSR1)
         out, err = proc_sig.communicate(timeout=5)
         assert proc_sig.returncode == 0, f"rc={proc_sig.returncode}, err={err}"
-        assert "USR1_OK" in out
+        assert "USR1_OK:SIGUSR1" in out
     finally:
         if proc_sig.poll() is None:
             proc_sig.kill()
@@ -382,8 +382,7 @@ def main():
             'Os.Unix.onSignal("SIGTERM", () => {'
             '  console.log("GRACE_START");'
             '  setTimeout(() => { console.log("GRACE_DONE"); Process.exit(0); }, 30);'
-            '  return false;'
-            '});'
+            '}, { once: true });'
             'console.log("GRACE_READY");',
         ],
         stdout=subprocess.PIPE,
@@ -405,7 +404,7 @@ def main():
             GQJS,
             "eval",
             'setInterval(() => {}, 100);'
-            'Os.Unix.onSignal("SIGTERM", () => { console.log("ONE_SHOT"); return false; });'
+            'Os.Unix.onSignal("SIGTERM", () => { console.log("ONE_SHOT"); }, { once: true });'
             'console.log("SECOND_READY");',
         ],
         stdout=subprocess.PIPE,

@@ -118,13 +118,16 @@
     T.eq(iq.step()[0], 45);
     idb.close();
 
-    /* Invalid flags & corrupt inline data (SQLite validates header on first statement) */
+    /* Invalid flags & corrupt inline data rejected up-front */
     T.throws(() => SqliteDatabase.open(':memory:', { flags: [] }));
     T.throws(() => SqliteDatabase.open(':memory:', { flags: ['readonly', 'readwrite'] }));
     T.throws(() => SqliteDatabase.open(':memory:', { flags: ['bogus'] }));
-    const badDb = SqliteDatabase.openInline('not-a-valid-sqlite-image');
-    T.throws(() => badDb.exec('SELECT * FROM sqlite_master'), /not a database/i);
-    badDb.close();
+    T.throws(() => SqliteDatabase.openInline('not-a-valid-sqlite-image'));
+    T.throws(() => SqliteDatabase.openInline('$$$非法$$$'));
+    T.throws(() => SqliteDatabase.openInline(Base64.encode('not-a-sqlite-header')));
+    /* P0-10: direct _open rejects SQLITE_OPEN_URI (0x40) and SQLITE_OPEN_MEMORY (0x80) */
+    T.throws(() => SqliteDatabase._open(':memory:', 0x40 | 6));
+    T.throws(() => SqliteDatabase._open(':memory:', 0x80 | 6));
 
     Fs.unlink(dbPath);
   });
@@ -144,9 +147,56 @@
     T.eq(row[1], 0);
     T.ok(row[2] instanceof ArrayBuffer && row[2].byteLength === 0);
 
-    /* :memory: dump() throws cleanly instead of using uninitialized memory */
-    T.throws(() => mdb.dump());
+    /* :memory: dump() now succeeds via sqlite3_backup + sqlite3_serialize */
+    const memDump = mdb.dump();
+    T.ok(typeof memDump === 'string' && memDump.length > 0);
+    const memRestored = SqliteDatabase.openInline(memDump);
+    T.eq(memRestored.prepare('SELECT length(payload) FROM b WHERE id = 1').step()[0], 0);
+    memRestored.close();
+
+    /* 64-bit BigInt outside safe integer range round-trips losslessly */
+    mdb.exec('CREATE TABLE bigints (id INT, val INTEGER)');
+    const bigPos = (1n << 60n) + 1234567n;
+    const bigNeg = -(1n << 60n) - 7654321n;
+    const bi = mdb.prepare('INSERT INTO bigints VALUES (?, ?)');
+    bi.bindInteger(1, 1); bi.bindInteger(2, bigPos); T.eq(bi.step(), null);
+    bi.bindInteger(1, 2); bi.bindInteger(2, bigNeg); T.eq(bi.step(), null);
+    bi.bindInteger(1, 3); bi.bindInteger(2, 42); T.eq(bi.step(), null);
+    bi.close();
+    T.throws(() => bi.step(), /closed/i);
+    const bq = mdb.prepare('SELECT val FROM bigints ORDER BY id');
+    T.eq(bq.step()[0], bigPos);
+    T.eq(bq.step()[0], bigNeg);
+    T.eq(bq.step()[0], 42);
+    T.eq(bq.step(), null);
+    bq.close();
+
+    /* prepare() rejects trailing multi-statement SQL while allowing trailing comments */
+    T.throws(() => mdb.prepare('SELECT 1; SELECT 2'), /single SQL statement/i);
+    const commentStmt = mdb.prepare('SELECT 7; -- trailing comment\n');
+    T.eq(commentStmt.step()[0], 7);
+    commentStmt.close();
+
+    /* busyTimeout() validation & chaining */
+    T.eq(mdb.busyTimeout(250), mdb);
+    T.throws(() => mdb.busyTimeout(-1));
     mdb.close();
+
+    /* WAL mode dump() produces consistent snapshot including committed WAL frames */
+    const walPath = dbPath + '.waltest';
+    for (const f of [walPath, walPath + '-wal', walPath + '-shm'])
+      if (Fs.exists(f)) Fs.unlink(f);
+    const walDb = SqliteDatabase.open(walPath, { flags: ['readwrite', 'create'], busyTimeout: 500 });
+    walDb.exec('PRAGMA journal_mode=WAL');
+    walDb.exec('CREATE TABLE w (x INT)');
+    walDb.exec('INSERT INTO w VALUES (101), (202)');
+    const walDump = walDb.dump();
+    walDb.close();
+    for (const f of [walPath, walPath + '-wal', walPath + '-shm'])
+      if (Fs.exists(f)) Fs.unlink(f);
+    const walCheck = SqliteDatabase.openInline(walDump);
+    T.eq(walCheck.prepare('SELECT SUM(x) FROM w').step()[0], 303);
+    walCheck.close();
 
     /* ['create'] alone must be rejected */
     T.throws(() => SqliteDatabase.open(':memory:', { flags: ['create'] }));

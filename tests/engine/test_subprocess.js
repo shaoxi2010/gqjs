@@ -57,15 +57,18 @@
   T.test('Subprocess.spawn pid, wait() exit codes, and 8-way parallel fan-out', async () => {
     const p0 = Subprocess.spawn(['sh', '-c', 'exit 0']);
     const pid0 = p0.pid;
-    T.ok(pid0 === null || Number(pid0) > 0);
+    T.eq(typeof pid0, 'number');
+    T.ok(pid0 > 0);
     T.eq(await p0.wait(), 0);
-    T.eq(p0.pid, null);
+    T.eq(p0.pid, pid0);
 
     const p7 = Subprocess.spawn(['sh', '-c', 'exit 7']);
     const pid7 = p7.pid;
-    T.ok(pid7 === null || Number(pid7) > 0);
+    T.eq(typeof pid7, 'number');
+    T.ok(pid7 > 0);
     T.eq(await p7.wait(), 7);
-    T.eq(p7.pid, null);
+    T.eq(p7.pid, pid7);
+    p7.close();
 
     const codes = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(n => {
       const proc = Subprocess.spawn(['sh', '-c', `exit ${n}`]);
@@ -74,22 +77,37 @@
     T.deepEq(codes, [1, 2, 3, 4, 5, 6, 7, 8]);
   });
 
-  T.test('Subprocess.spawn sendSignal(SIGTERM) and forceExit(SIGKILL) return 128+sig', async () => {
+  T.test('Os.Unix.kill(SIGTERM) and Subprocess.forceExit(SIGKILL) return 128+sig', async () => {
     const sleeper1 = Subprocess.spawn(['sleep', '30']);
-    T.eq(typeof sleeper1.pid, 'string');
-    T.ok(Number(sleeper1.pid) > 0);
-    sleeper1.sendSignal(15); // SIGTERM
+    T.eq(typeof sleeper1.pid, 'number');
+    T.ok(sleeper1.pid > 0);
+    T.eq(typeof sleeper1.sendSignal, 'undefined');
+    const pid1 = sleeper1.pid;
+    /* Signal 0 probes liveness without killing */
+    Os.Unix.kill(pid1, 0);
+    Os.Unix.kill(pid1, 'SIGTERM');
     T.eq(await sleeper1.wait(), 128 + 15);
-    T.eq(sleeper1.pid, null);
-    /* Signaling an already-exited child is a safe no-op */
-    sleeper1.sendSignal(15);
+    T.eq(sleeper1.pid, pid1);
 
     const sleeper2 = Subprocess.spawn(['sleep', '30']);
-    T.eq(typeof sleeper2.pid, 'string');
-    T.ok(Number(sleeper2.pid) > 0);
+    T.eq(typeof sleeper2.pid, 'number');
+    T.ok(sleeper2.pid > 0);
+    const pid2 = sleeper2.pid;
     sleeper2.forceExit(); // SIGKILL
     T.eq(await sleeper2.wait(), 128 + 9);
-    T.eq(sleeper2.pid, null);
+    T.eq(sleeper2.pid, pid2);
+
+    /* maxBuffer enforcement on Subprocess.exec (including strict maxBuffer: 0) */
+    await T.rejects(() => Subprocess.exec(['sh', '-c', 'head -c 4096 /dev/zero'], {
+      encoding: 'binary',
+      maxBuffer: 1024,
+    }), /maxBuffer/i);
+    await T.rejects(() => Subprocess.exec(['sh', '-c', 'printf x'], {
+      maxBuffer: 0,
+    }), /maxBuffer/i);
+    const zeroOk = await Subprocess.exec(['true'], { maxBuffer: 0 });
+    T.eq(zeroOk.status, 0);
+    T.eq(zeroOk.stdout, '');
   });
 
   T.test('Subprocess.exec options: cwd, env, clearEnv, and stdin (string & binary)', async () => {
@@ -231,8 +249,9 @@
 
     const p2 = Subprocess.spawn(['sleep', '10']);
     try {
-      T.throws(() => p2.sendSignal(999999));
-      T.throws(() => p2.sendSignal(0));
+      T.throws(() => Os.Unix.kill(p2.pid, 999999));
+      T.throws(() => Os.Unix.kill(p2.pid, -1));
+      T.throws(() => Os.Unix.kill(p2.pid, 'SIGNOPE'));
     } finally {
       p2.forceExit();
       await p2.wait({ timeout: 2000 });

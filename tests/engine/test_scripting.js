@@ -112,9 +112,10 @@ import { Cli } from '../../js/cli.js';
   });
 
   T.test('sleep(ms) non-blocking async Promise & argument validation', async () => {
-    T.throws(() => sleep(-1));
-    T.throws(() => sleep(NaN));
-    T.throws(() => sleep(Infinity));
+    /* Async functions reject invalid arguments as Promises rather than sync throws */
+    T.ok((await T.rejects(() => sleep(-1))) instanceof RangeError);
+    T.ok((await T.rejects(() => sleep(NaN))) instanceof RangeError);
+    T.ok((await T.rejects(() => sleep(Infinity))) instanceof RangeError);
 
     const t0 = System.getMonotonicTime();
     await Promise.all([sleep(15), sleep(15)]);
@@ -276,10 +277,66 @@ import { Cli } from '../../js/cli.js';
     T.eq(Base64.encode(dv), 'YQBi');
     T.eq(Crypto.hash('sha256', dv), Crypto.hash('sha256', 'a\0b'));
 
-    /* P1-13: clearImmediate returns boolean */
+    /* clearImmediate returns undefined (Node.js standard) */
     const immId = setImmediate(() => {});
-    T.eq(clearImmediate(immId), true);
-    T.eq(clearImmediate(immId), false);
+    T.eq(clearImmediate(immId), undefined);
+    T.eq(clearImmediate(immId), undefined);
+
+    /* P0-2: Adversarial byteLength getter detaching buffer via transfer() must not be invoked / UAF */
+    const victimAb = new ArrayBuffer(16);
+    const victimTa = new Uint8Array(victimAb, 0, 0);
+    let getterCalled = false;
+    Object.defineProperty(victimTa, 'byteLength', {
+      get() {
+        getterCalled = true;
+        victimAb.transfer();
+        return 16;
+      },
+    });
+    T.eq(Crypto.getRandomValues(victimTa), victimTa);
+    T.eq(getterCalled, false);
+    T.eq(victimAb.byteLength, 16);
+
+    /* P0-3: TextEncoder.encodeInto on shrunk ResizableArrayBuffer must not overflow */
+    if (typeof ArrayBuffer.prototype.resize === 'function') {
+      const rab = new ArrayBuffer(64, { maxByteLength: 128 });
+      const u8 = new Uint8Array(rab);
+      rab.resize(4);
+      const r = new TextEncoder().encodeInto('ABCDEFGHIJ', u8);
+      T.eq(r.read, 4);
+      T.eq(r.written, 4);
+      T.bufEq(new Uint8Array(rab), [0x41, 0x42, 0x43, 0x44]);
+    }
+
+    /* Process.env Proxy (Node.js ergonomics backed by thread-safe per-VM env_overrides) */
+    T.eq(typeof Process.env, 'object');
+    T.eq(Process.env.GQJS_ENV_PROXY_TEST, undefined);
+    T.eq('GQJS_ENV_PROXY_TEST' in Process.env, false);
+    Process.env.GQJS_ENV_PROXY_TEST = 12345;
+    T.eq(Process.env.GQJS_ENV_PROXY_TEST, '12345');
+    T.eq(Process.getenv('GQJS_ENV_PROXY_TEST'), '12345');
+    T.eq('GQJS_ENV_PROXY_TEST' in Process.env, true);
+    T.ok(Object.keys(Process.env).includes('GQJS_ENV_PROXY_TEST'));
+    T.eq(({ ...Process.env }).GQJS_ENV_PROXY_TEST, '12345');
+    delete Process.env.GQJS_ENV_PROXY_TEST;
+    T.eq(Process.env.GQJS_ENV_PROXY_TEST, undefined);
+    T.eq('GQJS_ENV_PROXY_TEST' in Process.env, false);
+    T.eq(Process.env['PATH\0ignored'], undefined);
+    T.eq('PATH\0ignored' in Process.env, false);
+    Object.defineProperty(Process.env, 'GQJS_ENV_DEF_TEST', {
+      value: 99, writable: true, enumerable: true, configurable: true,
+    });
+    T.eq(Process.env.GQJS_ENV_DEF_TEST, '99');
+    delete Process.env.GQJS_ENV_DEF_TEST;
+    T.ok(T.throws(() => Object.defineProperty(Process.env, 'GQJS_ENV_RO', {
+      value: '1', configurable: false,
+    })) instanceof TypeError);
+    T.ok(T.throws(() => Object.preventExtensions(Process.env)) instanceof TypeError);
+
+    /* TextDecoder fatal+stream resets bom_seen after error */
+    const decBom = new TextDecoder('utf-8', { fatal: true });
+    T.throws(() => decBom.decode(new Uint8Array([0xff]), { stream: true }));
+    T.eq(decBom.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])), 'A');
   });
 
   T.test('Disk relative ES Module import, extension resolution, singleton cache & import.meta', async () => {
@@ -297,7 +354,7 @@ import { Cli } from '../../js/cli.js';
       File.writeAllText(counterFile,
         '#!/usr/bin/env gqjs\n' +
         'globalThis.__esmCounterEvalCount = (globalThis.__esmCounterEvalCount || 0) + 1;\n' +
-        'export const meta = { url: import.meta.url, dirname: import.meta.dirname };\n' +
+        'export const meta = { url: import.meta.url, dirname: import.meta.dirname, filename: import.meta.filename };\n' +
         'export function mul(a, b) { return a * b; }\n'
       );
       File.writeAllText(utilIndex,
@@ -315,6 +372,9 @@ import { Cli } from '../../js/cli.js';
       globalThis.__esmCounterEvalCount = 0;
       const mod = await import(entryFile);
       T.eq(mod.answer, 42);
+      T.eq(mod.counterInfo.filename, counterFile);
+      const viaFileUrl = await import('file://' + counterFile);
+      T.eq(viaFileUrl.mul(3, 4), 12);
       T.eq(globalThis.__esmCounterEvalCount, 1, 'ESM module must evaluate only once across ./counter and ./counter.js');
       T.eq(mod.entryMeta.dirname, tmp);
       T.eq(mod.entryMeta.url, 'file://' + entryFile);

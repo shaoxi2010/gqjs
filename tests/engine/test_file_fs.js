@@ -129,15 +129,15 @@
     T.eq(rf.readLine(), 'line2\r\n');
     T.eq(rf.readLine(), longLine + '\n');
     T.eq(rf.readLine(), 'lastline');
-    T.eq(rf.readLine(), '');
+    T.eq(rf.readLine(), null);
 
     T.eq(rf.seek(0, File.SEEK_SET), 0);
     T.eq(rf.readText(5), 'line1');
     T.eq(rf.tell(), 5);
-    T.eq(rf.seek(2, File.SEEK_CUR), 0);
+    T.eq(rf.seek(2, File.SEEK_CUR), 7);
     T.eq(rf.tell(), 7);
     T.bufEq(rf.readBytes(5), [0x6c, 0x69, 0x6e, 0x65, 0x32]);
-    T.eq(rf.seek(-8, File.SEEK_END), 0);
+    T.eq(rf.seek(-8, File.SEEK_END), expectedTotal - 8);
     T.eq(rf.readText(), 'lastline');
     T.eq(rf.readBytes().byteLength, 0);
     rf.close();
@@ -316,12 +316,40 @@
     T.ok(events.some(e => e.path === target));
   });
 
-  T.test('File hardening regressions (NUL readLine, past-EOF readBytes, 0-byte & RO mmap)', () => {
+  T.test('File hardening regressions (NUL readLine, past-EOF readBytes, mmap.transfer, symlink writeAll, mkdtemp)', () => {
     const nulPath = Path.join(workDir, 'leading_nul.bin');
     File.writeAllBytes(nulPath, new Uint8Array([0x00, 0x41, 0x0a]).buffer);
     const nf = new File(nulPath, 'rb');
-    T.eq(nf.readLine(), '');
+    T.eq(nf.readLine(), '\x00A\n');
+    T.eq(nf.readLine(), null);
     nf.close();
+
+    /* Opening a directory with new File() is rejected */
+    T.throws(() => new File(workDir, 'rb'));
+
+    /* Default File.writeAllText writes in-place preserving symlinks; { atomic: true } replaces atomically */
+    const symTarget = Path.join(workDir, 'sym_target.txt');
+    const symLink = Path.join(workDir, 'sym_link.txt');
+    File.writeAllText(symTarget, 'orig');
+    Fs.symlink(symTarget, symLink);
+    File.writeAllText(symLink, 'updated-in-place');
+    T.eq(Fs.isSymlink(symLink), true);
+    T.eq(File.readAllText(symTarget), 'updated-in-place');
+    File.writeAllText(symLink, 'atomic-replaced', { atomic: true });
+    T.eq(Fs.isSymlink(symLink), false);
+    T.eq(File.readAllText(symLink), 'atomic-replaced');
+
+    /* Fs.mkdtemp supports path with '/' and prefix without XXXXXX */
+    const subTmp = Fs.mkdtemp(Path.join(workDir, 'subtmp-'));
+    T.eq(Fs.isDir(subTmp), true);
+    T.ok(subTmp.startsWith(Path.join(workDir, 'subtmp-')));
+    Fs.rmdir(subTmp);
+
+    /* Fs.stat exposes millisecond timestamps */
+    const stInfo = Fs.stat(symTarget);
+    T.ok(typeof stInfo.mtimeMs === 'number' && stInfo.mtimeMs > 0);
+    T.ok(typeof stInfo.atimeMs === 'number' && stInfo.atimeMs > 0);
+    T.ok(typeof stInfo.ctimeMs === 'number' && stInfo.ctimeMs > 0);
 
     const sf = new File(nulPath, 'rb');
     sf.seek(1024, File.SEEK_SET);
@@ -342,6 +370,21 @@
       view[0] = 0x5a;
       T.eq(view[0], 0x5a);
       T.eq(File.readAllText(roPath), 'ABCD');
+
+      /* P0-4: ArrayBuffer.prototype.transfer rejects mmap AB safely and copies g_malloc external ABs */
+      if (typeof roBuf.transfer === 'function') {
+        T.ok(T.throws(() => roBuf.transfer(8), /mmap|transfer/i) instanceof TypeError);
+        T.ok(T.throws(() => roBuf.transferToFixedLength(2), /mmap|transfer/i) instanceof TypeError);
+        T.eq(roBuf.byteLength, 4);
+
+        const extBuf = File.readAllBytes(roPath);
+        const grown = extBuf.transfer(8);
+        T.eq(extBuf.byteLength, 0);
+        T.eq(grown.byteLength, 8);
+        T.bufEq(new Uint8Array(grown), [0x41, 0x42, 0x43, 0x44, 0, 0, 0, 0]);
+        const shrunk = grown.transferToFixedLength(2);
+        T.bufEq(new Uint8Array(shrunk), [0x41, 0x42]);
+      }
     } finally {
       Fs.chmod(roPath, 0o644);
     }

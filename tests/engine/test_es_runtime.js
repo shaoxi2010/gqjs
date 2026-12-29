@@ -118,10 +118,10 @@
     let immCancelled = false;
     clearImmediate(setImmediate(() => { immCancelled = true; }));
 
-    /* Clearing unknown or omitted ID is a safe no-op */
-    T.eq(clearTimeout(), false);
-    T.eq(clearTimeout(999999), false);
-    T.eq(clearInterval(999999), false);
+    /* Clearing unknown or omitted ID is a safe no-op returning undefined (Node.js/WHATWG) */
+    T.eq(clearTimeout(), undefined);
+    T.eq(clearTimeout(999999), undefined);
+    T.eq(clearInterval(999999), undefined);
 
     const got = await new Promise(resolve => {
       setTimeout((x, y) => resolve(x + y), 10, 17, 25);
@@ -143,9 +143,50 @@
     T.eq(immCancelled, false);
   });
 
-  T.test('Core hardening regressions (console Symbol & ArrayBuffer formatting)', () => {
+  T.test('Core hardening regressions (console formatting, runtime isolation, AbortSignal, timer ordering)', async () => {
     console.debug(Symbol('sym-log-ok'));
     console.debug(new ArrayBuffer(8));
+    console.debug('fmt %s=%d %i %f %%', 'k', 42, Symbol('sym-i'), Symbol('sym-f'));
+    console.debug('fmt sym-d=%d', Symbol('sym-d'));
+
+    /* Internal runtime modules must not be importable or shadowable by user scripts
+     * (including via file:// URI canonicalization bypass) */
+    await T.rejects(() => import('/gumqjs/runtime/core.js'));
+    await T.rejects(() => import('file:///gumqjs/runtime/abort.js'));
+    await T.rejects(() => import('file:///tmp/../gumqjs/runtime/core.js'));
+    await T.rejects(() => Script.load('/gumqjs/runtime/evil.js', 'export const x = 1;'));
+
+    /* AbortSignal addEventListener { signal } auto-unbind and { handleEvent } */
+    const ac = new AbortController();
+    const unbind = new AbortController();
+    let hits = 0;
+    const listenerObj = { handleEvent() { hits += 10; } };
+    ac.signal.addEventListener('abort', () => { hits += 1; }, { signal: unbind.signal });
+    ac.signal.addEventListener('abort', listenerObj);
+    unbind.abort();
+    ac.abort('stop');
+    T.eq(hits, 10);
+
+    /* setTimeout(0) fires before delayed timer; setInterval(fn, 0) clamps >= 1ms */
+    const order = [];
+    await new Promise(resolve => {
+      setTimeout(() => order.push('d15'), 15);
+      setTimeout(() => order.push('d0'), 0);
+      setTimeout(() => resolve(), 30);
+    });
+    T.deepEq(order, ['d0', 'd15']);
+
+    let ivTicks = 0;
+    await new Promise(resolve => {
+      const iv = setInterval(() => {
+        ivTicks++;
+        if (ivTicks >= 3) {
+          clearInterval(iv);
+          resolve();
+        }
+      }, 0);
+    });
+    T.eq(ivTicks, 3);
   });
 
   await T.run('test_es_runtime');

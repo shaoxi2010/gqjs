@@ -28,8 +28,9 @@
     T.eq(server.input, server.input);
     T.eq(server.output, server.output);
 
-    T.eq(await client.setNoDelay(true), true);
-    T.eq(await client.setNoDelay(false), true);
+    /* setNoDelay is sync & chainable (like setKeepAlive/setTimeout) */
+    T.eq(client.setNoDelay(true), client);
+    T.eq(client.setNoDelay(false), client);
 
     /* Partial read() & write() (GUM_QUICK_READ_SOME / WRITE_SOME) */
     const greeting = new Uint8Array([0x48, 0x45, 0x4c, 0x4c, 0x4f]);
@@ -72,11 +73,27 @@
     T.eq(mw, 8);
     T.bufEq(mr, [11, 22, 33, 44, 55, 66, 77, 88]);
 
-    /* Zero-length read/readAll/write/writeAll edge cases (regression: must not hang or CRITICAL) */
-    T.eq((await client.input.read(0)).byteLength, 0);
-    T.eq((await client.input.readAll(0)).byteLength, 0);
+    /* Zero-length read/readAll reject RangeError (distinguished from EOF); 0-byte write is a no-op */
+    T.ok((await T.rejects(() => client.input.read(0))) instanceof RangeError);
+    T.ok((await T.rejects(() => client.input.readAll(0))) instanceof RangeError);
     T.eq(await client.output.write([]), 0);
     T.eq(await client.output.writeAll([]), 0);
+
+    /* Concurrent unawaited writeAll calls serialize via per-stream FIFO queue (no G_IO_ERROR_PENDING) */
+    const [cw1, cw2, cr] = await Promise.all([
+      client.output.writeAll([1, 2, 3]),
+      client.output.writeAll([4, 5, 6]),
+      server.input.readAll(6),
+    ]);
+    T.eq(cw1, 3);
+    T.eq(cw2, 3);
+    T.bufEq(cr, [1, 2, 3, 4, 5, 6]);
+
+    /* TCP half-close: client.output.close() sends SHUT_WR FIN while client.input stays readable */
+    await client.output.close();
+    T.eq((await server.input.read(16)).byteLength, 0);
+    await server.output.writeAll([0xca, 0xfe]);
+    T.bufEq(await client.input.readAll(2), [0xca, 0xfe]);
 
     await client.close();
     await server.close();
@@ -706,13 +723,30 @@
     T.eq(await cli.output.writeAll(new Uint8Array([3, 4]), null), 2);
     T.bufEq(await peer.input.readAll(2, null), [3, 4]);
     T.eq(await cli.output.writeAll(new Uint8Array(0)), 0);
-    T.eq((await peer.input.readAll(0)).byteLength, 0);
+    T.ok((await T.rejects(() => peer.input.readAll(0))) instanceof RangeError);
+
+    /* Socket.connect SSRF host:port override & port 0 rejection; 'localhost' listen */
+    await T.rejects(() => Socket.connect({ family: 'ipv4', host: '127.0.0.1:22', port: srv.port }));
+    await T.rejects(() => Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: 0 }));
+    const lhSrv = await Socket.listen({ family: 'ipv4', host: 'localhost', port: 0 });
+    T.ok(lhSrv.port > 0);
+    await lhSrv.close();
 
     const dgA = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
     const dgB = await Socket.bind({ family: 'ipv4', host: '127.0.0.1', port: 0 });
     const rxNullP = dgB.receive(32, null);
     await dgA.send('hi', '127.0.0.1', dgB.port);
-    T.eq(new TextDecoder().decode((await rxNullP).data), 'hi');
+    const rxMsg = await rxNullP;
+    T.eq(new TextDecoder().decode(rxMsg.data), 'hi');
+    T.eq(rxMsg.truncated, false);
+
+    /* Datagram send(data, target) accepts receive().address directly ({ ip, port }) + MSG_TRUNC + receive(0) */
+    const echoP = dgA.receive(4);
+    await dgB.send('0123456789ABCDEF', rxMsg.address);
+    const truncMsg = await echoP;
+    T.eq(new TextDecoder().decode(truncMsg.data), '0123');
+    T.eq(truncMsg.truncated, true);
+    T.ok((await T.rejects(() => dgA.receive(0))) instanceof RangeError);
 
     /* Embedded NUL in family string is rejected */
     await T.rejects(() => Socket.listen({ family: 'ipv4\0junk', host: '127.0.0.1', port: 0 }));

@@ -200,7 +200,16 @@
       const s = 'a'.repeat(8 + lane) + '\x00' + 'b'.repeat(8 - lane);
       T.throws(() => Xml.escape(s), /NUL/i);
     }
-    T.ok(Xml.escape('\x01\x7f'.repeat(8)).length > 0);
+    /* XML 1.0 rejects illegal C0 control chars (< 0x20 except \t, \n, \r) and U+FFFE/U+FFFF */
+    T.throws(() => Xml.escape('\x01'), /control/i);
+    T.throws(() => Xml.escape('\x1f'), /control/i);
+    T.throws(() => Xml.escape('\uFFFE'), /XML 1\.0|noncharacter|illegal/i);
+    T.throws(() => Xml.escape('\uFFFF'), /XML 1\.0|noncharacter|illegal/i);
+    T.ok(Xml.escape('\t\n\r\x7f'.repeat(4)).length > 0);
+    /* CDATA preserved when treatCdataAsText: false */
+    const cdataDoc = Xml.parse('<r><![CDATA[<raw>&]]></r>', { treatCdataAsText: false });
+    T.eq(cdataDoc.children.length, 1);
+    T.eq(cdataDoc.children[0].cdata, '<raw>&');
 
     const tree = {
       name: 'config',

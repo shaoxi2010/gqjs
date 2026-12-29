@@ -274,9 +274,8 @@ int main(void) {
     g_bytes_unref(bytecode);
 
     /* 4. Invoke JS async entry directly from C and drive the host GMainLoop */
-    GVariant *ignored = gum_quick_vm_call_va(vm, "applyNightPolicy", &err, "(i)", 30);
-    g_assert_no_error(err);
-    g_clear_pointer(&ignored, g_variant_unref);
+    gum_quick_vm_call_async(vm, "applyNightPolicy",
+        g_variant_new("(i)", 30), NULL, NULL, NULL);
 
     g_main_loop_run(app.loop);
 
