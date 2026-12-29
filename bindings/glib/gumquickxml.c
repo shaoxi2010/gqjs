@@ -9,13 +9,16 @@
 
 #include "gumquickmacros.h"
 
+#include <errno.h>
+#include <glib/gstdio.h>
 #include <math.h>
 #include <string.h>
 
 #define GUM_XML_DEFAULT_MAX_DEPTH  256U
-#define GUM_XML_MAX_DEPTH_LIMIT    4096U
+#define GUM_XML_MAX_DEPTH_LIMIT    512U
 #define GUM_XML_MAX_INDENT_LEN     32U
 #define GUM_XML_MAX_CHILDREN       (1024U * 1024U)
+#define GUM_XML_MAX_FILE_BYTES     (32U * 1024U * 1024U)
 #define GUM_XML_SNAPSHOT_PREALLOC  64U
 #define GUM_XML_DECLARATION        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 
@@ -599,6 +602,15 @@ gum_xml_tree_start_element (GMarkupParseContext * pctx,
   {
     GumXmlFrame * parent =
         &g_array_index (st->stack, GumXmlFrame, st->stack->len - 1);
+    if (parent->child_count >= GUM_XML_MAX_CHILDREN)
+    {
+      g_set_error (error, G_MARKUP_ERROR, G_MARKUP_ERROR_PARSE,
+          "maximum XML children per element (%u) exceeded",
+          GUM_XML_MAX_CHILDREN);
+      JS_FreeValue (ctx, elem);
+      JS_FreeValue (ctx, children);
+      return;
+    }
     if (JS_DefinePropertyValueUint32 (ctx, parent->children,
         parent->child_count++, JS_DupValue (ctx, elem), JS_PROP_C_W_E) < 0)
     {
@@ -674,6 +686,69 @@ gum_xml_tree_text (GMarkupParseContext * pctx,
   g_string_append_len (st->pending_text, text, text_len);
 }
 
+static void
+gum_xml_tree_passthrough (GMarkupParseContext * pctx,
+                          const gchar * passthrough_text,
+                          gsize text_len,
+                          gpointer user_data,
+                          GError ** error)
+{
+  GumXmlTreeState * st = user_data;
+  JSContext * ctx = st->ctx;
+
+  (void) pctx;
+
+  /* When treatCdataAsText is false, preserve CDATA sections instead of dropping them. */
+  if (!st->opts.treat_cdata_as_text && st->stack->len > 0 &&
+      text_len >= 12 &&
+      memcmp (passthrough_text, "<![CDATA[", 9) == 0 &&
+      memcmp (passthrough_text + text_len - 3, "]]>", 3) == 0)
+  {
+    GumXmlFrame * parent;
+    JSValue node, val;
+
+    if (!gum_xml_tree_flush_text (st, error))
+      return;
+
+    parent = &g_array_index (st->stack, GumXmlFrame, st->stack->len - 1);
+    if (parent->child_count >= GUM_XML_MAX_CHILDREN)
+    {
+      g_set_error (error, G_MARKUP_ERROR, G_MARKUP_ERROR_PARSE,
+          "maximum XML children per element (%u) exceeded",
+          GUM_XML_MAX_CHILDREN);
+      return;
+    }
+
+    node = JS_NewObject (ctx);
+    if (JS_IsException (node))
+    {
+      st->has_js_error = TRUE;
+      g_set_error_literal (error, G_MARKUP_ERROR,
+          G_MARKUP_ERROR_INVALID_CONTENT, "JS allocation failed");
+      return;
+    }
+
+    val = JS_NewStringLen (ctx, passthrough_text + 9, text_len - 12);
+    if (JS_IsException (val) ||
+        JS_DefinePropertyValueStr (ctx, node, "cdata", val,
+            JS_PROP_C_W_E) < 0)
+    {
+      JS_FreeValue (ctx, node);
+      st->has_js_error = TRUE;
+      g_set_error_literal (error, G_MARKUP_ERROR,
+          G_MARKUP_ERROR_INVALID_CONTENT, "JS allocation failed");
+      return;
+    }
+    if (JS_DefinePropertyValueUint32 (ctx, parent->children,
+        parent->child_count++, node, JS_PROP_C_W_E) < 0)
+    {
+      st->has_js_error = TRUE;
+      g_set_error_literal (error, G_MARKUP_ERROR,
+          G_MARKUP_ERROR_INVALID_CONTENT, "JS allocation failed");
+    }
+  }
+}
+
 static JSValue
 gum_xml_parse_buffer (JSContext * ctx,
                       const gchar * data,
@@ -685,7 +760,7 @@ gum_xml_parse_buffer (JSContext * ctx,
     .start_element = gum_xml_tree_start_element,
     .end_element = gum_xml_tree_end_element,
     .text = gum_xml_tree_text,
-    .passthrough = NULL,
+    .passthrough = gum_xml_tree_passthrough,
     .error = NULL,
   };
   GumXmlTreeState st = { 0 };
@@ -694,6 +769,8 @@ gum_xml_parse_buffer (JSContext * ctx,
   gboolean ok;
   JSValue result;
 
+  if (len > (gsize) G_MAXSSIZE)
+    return _gum_quick_throw_literal (ctx, "XML input exceeds maximum size");
   if (memchr (data, '\0', len) != NULL)
     return _gum_quick_throw_literal (ctx, "XML input must not contain NUL bytes");
 
@@ -761,6 +838,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_parse_file)
   const gchar * path;
   JSValue opt_val = JS_UNDEFINED;
   GumXmlParseOptions opts;
+  GStatBuf st_buf;
   gchar * contents = NULL;
   gsize len = 0;
   GError * error = NULL;
@@ -772,8 +850,24 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_parse_file)
   if (!gum_xml_parse_options (ctx, opt_val, &opts))
     return JS_EXCEPTION;
 
+  if (g_stat (path, &st_buf) == 0 && S_ISREG (st_buf.st_mode) &&
+      (guint64) st_buf.st_size > GUM_XML_MAX_FILE_BYTES)
+  {
+    return _gum_quick_throw (ctx,
+        "XML file exceeds maximum supported size (%u bytes)",
+        GUM_XML_MAX_FILE_BYTES);
+  }
+
   if (!g_file_get_contents (path, &contents, &len, &error))
     return _gum_quick_throw_error (ctx, &error);
+
+  if (len > GUM_XML_MAX_FILE_BYTES)
+  {
+    g_free (contents);
+    return _gum_quick_throw (ctx,
+        "XML file exceeds maximum supported size (%u bytes)",
+        GUM_XML_MAX_FILE_BYTES);
+  }
 
   result = gum_xml_parse_buffer (ctx, contents, len, &opts);
   g_free (contents);
@@ -1011,6 +1105,11 @@ gum_xml_stream_passthrough (GMarkupParseContext * pctx,
 
   (void) pctx;
 
+  /* Do not flush pending_text when no passthrough handler is installed so
+   * comments do not fragment surrounding character data. */
+  if (JS_IsUndefined (st->on_passthrough))
+    return;
+
   if (!gum_xml_stream_flush_text (st, error))
     return;
 
@@ -1091,6 +1190,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_parse_stream)
   text = JS_ToCStringLen (ctx, &len, args->elements[0]);
   if (text == NULL)
     goto cleanup_exception;
+
+  if (len > (gsize) G_MAXSSIZE)
+  {
+    _gum_quick_throw_literal (ctx, "XML input exceeds maximum size");
+    goto cleanup_exception;
+  }
 
   if (memchr (text, '\0', len) != NULL)
   {
@@ -1217,6 +1322,10 @@ gum_xml_has_illegal_control_chars (const gchar * s,
   {
     guchar c = (guchar) s[i];
     if (c < 0x20 && c != '\t' && c != '\n' && c != '\r')
+      return TRUE;
+    /* XML 1.0 forbids U+FFFE (EF BF BE) and U+FFFF (EF BF BF). */
+    if (c == 0xEF && i + 2 < len && (guchar) s[i + 1] == 0xBF &&
+        ((guchar) s[i + 2] == 0xBE || (guchar) s[i + 2] == 0xBF))
       return TRUE;
   }
   return FALSE;
@@ -1566,12 +1675,25 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_escape)
   if (text == NULL)
     return JS_EXCEPTION;
 
+  if (len > (gsize) G_MAXSSIZE)
+  {
+    JS_FreeCString (ctx, text);
+    return _gum_quick_throw_literal (ctx, "XML text exceeds maximum size");
+  }
+
   if (!_gum_quick_utf8_validate ((const guint8 *) text, len,
       GUM_UTF8_VALIDATE_NO_NUL, NULL))
   {
     JS_FreeCString (ctx, text);
     return _gum_quick_throw_literal (ctx,
         "XML text must be valid UTF-8 without NUL bytes");
+  }
+
+  if (gum_xml_has_illegal_control_chars (text, len))
+  {
+    JS_FreeCString (ctx, text);
+    return _gum_quick_throw_literal (ctx,
+        "XML 1.0 text must not contain illegal control characters");
   }
 
   escaped = g_markup_escape_text (text, (gssize) len);

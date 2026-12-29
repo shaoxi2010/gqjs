@@ -320,19 +320,12 @@ is_utf8_label (const gchar * label)
 GUMJS_DEFINE_CONSTRUCTOR (gumjs_text_encoder_construct)
 {
   GumQuickGlib * parent = gumjs_get_parent_module (core);
-  JSValue proto, obj;
 
   if (JS_IsUndefined (new_target))
     return JS_ThrowTypeError (ctx, "TextEncoder constructor requires 'new'");
 
-  proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
-  if (JS_IsException (proto))
-    return JS_EXCEPTION;
-
-  obj = JS_NewObjectProtoClass (ctx, proto, parent->text_encoder_class);
-  JS_FreeValue (ctx, proto);
-  return obj;
+  return _gum_quick_create_instance (ctx, new_target,
+      parent->text_encoder_class, core);
 }
 
 GUMJS_DEFINE_GETTER (gumjs_text_encoder_get_encoding)
@@ -348,7 +341,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode)
   GumQuickGlib * parent = gumjs_get_parent_module (core);
   const char * str;
   size_t len = 0;
-  guint8 * buf;
+  guint8 * owned = NULL;
+  const guint8 * utf8;
   JSValue u8;
 
   if (JS_GetClassID (this_val) != parent->text_encoder_class)
@@ -361,39 +355,17 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode)
   if (str == NULL)
     return JS_EXCEPTION;
 
-  if (_gum_quick_utf8_validate ((const guint8 *) str, len,
-      GUM_UTF8_VALIDATE_DEFAULT, NULL))
-  {
-    u8 = JS_NewUint8ArrayCopy (ctx, (const uint8_t *) str, len);
-    JS_FreeCString (ctx, str);
-    return u8;
-  }
-
-  /* Slow path: replace CESU-8 lone surrogates (ED [A0..BF] [80..BF]) with U+FFFD. */
-  buf = g_try_malloc (len > 0 ? len : 1);
-  if (buf == NULL)
+  utf8 = _gum_quick_utf8_replace_surrogates ((const guint8 *) str, len, &owned);
+  if (utf8 == NULL)
   {
     JS_FreeCString (ctx, str);
     return _gum_quick_throw_literal (ctx, "out of memory");
   }
-  memcpy (buf, str, len);
-  JS_FreeCString (ctx, str);
-
-  for (gsize i = 0; i + 2 < len; i++)
-  {
-    if (buf[i] == 0xED && (buf[i + 1] & 0xE0) == 0xA0 &&
-        (buf[i + 2] & 0xC0) == 0x80)
-    {
-      buf[i] = 0xEF;
-      buf[i + 1] = 0xBF;
-      buf[i + 2] = 0xBD;
-      i += 2;
-    }
-  }
 
   /* Copy into Uint8Array directly to avoid JS_NewUint8Array two-stage free_func ambiguity. */
-  u8 = JS_NewUint8ArrayCopy (ctx, buf, len);
-  g_free (buf);
+  u8 = JS_NewUint8ArrayCopy (ctx, utf8, len);
+  g_free (owned);
+  JS_FreeCString (ctx, str);
   return u8;
 }
 
@@ -401,39 +373,44 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode_into)
 {
   GumQuickGlib * parent = gumjs_get_parent_module (core);
   const char * src_str;
-  size_t src_len = 0, dst_len = 0;
+  size_t src_len = 0;
+  GumQuickBufferSpan span = { NULL, 0, JS_UNDEFINED };
   const guint8 * src;
   uint8_t * dst;
+  size_t dst_len;
   gsize si = 0, read = 0, written = 0;
   JSValue res;
 
   if (JS_GetClassID (this_val) != parent->text_encoder_class)
     return JS_ThrowTypeError (ctx, "expected a TextEncoder instance");
 
-  if (args->count < 2 ||
-      JS_GetTypedArrayType (args->elements[1]) != JS_TYPED_ARRAY_UINT8)
+  if (args->count < 2)
+    return JS_ThrowTypeError (ctx, "encodeInto requires 2 arguments");
+
+  /* WebIDL left-to-right conversion: coerce arg0 (incl. undefined -> "undefined")
+   * BEFORE validating & reading arg1 (guards against toString detach/resize). */
+  src_str = JS_ToCStringLen (ctx, &src_len, args->elements[0]);
+  if (src_str == NULL)
+    return JS_EXCEPTION;
+
+  if (JS_GetTypedArrayType (args->elements[1]) != JS_TYPED_ARRAY_UINT8)
+  {
+    JS_FreeCString (ctx, src_str);
     return JS_ThrowTypeError (ctx, "destination must be a Uint8Array");
-
-  /* Convert source before touching destination pointer (guards against toString detach). */
-  if (JS_IsUndefined (args->elements[0]))
-  {
-    src_str = NULL;
-    src_len = 0;
-  }
-  else
-  {
-    src_str = JS_ToCStringLen (ctx, &src_len, args->elements[0]);
-    if (src_str == NULL)
-      return JS_EXCEPTION;
   }
 
-  dst = JS_GetUint8Array (ctx, &dst_len, args->elements[1]);
-  if (dst == NULL && JS_HasException (ctx))
+  /* P0-3: use safe _gum_quick_buffer_span_get (live RAB length) instead of
+   * JS_GetUint8Array (stale ta->length on shrunk ResizableArrayBuffer). */
+  if (!_gum_quick_buffer_span_get (ctx, args->elements[1], core, &span))
   {
-    if (src_str != NULL)
-      JS_FreeCString (ctx, src_str);
+    JS_FreeCString (ctx, src_str);
+    if (!JS_HasException (ctx))
+      JS_ThrowTypeError (ctx, "destination Uint8Array buffer is detached");
     return JS_EXCEPTION;
   }
+
+  dst = span.data;
+  dst_len = span.size;
 
   src = (const guint8 *) src_str;
   while (si < src_len && written < dst_len)
@@ -503,16 +480,20 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode_into)
     }
   }
 
-  if (src_str != NULL)
-    JS_FreeCString (ctx, src_str);
+  _gum_quick_buffer_span_release (ctx, &span);
+  JS_FreeCString (ctx, src_str);
 
   res = JS_NewObject (ctx);
   if (JS_IsException (res))
     return JS_EXCEPTION;
-  JS_DefinePropertyValueStr (ctx, res, "read", JS_NewInt64 (ctx, (int64_t) read),
-      JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr (ctx, res, "written",
-      JS_NewInt64 (ctx, (int64_t) written), JS_PROP_C_W_E);
+  if (JS_DefinePropertyValueStr (ctx, res, "read",
+          JS_NewInt64 (ctx, (int64_t) read), JS_PROP_C_W_E) < 0 ||
+      JS_DefinePropertyValueStr (ctx, res, "written",
+          JS_NewInt64 (ctx, (int64_t) written), JS_PROP_C_W_E) < 0)
+  {
+    JS_FreeValue (ctx, res);
+    return JS_EXCEPTION;
+  }
   return res;
 }
 
@@ -523,7 +504,7 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_text_decoder_construct)
   GumQuickGlib * parent = gumjs_get_parent_module (core);
   gboolean fatal = FALSE;
   gboolean ignore_bom = FALSE;
-  JSValue proto, obj;
+  JSValue obj;
   GumTextDecoder * dec;
 
   if (JS_IsUndefined (new_target))
@@ -569,13 +550,8 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_text_decoder_construct)
     JS_FreeValue (ctx, v);
   }
 
-  proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
-  if (JS_IsException (proto))
-    return JS_EXCEPTION;
-
-  obj = JS_NewObjectProtoClass (ctx, proto, parent->text_decoder_class);
-  JS_FreeValue (ctx, proto);
+  obj = _gum_quick_create_instance (ctx, new_target,
+      parent->text_decoder_class, core);
   if (JS_IsException (obj))
     return JS_EXCEPTION;
 
@@ -757,16 +733,21 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
   }
 
   res = utf8_decode_bytes (ctx, data, len, dec->fatal);
-  if (stream && tail > 0)
+  if (stream)
   {
     if (!JS_IsException (res))
     {
-      memcpy (dec->pending, data + len, tail);
-      dec->pending_len = tail;
+      if (tail > 0)
+      {
+        memcpy (dec->pending, data + len, tail);
+        dec->pending_len = tail;
+      }
     }
     else
     {
+      /* WHATWG: on fatal decode error, reset stream state including BOM flag. */
       dec->pending_len = 0;
+      dec->bom_seen = FALSE;
     }
   }
   g_free (heap_buf);
@@ -777,11 +758,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
 /* ── Base64 ──────────────────────────────────────────────────────────────── */
 
 static gboolean
-gum_base64_validate_strict (const gchar * text)
+gum_base64_validate_strict (const gchar * text,
+                            gsize * out_missing_pad)
 {
   gsize chars = 0;
   gsize pad = 0;
 
+  *out_missing_pad = 0;
   for (const guchar * p = (const guchar *) text; *p != '\0'; p++)
   {
     guchar c = *p;
@@ -805,7 +788,11 @@ gum_base64_validate_strict (const gchar * text)
 
   if (pad > 0)
     return (chars % 4) == 0;
-  return (chars % 4) != 1;
+  if ((chars % 4) == 1)
+    return FALSE;
+  if ((chars % 4) != 0)
+    *out_missing_pad = 4 - (chars % 4);
+  return TRUE;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_base64_encode)
@@ -833,20 +820,28 @@ GUMJS_DEFINE_FUNCTION (gumjs_base64_encode)
 GUMJS_DEFINE_FUNCTION (gumjs_base64_decode)
 {
   const gchar * text;
+  gsize missing_pad = 0;
   gsize out_len = 0;
   guchar * decoded;
-  JSValue ab;
 
   if (!_gum_quick_args_parse (args, "s", &text))
     return JS_EXCEPTION;
 
-  if (!gum_base64_validate_strict (text))
+  if (!gum_base64_validate_strict (text, &missing_pad))
     return _gum_quick_throw_literal (ctx, "invalid Base64 input");
 
-  decoded = g_base64_decode (text, &out_len);
-  ab = JS_NewArrayBuffer (ctx, decoded, out_len,
-      _gum_quick_array_buffer_free, decoded, FALSE);
-  if (JS_IsException (ab))
-    g_free (decoded);
-  return ab;
+  /* g_base64_decode drops unpadded trailing 2/3-char groups; append '=' padding. */
+  if (missing_pad > 0)
+  {
+    gchar * padded = g_strconcat (text, (missing_pad == 1) ? "=" : "==", NULL);
+    decoded = g_base64_decode (padded, &out_len);
+    g_free (padded);
+  }
+  else
+  {
+    decoded = g_base64_decode (text, &out_len);
+  }
+
+  return _gum_quick_array_buffer_new_external (ctx, core, decoded, out_len,
+      _gum_quick_array_buffer_free, decoded, TRUE);
 }

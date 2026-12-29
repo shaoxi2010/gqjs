@@ -49,9 +49,15 @@ _gum_quick_define_namespace (JSContext * ctx,
                              int count)
 {
   JSValue obj = JS_NewObject (ctx);
+  if (JS_IsException (obj))
+    return JS_EXCEPTION;
   JS_SetPropertyFunctionList (ctx, obj, entries, count);
-  JS_DefinePropertyValueStr (ctx, ns, name, JS_DupValue (ctx, obj),
-      JS_PROP_C_W_E);
+  if (JS_DefinePropertyValueStr (ctx, ns, name, JS_DupValue (ctx, obj),
+      JS_PROP_C_W_E) < 0)
+  {
+    JS_FreeValue (ctx, obj);
+    return JS_EXCEPTION;
+  }
   return obj;
 }
 

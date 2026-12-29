@@ -18,6 +18,7 @@ struct _GumQuickChecksum
   GumQuickCore * core;
 
   JSClassID checksum_class;
+  JSClassID hmac_class;
 };
 
 G_GNUC_INTERNAL void _gum_quick_checksum_init (GumQuickChecksum * self,

@@ -12,6 +12,7 @@
 #include <string.h>
 
 #define GUM_KEY_FILE_MAX_INT_LIST (1024U * 1024U)
+#define GUM_KEY_FILE_MAX_SAFE_INT ((gint64) 9007199254740991LL)
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_key_file_construct)
 GUMJS_DECLARE_FINALIZER (gumjs_key_file_finalize)
@@ -138,16 +139,8 @@ gum_key_file_get (JSContext * ctx,
 
 GUMJS_DEFINE_CONSTRUCTOR (gumjs_key_file_construct)
 {
-  JSValue proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
-  JSValue wrapper;
-
-  if (JS_IsException (proto))
-    return JS_EXCEPTION;
-
-  wrapper = JS_NewObjectProtoClass (ctx, proto,
-      gumjs_get_glib_module (core)->key_file_class);
-  JS_FreeValue (ctx, proto);
+  JSValue wrapper = _gum_quick_create_instance (ctx, new_target,
+      gumjs_get_glib_module (core)->key_file_class, core);
   if (JS_IsException (wrapper))
     return JS_EXCEPTION;
 
@@ -387,6 +380,9 @@ gum_key_file_validate_key (JSContext * ctx,
     goto invalid;
   if (*p == '[')
   {
+    /* GLib rejects trailing whitespace right before '[locale]'. */
+    if (p[-1] == ' ' || p[-1] == '\t')
+      goto invalid;
     p++;
     if (*p == '\0' || *p == ']')
       goto invalid;
@@ -485,6 +481,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_integer)
   val = g_key_file_get_int64 (self, group, key, &error);
   if (error != NULL)
     return gum_key_file_handle_error (ctx, &error, def_val);
+  if (val < -GUM_KEY_FILE_MAX_SAFE_INT || val > GUM_KEY_FILE_MAX_SAFE_INT)
+    return JS_NewBigInt64 (ctx, val);
   return JS_NewInt64 (ctx, val);
 }
 
@@ -550,14 +548,26 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_string_list)
   return res;
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_integer_list)
+typedef enum
+{
+  GUM_KF_LIST_INT,
+  GUM_KF_LIST_DOUBLE,
+  GUM_KF_LIST_BOOL,
+} GumKeyFileListKind;
+
+static JSValue
+gum_key_file_get_typed_list (JSContext * ctx,
+                             JSValueConst this_val,
+                             GumQuickArgs * args,
+                             GumQuickCore * core,
+                             GumKeyFileListKind kind)
 {
   GKeyFile * self;
   const gchar * group, * key;
   JSValue def_val = JS_UNINITIALIZED;
   gsize len = 0;
   GError * error = NULL;
-  gint * list;
+  gpointer raw = NULL;
   JSValue arr;
 
   if (!gum_key_file_get (ctx, this_val, core, &self))
@@ -565,27 +575,62 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_integer_list)
   if (!_gum_quick_args_parse (args, "ss|v", &group, &key, &def_val))
     return JS_EXCEPTION;
 
-  list = g_key_file_get_integer_list (self, group, key, &len, &error);
+  switch (kind)
+  {
+    case GUM_KF_LIST_INT:
+      raw = g_key_file_get_integer_list (self, group, key, &len, &error);
+      break;
+    case GUM_KF_LIST_DOUBLE:
+      raw = g_key_file_get_double_list (self, group, key, &len, &error);
+      break;
+    case GUM_KF_LIST_BOOL:
+      raw = g_key_file_get_boolean_list (self, group, key, &len, &error);
+      break;
+  }
+
   if (error != NULL)
     return gum_key_file_handle_error (ctx, &error, def_val);
+
   arr = JS_NewArray (ctx);
   if (JS_IsException (arr))
   {
-    g_free (list);
+    g_free (raw);
     return JS_EXCEPTION;
   }
+
   for (gsize i = 0; i < len; i++)
   {
-    if (JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i,
-        JS_NewInt32 (ctx, list[i]), JS_PROP_C_W_E) < 0)
+    JSValue elem;
+    switch (kind)
     {
-      g_free (list);
+      case GUM_KF_LIST_INT:
+        elem = JS_NewInt32 (ctx, ((gint *) raw)[i]);
+        break;
+      case GUM_KF_LIST_DOUBLE:
+        elem = JS_NewFloat64 (ctx, ((gdouble *) raw)[i]);
+        break;
+      case GUM_KF_LIST_BOOL:
+      default:
+        elem = JS_NewBool (ctx, ((gboolean *) raw)[i]);
+        break;
+    }
+    if (JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i, elem,
+        JS_PROP_C_W_E) < 0)
+    {
+      g_free (raw);
       JS_FreeValue (ctx, arr);
       return JS_EXCEPTION;
     }
   }
-  g_free (list);
+
+  g_free (raw);
   return arr;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_integer_list)
+{
+  return gum_key_file_get_typed_list (ctx, this_val, args, core,
+      GUM_KF_LIST_INT);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_value)
@@ -635,78 +680,14 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_locale_string)
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_double_list)
 {
-  GKeyFile * self;
-  const gchar * group, * key;
-  JSValue def_val = JS_UNINITIALIZED;
-  gsize len = 0;
-  GError * error = NULL;
-  gdouble * list;
-  JSValue arr;
-
-  if (!gum_key_file_get (ctx, this_val, core, &self))
-    return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "ss|v", &group, &key, &def_val))
-    return JS_EXCEPTION;
-
-  list = g_key_file_get_double_list (self, group, key, &len, &error);
-  if (error != NULL)
-    return gum_key_file_handle_error (ctx, &error, def_val);
-  arr = JS_NewArray (ctx);
-  if (JS_IsException (arr))
-  {
-    g_free (list);
-    return JS_EXCEPTION;
-  }
-  for (gsize i = 0; i < len; i++)
-  {
-    if (JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i,
-        JS_NewFloat64 (ctx, list[i]), JS_PROP_C_W_E) < 0)
-    {
-      g_free (list);
-      JS_FreeValue (ctx, arr);
-      return JS_EXCEPTION;
-    }
-  }
-  g_free (list);
-  return arr;
+  return gum_key_file_get_typed_list (ctx, this_val, args, core,
+      GUM_KF_LIST_DOUBLE);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_boolean_list)
 {
-  GKeyFile * self;
-  const gchar * group, * key;
-  JSValue def_val = JS_UNINITIALIZED;
-  gsize len = 0;
-  GError * error = NULL;
-  gboolean * list;
-  JSValue arr;
-
-  if (!gum_key_file_get (ctx, this_val, core, &self))
-    return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "ss|v", &group, &key, &def_val))
-    return JS_EXCEPTION;
-
-  list = g_key_file_get_boolean_list (self, group, key, &len, &error);
-  if (error != NULL)
-    return gum_key_file_handle_error (ctx, &error, def_val);
-  arr = JS_NewArray (ctx);
-  if (JS_IsException (arr))
-  {
-    g_free (list);
-    return JS_EXCEPTION;
-  }
-  for (gsize i = 0; i < len; i++)
-  {
-    if (JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i,
-        JS_NewBool (ctx, list[i]), JS_PROP_C_W_E) < 0)
-    {
-      g_free (list);
-      JS_FreeValue (ctx, arr);
-      return JS_EXCEPTION;
-    }
-  }
-  g_free (list);
-  return arr;
+  return gum_key_file_get_typed_list (ctx, this_val, args, core,
+      GUM_KF_LIST_BOOL);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_remove_comment)
@@ -770,6 +751,20 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_comment)
   return res;
 }
 
+static gboolean
+gum_key_file_validate_utf8_text (JSContext * ctx,
+                                 const gchar * text,
+                                 const gchar * what)
+{
+  if (!_gum_quick_utf8_validate ((const guint8 *) text, strlen (text),
+      GUM_UTF8_VALIDATE_NO_NUL, NULL))
+  {
+    _gum_quick_throw (ctx, "invalid UTF-8 in KeyFile %s", what);
+    return FALSE;
+  }
+  return TRUE;
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_string)
 {
   GKeyFile * self;
@@ -779,7 +774,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_string)
   if (!_gum_quick_args_parse (args, "sss", &group, &key, &val))
     return JS_EXCEPTION;
   if (!gum_key_file_validate_group (ctx, group) ||
-      !gum_key_file_validate_key (ctx, key))
+      !gum_key_file_validate_key (ctx, key) ||
+      !gum_key_file_validate_utf8_text (ctx, val, "string"))
     return JS_EXCEPTION;
   g_key_file_set_string (self, group, key, val);
   return JS_DupValue (ctx, this_val);
@@ -885,24 +881,32 @@ gum_key_file_prepare_set_list (JSContext * ctx,
   return TRUE;
 }
 
-GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_integer_list)
+static JSValue
+gum_key_file_set_typed_list (JSContext * ctx,
+                             JSValueConst this_val,
+                             GumQuickArgs * args,
+                             GumQuickCore * core,
+                             GumKeyFileListKind kind)
 {
   GKeyFile * self;
   const gchar * group, * key;
   JSValue arr_val;
   guint len = 0;
-  gint * list;
+  gsize elem_size;
+  gpointer list;
 
   if (!gum_key_file_prepare_set_list (ctx, this_val, args, core, &self,
       &group, &key, &arr_val, &len))
     return JS_EXCEPTION;
 
-  list = g_new0 (gint, len > 0 ? len : 1);
+  elem_size = (kind == GUM_KF_LIST_INT) ? sizeof (gint)
+      : (kind == GUM_KF_LIST_DOUBLE) ? sizeof (gdouble) : sizeof (gboolean);
+  list = g_malloc0 ((len > 0 ? len : 1) * elem_size);
+
   for (guint i = 0; i < len; i++)
   {
     JSValue item = JS_GetPropertyUint32 (ctx, arr_val, i);
-    gint v = 0;
-    gboolean ok;
+    gboolean ok = FALSE;
 
     if (JS_IsException (item))
     {
@@ -910,19 +914,47 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_integer_list)
       return JS_EXCEPTION;
     }
 
-    ok = _gum_quick_int_get (ctx, item, &v);
+    switch (kind)
+    {
+      case GUM_KF_LIST_INT:
+        ok = _gum_quick_int_get (ctx, item, &((gint *) list)[i]);
+        break;
+      case GUM_KF_LIST_DOUBLE:
+        ok = _gum_quick_float64_get (ctx, item, &((gdouble *) list)[i]);
+        break;
+      case GUM_KF_LIST_BOOL:
+        ok = _gum_quick_boolean_get (ctx, item, &((gboolean *) list)[i]);
+        break;
+    }
     JS_FreeValue (ctx, item);
     if (!ok)
     {
       g_free (list);
       return JS_EXCEPTION;
     }
-    list[i] = v;
   }
 
-  g_key_file_set_integer_list (self, group, key, list, len);
+  switch (kind)
+  {
+    case GUM_KF_LIST_INT:
+      g_key_file_set_integer_list (self, group, key, list, len);
+      break;
+    case GUM_KF_LIST_DOUBLE:
+      g_key_file_set_double_list (self, group, key, list, len);
+      break;
+    case GUM_KF_LIST_BOOL:
+      g_key_file_set_boolean_list (self, group, key, list, len);
+      break;
+  }
+
   g_free (list);
   return JS_DupValue (ctx, this_val);
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_integer_list)
+{
+  return gum_key_file_set_typed_list (ctx, this_val, args, core,
+      GUM_KF_LIST_INT);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_value)
@@ -934,8 +966,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_value)
   if (!_gum_quick_args_parse (args, "sss", &group, &key, &val))
     return JS_EXCEPTION;
   if (!gum_key_file_validate_group (ctx, group) ||
-      !gum_key_file_validate_key (ctx, key))
+      !gum_key_file_validate_key (ctx, key) ||
+      !gum_key_file_validate_utf8_text (ctx, val, "value"))
     return JS_EXCEPTION;
+  /* Prevent INI group/key injection via raw unescaped newlines. */
+  if (strpbrk (val, "\r\n") != NULL)
+    return _gum_quick_throw_literal (ctx,
+        "KeyFile raw value must not contain CR or LF characters");
   g_key_file_set_value (self, group, key, val);
   return JS_DupValue (ctx, this_val);
 }
@@ -950,7 +987,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_locale_string)
     return JS_EXCEPTION;
   if (!gum_key_file_validate_group (ctx, group) ||
       !gum_key_file_validate_key (ctx, key) ||
-      !gum_key_file_validate_locale (ctx, locale))
+      !gum_key_file_validate_locale (ctx, locale) ||
+      !gum_key_file_validate_utf8_text (ctx, val, "locale string"))
     return JS_EXCEPTION;
   if (strchr (key, '[') != NULL)
     return _gum_quick_throw (ctx,
@@ -961,82 +999,14 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_locale_string)
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_double_list)
 {
-  GKeyFile * self;
-  const gchar * group, * key;
-  JSValue arr_val;
-  guint len = 0;
-  gdouble * list;
-
-  if (!gum_key_file_prepare_set_list (ctx, this_val, args, core, &self,
-      &group, &key, &arr_val, &len))
-    return JS_EXCEPTION;
-
-  list = g_new0 (gdouble, len > 0 ? len : 1);
-  for (guint i = 0; i < len; i++)
-  {
-    JSValue item = JS_GetPropertyUint32 (ctx, arr_val, i);
-    gdouble v = 0.0;
-    gboolean ok;
-
-    if (JS_IsException (item))
-    {
-      g_free (list);
-      return JS_EXCEPTION;
-    }
-
-    ok = _gum_quick_float64_get (ctx, item, &v);
-    JS_FreeValue (ctx, item);
-    if (!ok)
-    {
-      g_free (list);
-      return JS_EXCEPTION;
-    }
-    list[i] = v;
-  }
-
-  g_key_file_set_double_list (self, group, key, list, len);
-  g_free (list);
-  return JS_DupValue (ctx, this_val);
+  return gum_key_file_set_typed_list (ctx, this_val, args, core,
+      GUM_KF_LIST_DOUBLE);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_boolean_list)
 {
-  GKeyFile * self;
-  const gchar * group, * key;
-  JSValue arr_val;
-  guint len = 0;
-  gboolean * list;
-
-  if (!gum_key_file_prepare_set_list (ctx, this_val, args, core, &self,
-      &group, &key, &arr_val, &len))
-    return JS_EXCEPTION;
-
-  list = g_new0 (gboolean, len > 0 ? len : 1);
-  for (guint i = 0; i < len; i++)
-  {
-    JSValue item = JS_GetPropertyUint32 (ctx, arr_val, i);
-    gboolean v = FALSE;
-    gboolean ok;
-
-    if (JS_IsException (item))
-    {
-      g_free (list);
-      return JS_EXCEPTION;
-    }
-
-    ok = _gum_quick_boolean_get (ctx, item, &v);
-    JS_FreeValue (ctx, item);
-    if (!ok)
-    {
-      g_free (list);
-      return JS_EXCEPTION;
-    }
-    list[i] = v;
-  }
-
-  g_key_file_set_boolean_list (self, group, key, list, len);
-  g_free (list);
-  return JS_DupValue (ctx, this_val);
+  return gum_key_file_set_typed_list (ctx, this_val, args, core,
+      GUM_KF_LIST_BOOL);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_comment)
@@ -1047,10 +1017,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_comment)
 
   if (!gum_key_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
-  if (!_gum_quick_args_parse (args, "s?s?s?", &group, &key, &comment))
+  if (!_gum_quick_args_parse (args, "s?s?s", &group, &key, &comment))
     return JS_EXCEPTION;
   if (group == NULL && key != NULL)
     return _gum_quick_throw_literal (ctx, "key requires a group name");
+  if (!gum_key_file_validate_utf8_text (ctx, comment, "comment"))
+    return JS_EXCEPTION;
 
   if (!g_key_file_set_comment (self, group, key, comment, &error))
     return _gum_quick_throw_error (ctx, &error);

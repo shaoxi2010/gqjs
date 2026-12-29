@@ -8,6 +8,7 @@
 #include "gumquickglib.h"
 
 #include "gumquickmacros.h"
+#include "gumquickvm-priv.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -111,7 +112,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_chdir)
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_name)
 {
-  const gchar * name = g_get_prgname ();
+  const gchar * name = (core->process_name != NULL)
+      ? core->process_name
+      : g_get_prgname ();
   return (name != NULL) ? JS_NewString (ctx, name) : JS_NULL;
 }
 
@@ -120,17 +123,26 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_set_name)
   const gchar * name;
   if (!_gum_quick_args_parse (args, "s", &name))
     return JS_EXCEPTION;
-  g_set_prgname (name);
+  /* P0-6: Store per-VM process name rather than mutating unsynchronized
+   * process-global g_prgname (multi-thread UAF safe and cross-platform). */
+  g_free (core->process_name);
+  core->process_name = g_strdup (name);
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_getenv)
 {
-  const gchar * name, * val;
+  const gchar * name;
+  gchar * val;
+  JSValue res;
   if (!_gum_quick_args_parse (args, "s", &name))
     return JS_EXCEPTION;
-  val = g_getenv (name);
-  return (val != NULL) ? JS_NewString (ctx, val) : JS_NULL;
+  val = _gum_quick_vm_getenv (core->vm, name);
+  if (val == NULL)
+    return JS_NULL;
+  res = JS_NewString (ctx, val);
+  g_free (val);
+  return res;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_setenv)
@@ -141,7 +153,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_setenv)
     return JS_EXCEPTION;
   if (name[0] == '\0' || strchr (name, '=') != NULL)
     return _gum_quick_throw_literal (ctx, "invalid environment variable name");
-  return JS_NewBool (ctx, g_setenv (name, val, overwrite));
+  return JS_NewBool (ctx, _gum_quick_vm_setenv (core->vm, name, val, overwrite));
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_unsetenv)
@@ -151,13 +163,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_unsetenv)
     return JS_EXCEPTION;
   if (name[0] == '\0' || strchr (name, '=') != NULL)
     return _gum_quick_throw_literal (ctx, "invalid environment variable name");
-  g_unsetenv (name);
+  _gum_quick_vm_unsetenv (core->vm, name);
   return JS_UNDEFINED;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_listenv)
 {
-  gchar ** env = g_listenv ();
+  gchar ** env = _gum_quick_vm_listenv (core->vm);
   JSValue arr = _gum_quick_strv_to_js_array (ctx,
       (const gchar * const *) env, -1);
   g_strfreev (env);
