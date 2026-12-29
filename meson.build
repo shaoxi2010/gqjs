@@ -210,6 +210,8 @@ bindings_os_sources = files(
 
 bindings_dbus_sources = files(
   'bindings/dbus/gumquickdbus.c',
+  'bindings/dbus/gumquickdbus-client.c',
+  'bindings/dbus/gumquickdbus-export.c',
 )
 
 bindings_storage_sources = []
