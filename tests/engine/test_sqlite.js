@@ -196,6 +196,17 @@
     }
     gc();
     T.eq(liveStmt.step()[0], 99);
+    liveStmt = null;
+    gc();
+
+    /* Unclosed parent + multiple statements left alive until VM teardown must
+     * finalize strictly child-before-parent with zero crashes or leaks. */
+    globalThis.__leakedDb = SqliteDatabase.open(':memory:');
+    globalThis.__leakedDb.exec('CREATE TABLE t3 (v INT); INSERT INTO t3 VALUES (7);');
+    globalThis.__leakedStmt1 = globalThis.__leakedDb.prepare('SELECT v FROM t3');
+    globalThis.__leakedStmt2 = globalThis.__leakedDb.prepare('SELECT v + 1 FROM t3');
+    T.eq(globalThis.__leakedStmt1.step()[0], 7);
+    T.eq(globalThis.__leakedStmt2.step()[0], 8);
   });
 
   await T.run('test_sqlite');

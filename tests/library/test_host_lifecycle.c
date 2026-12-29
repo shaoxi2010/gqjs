@@ -2090,6 +2090,877 @@ static void test_hardening_regressions(void) {
     gum_quick_vm_close(rev_vm);
 }
 
+/* ── 16. Public GumQuickResource & unified GumQuickPromise foundation ─────── */
+
+typedef struct {
+    GMutex lock;
+    GCond cond;
+    GPtrArray *events;
+    guint64 js_tid;
+    gint on_cancel_count;
+    gint destroy_count;
+    gint user_data_freed_on_js;
+    gint active_serial_workers;
+    gint max_serial_workers;
+    gboolean job2_entered_worker;
+    gboolean vm_close_work_entered;
+    gboolean vm_close_work_finished_before_destroy;
+    gboolean vm_close_work_done;
+    gboolean vm_close_finish_or_js_ran;
+} FoundationLog;
+
+static void fl_init(FoundationLog *log) {
+    memset(log, 0, sizeof(*log));
+    g_mutex_init(&log->lock);
+    g_cond_init(&log->cond);
+    log->events = g_ptr_array_new_with_free_func(g_free);
+    log->js_tid = test_current_tid();
+}
+
+static void fl_clear(FoundationLog *log) {
+    g_clear_pointer(&log->events, g_ptr_array_unref);
+    g_cond_clear(&log->cond);
+    g_mutex_clear(&log->lock);
+}
+
+static void fl_reset_events(FoundationLog *log) {
+    g_mutex_lock(&log->lock);
+    g_ptr_array_set_size(log->events, 0);
+    g_mutex_unlock(&log->lock);
+}
+
+static void fl_push(FoundationLog *log, const gchar *ev) {
+    g_mutex_lock(&log->lock);
+    g_ptr_array_add(log->events, g_strdup(ev));
+    g_mutex_unlock(&log->lock);
+}
+
+static gchar *fl_join(FoundationLog *log) {
+    GString *s = g_string_new(NULL);
+    g_mutex_lock(&log->lock);
+    for (guint i = 0; i < log->events->len; i++) {
+        if (i > 0)
+            g_string_append_c(s, ',');
+        g_string_append(s, g_ptr_array_index(log->events, i));
+    }
+    g_mutex_unlock(&log->lock);
+    return g_string_free(s, FALSE);
+}
+
+typedef struct {
+    FoundationLog *log;
+    gchar *tag;
+    gboolean closed;
+} TestResHandle;
+
+typedef struct {
+    FoundationLog *log;
+    JSClassID sync_parent_cls;
+    JSClassID sync_child_cls;
+    JSClassID async_parent_cls;
+    JSClassID async_child_cls;
+    JSClassID keepalive_cls;
+    JSClassID serial_cls;
+} FoundationModule;
+
+static gboolean test_res_sync_close(gpointer handle, GError **error) {
+    TestResHandle *h = handle;
+    gchar *ev;
+    (void)error;
+    h->closed = TRUE;
+    ev = g_strdup_printf("%s:close_sync", h->tag);
+    fl_push(h->log, ev);
+    g_free(ev);
+    return TRUE;
+}
+
+static void test_res_destroy(gpointer handle) {
+    TestResHandle *h = handle;
+    gchar *ev = g_strdup_printf("%s:destroy", h->tag);
+    fl_push(h->log, ev);
+    g_free(ev);
+    g_atomic_int_inc(&h->log->destroy_count);
+    if (g_strcmp0(h->tag, "drain-res") == 0)
+        h->log->vm_close_work_finished_before_destroy = h->log->vm_close_work_done;
+    g_free(h->tag);
+    g_free(h);
+}
+
+static const GumQuickResourceOps k_test_sync_ops = {
+    .close_sync = test_res_sync_close,
+    .destroy = test_res_destroy,
+};
+
+static gboolean test_async_close_complete(gpointer ud) {
+    GumQuickResource *res = ud;
+    TestResHandle *h = gum_quick_resource_get_handle(res);
+    gchar *ev = g_strdup_printf("%s:close_async_done", h->tag);
+    fl_push(h->log, ev);
+    g_free(ev);
+    /* Call twice to verify atomic CAS idempotency. */
+    gum_quick_resource_finish_close(res, NULL);
+    gum_quick_resource_finish_close(res, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void test_res_async_close(GumQuickResource *res, gpointer handle) {
+    TestResHandle *h = handle;
+    gchar *ev = g_strdup_printf("%s:close_async_start", h->tag);
+    fl_push(h->log, ev);
+    g_free(ev);
+
+    GSource *src = g_timeout_source_new(10);
+    g_source_set_callback(src, test_async_close_complete,
+                          gum_quick_resource_ref(res),
+                          (GDestroyNotify)gum_quick_resource_unref);
+    g_source_attach(src, g_main_context_get_thread_default());
+    g_source_unref(src);
+}
+
+static const GumQuickResourceOps k_test_async_ops = {
+    .close_async = test_res_async_close,
+    .destroy = test_res_destroy,
+};
+
+static void test_keepalive_on_cancel(gpointer handle) {
+    TestResHandle *h = handle;
+    g_atomic_int_inc(&h->log->on_cancel_count);
+    fl_push(h->log, "keepalive:on_cancel");
+}
+
+static const GumQuickResourceOps k_test_keepalive_ops = {
+    .on_cancel = test_keepalive_on_cancel,
+    .destroy = test_res_destroy,
+};
+
+static const JSClassDef k_test_res_class_def = {
+    .class_name = "TestResource",
+    .finalizer = gum_quick_resource_finalizer,
+};
+
+static JSValue fm_new_sync_parent(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    const gchar *tag = "parent";
+    if (!gum_quick_call_parse_args(call, "|s", &tag))
+        return JS_EXCEPTION;
+    JSValue obj = JS_NewObjectClass(call->ctx, m->sync_parent_cls);
+    TestResHandle *h = g_new0(TestResHandle, 1);
+    h->log = m->log;
+    h->tag = g_strdup(tag);
+    gum_quick_resource_new(call->vm, obj, h, &k_test_sync_ops, NULL,
+                           GUM_QUICK_RESOURCE_FLAG_NONE);
+    return obj;
+}
+
+static JSValue fm_sync_parent_make_child(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *parent_res = NULL;
+    const gchar *tag = "child";
+    if (!gum_quick_call_unwrap_resource(call, m->sync_parent_cls, FALSE,
+                                        &parent_res, NULL))
+        return JS_EXCEPTION;
+    if (!gum_quick_call_parse_args(call, "|s", &tag))
+        return JS_EXCEPTION;
+    JSValue obj = JS_NewObjectClass(call->ctx, m->sync_child_cls);
+    TestResHandle *h = g_new0(TestResHandle, 1);
+    h->log = m->log;
+    h->tag = g_strdup(tag);
+    gum_quick_resource_new(call->vm, obj, h, &k_test_sync_ops, parent_res,
+                           GUM_QUICK_RESOURCE_FLAG_NONE);
+    return obj;
+}
+
+static JSValue fm_sync_parent_close(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    GError *err = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->sync_parent_cls, FALSE, &res, NULL))
+        return JS_EXCEPTION;
+    if (!gum_quick_resource_close_sync(res, &err)) {
+        JSValue ex = gum_quick_call_throw(call, "%s", err->message);
+        g_clear_error(&err);
+        return ex;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue fm_sync_child_ping(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    if (!gum_quick_call_unwrap_resource(call, m->sync_child_cls, TRUE, NULL, NULL))
+        return JS_EXCEPTION;
+    return JS_NewString(call->ctx, "ok");
+}
+
+static JSValue fm_sync_child_is_open(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->sync_child_cls, FALSE, &res, NULL))
+        return JS_EXCEPTION;
+    return JS_NewBool(call->ctx, gum_quick_resource_is_open(res));
+}
+
+static JSValue fm_new_async_parent(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    JSValue obj = JS_NewObjectClass(call->ctx, m->async_parent_cls);
+    TestResHandle *h = g_new0(TestResHandle, 1);
+    h->log = m->log;
+    h->tag = g_strdup("aparent");
+    gum_quick_resource_new(call->vm, obj, h, &k_test_async_ops, NULL,
+                           GUM_QUICK_RESOURCE_FLAG_NONE);
+    return obj;
+}
+
+static JSValue fm_async_parent_make_child(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *parent_res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->async_parent_cls, TRUE,
+                                        &parent_res, NULL))
+        return JS_EXCEPTION;
+    JSValue obj = JS_NewObjectClass(call->ctx, m->async_child_cls);
+    TestResHandle *h = g_new0(TestResHandle, 1);
+    h->log = m->log;
+    h->tag = g_strdup("achild");
+    gum_quick_resource_new(call->vm, obj, h, &k_test_async_ops, parent_res,
+                           GUM_QUICK_RESOURCE_FLAG_NONE);
+    return obj;
+}
+
+static JSValue fm_async_parent_close(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->async_parent_cls, FALSE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+    return gum_quick_call_close_resource_async(call, res, JS_TRUE);
+}
+
+static JSValue fm_async_child_close(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->async_child_cls, FALSE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+    return gum_quick_call_close_resource_async(call, res, JS_TRUE);
+}
+
+static gboolean fm_timer_resolve(gpointer ud) {
+    GumQuickPromise *p = ud;
+    gum_quick_promise_resolve(p, g_variant_new_string("timer-done"));
+    return G_SOURCE_REMOVE;
+}
+
+static void fm_ud_destroy_check_js(gpointer ud) {
+    FoundationLog *log = ud;
+    g_assert_cmpuint(test_current_tid(), ==, log->js_tid);
+    g_atomic_int_inc(&log->user_data_freed_on_js);
+}
+
+static JSValue fm_async_child_wait(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    guint delay_ms = 500;
+    JSValueConst opts = JS_UNDEFINED;
+    if (!gum_quick_call_unwrap_resource(call, m->async_child_cls, TRUE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+    if (!gum_quick_call_parse_args(call, "|uv", &delay_ms, &opts))
+        return gum_quick_call_reject_exception(call);
+
+    GumQuickPromise *p = NULL;
+    JSValue js_p = gum_quick_call_new_promise_full(call, res, opts,
+                                                   GUM_QUICK_PROMISE_FLAG_NONE, &p);
+    if (p == NULL)
+        return js_p;
+    gum_quick_promise_set_user_data(p, m->log, fm_ud_destroy_check_js);
+
+    GSource *src = g_timeout_source_new(delay_ms);
+    g_source_set_callback(src, fm_timer_resolve, p,
+                          (GDestroyNotify)gum_quick_promise_unref);
+    gum_quick_promise_attach_source(p, src);
+    g_source_unref(src);
+    return js_p;
+}
+
+static JSValue fm_async_child_abandon(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->async_child_cls, TRUE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+
+    GumQuickPromise *p = NULL;
+    JSValue js_p = gum_quick_call_new_promise_full(call, res, JS_UNDEFINED,
+                                                   GUM_QUICK_PROMISE_FLAG_NONE, &p);
+    if (p == NULL)
+        return js_p;
+    gum_quick_promise_unref(p);
+    return js_p;
+}
+
+static JSValue fm_new_keepalive(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    JSValue obj = JS_NewObjectClass(call->ctx, m->keepalive_cls);
+    TestResHandle *h = g_new0(TestResHandle, 1);
+    h->log = m->log;
+    h->tag = g_strdup("keepalive");
+    gum_quick_resource_new(call->vm, obj, h, &k_test_keepalive_ops, NULL,
+                           GUM_QUICK_RESOURCE_FLAG_KEEP_ALIVE);
+    return obj;
+}
+
+static JSValue fm_keepalive_close(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->keepalive_cls, FALSE, &res, NULL))
+        return JS_EXCEPTION;
+    gum_quick_resource_close_sync(res, NULL);
+    return JS_UNDEFINED;
+}
+
+static JSValue fm_attach_timer(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    guint delay_ms = 10;
+    JSValueConst opts = JS_UNDEFINED;
+    if (!gum_quick_call_parse_args(call, "u|v", &delay_ms, &opts))
+        return gum_quick_call_reject_exception(call);
+
+    GumQuickPromise *p = NULL;
+    JSValue js_p = gum_quick_call_new_promise_full(call, NULL, opts,
+                                                   GUM_QUICK_PROMISE_FLAG_NONE, &p);
+    if (p == NULL)
+        return js_p;
+    gum_quick_promise_set_user_data(p, m->log, fm_ud_destroy_check_js);
+
+    GSource *src = g_timeout_source_new(delay_ms);
+    g_source_set_callback(src, fm_timer_resolve, p,
+                          (GDestroyNotify)gum_quick_promise_unref);
+    gum_quick_promise_attach_source(p, src);
+    g_source_unref(src);
+    return js_p;
+}
+
+static gpointer fm_reject_gerror_worker(gpointer ud) {
+    GumQuickPromise *p = ud;
+    g_usleep(5000);
+    GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                                      "denied-from-thread");
+    gum_quick_promise_reject(p, err);
+    g_error_free(err);
+    gum_quick_promise_unref(p);
+    return NULL;
+}
+
+static JSValue fm_reject_gerror_from_thread(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    GumQuickPromise *p = NULL;
+    JSValue js_p = gum_quick_call_new_promise(call, &p);
+    if (JS_IsException(js_p))
+        return JS_EXCEPTION;
+    GThread *t = g_thread_new("gerr-worker", fm_reject_gerror_worker, p);
+    g_thread_unref(t);
+    return js_p;
+}
+
+typedef struct {
+    FoundationLog *log;
+    gint id;
+    guint sleep_ms;
+    gboolean ignore_cancel;
+    gboolean serialized;
+    guint64 worker_tid;
+} ThreadTaskData;
+
+static void fm_thread_task_destroy(gpointer ud) {
+    ThreadTaskData *d = ud;
+    g_assert_cmpuint(test_current_tid(), ==, d->log->js_tid);
+    g_atomic_int_inc(&d->log->user_data_freed_on_js);
+    g_free(d);
+}
+
+static gboolean fm_thread_work(gpointer handle, gpointer task_data,
+                               GCancellable *cancellable, GError **error) {
+    ThreadTaskData *d = task_data;
+    (void)handle;
+
+    d->worker_tid = test_current_tid();
+    g_assert_cmpuint(d->worker_tid, !=, d->log->js_tid);
+
+    if (d->serialized) {
+        gint active = g_atomic_int_add(&d->log->active_serial_workers, 1) + 1;
+        if (active > d->log->max_serial_workers)
+            d->log->max_serial_workers = active;
+        g_assert_cmpint(active, ==, 1);
+    }
+
+    if (d->id == 2 && d->serialized)
+        d->log->job2_entered_worker = TRUE;
+
+    if (d->ignore_cancel) {
+        g_mutex_lock(&d->log->lock);
+        d->log->vm_close_work_entered = TRUE;
+        g_cond_broadcast(&d->log->cond);
+        g_mutex_unlock(&d->log->lock);
+    }
+
+    guint elapsed = 0;
+    while (elapsed < d->sleep_ms) {
+        if (!d->ignore_cancel &&
+            g_cancellable_set_error_if_cancelled(cancellable, error)) {
+            if (d->serialized)
+                g_atomic_int_dec_and_test(&d->log->active_serial_workers);
+            return FALSE;
+        }
+        guint step = MIN(5u, d->sleep_ms - elapsed);
+        g_usleep((gulong)step * 1000ul);
+        elapsed += step;
+    }
+
+    gchar *ev = g_strdup_printf("job:%d", d->id);
+    fl_push(d->log, ev);
+    g_free(ev);
+
+    if (d->ignore_cancel)
+        d->log->vm_close_work_done = TRUE;
+
+    if (d->serialized)
+        g_atomic_int_dec_and_test(&d->log->active_serial_workers);
+    return TRUE;
+}
+
+static JSValue fm_thread_finish(JSContext *ctx, gpointer handle,
+                                gpointer task_data, GError **error) {
+    ThreadTaskData *d = task_data;
+    (void)handle;
+    (void)error;
+    g_assert_cmpuint(test_current_tid(), ==, d->log->js_tid);
+    if (d->ignore_cancel)
+        d->log->vm_close_finish_or_js_ran = TRUE;
+    return JS_NewInt32(ctx, d->id * 10);
+}
+
+static JSValue fm_mark_flush_js(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    (void)call;
+    m->log->vm_close_finish_or_js_ran = TRUE;
+    return JS_UNDEFINED;
+}
+
+static JSValue fm_run_concurrent(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    gint id = 0;
+    guint sleep_ms = 10;
+    JSValueConst opts = JS_UNDEFINED;
+    if (!gum_quick_call_parse_args(call, "i|uv", &id, &sleep_ms, &opts))
+        return gum_quick_call_reject_exception(call);
+    ThreadTaskData *d = g_new0(ThreadTaskData, 1);
+    d->log = m->log;
+    d->id = id;
+    d->sleep_ms = sleep_ms;
+    return gum_quick_call_run_in_thread(call, NULL, opts, d,
+                                        fm_thread_task_destroy,
+                                        fm_thread_work, fm_thread_finish);
+}
+
+static JSValue fm_new_serial(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    const gchar *tag = "serial";
+    if (!gum_quick_call_parse_args(call, "|s", &tag))
+        return JS_EXCEPTION;
+    JSValue obj = JS_NewObjectClass(call->ctx, m->serial_cls);
+    TestResHandle *h = g_new0(TestResHandle, 1);
+    h->log = m->log;
+    h->tag = g_strdup(tag);
+    gum_quick_resource_new(call->vm, obj, h, &k_test_sync_ops, NULL,
+                           GUM_QUICK_RESOURCE_FLAG_SERIALIZED);
+    return obj;
+}
+
+static JSValue fm_serial_work(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    gint id = 0;
+    guint sleep_ms = 15;
+    JSValueConst opts = JS_UNDEFINED;
+    gboolean ignore_cancel = FALSE;
+    if (!gum_quick_call_unwrap_resource(call, m->serial_cls, TRUE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+    if (!gum_quick_call_parse_args(call, "i|uvt", &id, &sleep_ms, &opts,
+                                   &ignore_cancel))
+        return gum_quick_call_reject_exception(call);
+    ThreadTaskData *d = g_new0(ThreadTaskData, 1);
+    d->log = m->log;
+    d->id = id;
+    d->sleep_ms = sleep_ms;
+    d->ignore_cancel = ignore_cancel;
+    d->serialized = TRUE;
+    return gum_quick_call_run_in_thread(call, res, opts, d,
+                                        fm_thread_task_destroy,
+                                        fm_thread_work, fm_thread_finish);
+}
+
+static JSValue fm_serial_close(GumQuickCall *call, gpointer ud) {
+    FoundationModule *m = ud;
+    GumQuickResource *res = NULL;
+    if (!gum_quick_call_unwrap_resource(call, m->serial_cls, FALSE, &res, NULL))
+        return gum_quick_call_reject_exception(call);
+    return gum_quick_call_close_resource_async(call, res, JS_TRUE);
+}
+
+static void fm_register_in_scope(GumQuickVm *vm, JSContext *ctx, gpointer ud) {
+    FoundationModule *m = ud;
+    JSValue proto;
+
+    (void)ctx;
+
+    gum_quick_vm_create_class(vm, &k_test_res_class_def, &m->sync_parent_cls, &proto);
+    const GumQuickFuncDef sp_methods[] = {
+        { "makeChild", fm_sync_parent_make_child, 0 },
+        { "close",     fm_sync_parent_close,      0 },
+        { NULL, NULL, 0 }
+    };
+    gum_quick_vm_define_funcs(vm, proto, sp_methods, m, NULL);
+
+    gum_quick_vm_create_class(vm, &k_test_res_class_def, &m->sync_child_cls, &proto);
+    const GumQuickFuncDef sc_methods[] = {
+        { "ping",   fm_sync_child_ping,    0 },
+        { "isOpen", fm_sync_child_is_open, 0 },
+        { NULL, NULL, 0 }
+    };
+    gum_quick_vm_define_funcs(vm, proto, sc_methods, m, NULL);
+
+    gum_quick_vm_create_class(vm, &k_test_res_class_def, &m->async_parent_cls, &proto);
+    const GumQuickFuncDef ap_methods[] = {
+        { "makeChild", fm_async_parent_make_child, 0 },
+        { "close",     fm_async_parent_close,      0 },
+        { NULL, NULL, 0 }
+    };
+    gum_quick_vm_define_funcs(vm, proto, ap_methods, m, NULL);
+
+    gum_quick_vm_create_class(vm, &k_test_res_class_def, &m->async_child_cls, &proto);
+    const GumQuickFuncDef ac_methods[] = {
+        { "wait",    fm_async_child_wait,    0 },
+        { "abandon", fm_async_child_abandon, 0 },
+        { "close",   fm_async_child_close,   0 },
+        { NULL, NULL, 0 }
+    };
+    gum_quick_vm_define_funcs(vm, proto, ac_methods, m, NULL);
+
+    gum_quick_vm_create_class(vm, &k_test_res_class_def, &m->keepalive_cls, &proto);
+    const GumQuickFuncDef ka_methods[] = {
+        { "close", fm_keepalive_close, 0 },
+        { NULL, NULL, 0 }
+    };
+    gum_quick_vm_define_funcs(vm, proto, ka_methods, m, NULL);
+
+    gum_quick_vm_create_class(vm, &k_test_res_class_def, &m->serial_cls, &proto);
+    const GumQuickFuncDef sr_methods[] = {
+        { "work",  fm_serial_work,  1 },
+        { "close", fm_serial_close, 0 },
+        { NULL, NULL, 0 }
+    };
+    gum_quick_vm_define_funcs(vm, proto, sr_methods, m, NULL);
+}
+
+static void fm_register(GumQuickVm *vm, FoundationModule *m) {
+    gpointer scope = gum_quick_vm_enter_scope(vm);
+    g_assert_nonnull(scope);
+    fm_register_in_scope(vm, gum_quick_vm_get_js_context(vm), m);
+    gum_quick_vm_leave_scope(vm, scope);
+
+    const GumQuickFuncDef mod_fns[] = {
+        { "newSyncParent",          fm_new_sync_parent,            0 },
+        { "newAsyncParent",         fm_new_async_parent,           0 },
+        { "newKeepAlive",           fm_new_keepalive,              0 },
+        { "newSerial",              fm_new_serial,                 0 },
+        { "attachTimer",            fm_attach_timer,               1 },
+        { "rejectGErrorFromThread", fm_reject_gerror_from_thread,  0 },
+        { "runConcurrent",          fm_run_concurrent,             1 },
+        { "markFlushJs",            fm_mark_flush_js,              0 },
+        { NULL, NULL, 0 }
+    };
+    gum_quick_vm_register_module(vm, "Fdn", mod_fns, m, NULL);
+}
+
+static void test_resource_lifecycle_and_async_foundation(void) {
+    GError *err = NULL;
+    FoundationLog log;
+    fl_init(&log);
+
+    /* 1. Sync parent-child cascade, out-of-order GC & VM teardown */
+    {
+        FoundationModule mod = { .log = &log };
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        fm_register(vm, &mod);
+
+        /* 1a. Explicit parent.close() cascades child:close_sync -> parent:close_sync */
+        g_assert_true(gum_quick_vm_exec(vm,
+            "const p = Fdn.newSyncParent('p1');\n"
+            "const c = p.makeChild('c1');\n"
+            "if (c.ping() !== 'ok') throw new Error('ping failed');\n"
+            "p.close();\n"
+            "let threw = false;\n"
+            "try { c.ping(); } catch (e) { threw = /closed/i.test(e.message); }\n"
+            "if (!threw) throw new Error('expected closed child');\n"
+            "const c2 = p.makeChild('c2');\n"
+            "if (c2.isOpen()) throw new Error('child of closed parent must be closed');\n",
+            "sync_1a.js", &err));
+        g_assert_no_error(err);
+        gchar *ev = fl_join(&log);
+        g_assert_cmpstr(ev, ==, "c1:close_sync,p1:close_sync");
+        g_free(ev);
+
+        /* 1b. Parent GC'd first while child lives -> strict child-before-parent destroy */
+        fl_reset_events(&log);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.heldChild = null;\n"
+            "{\n"
+            "  const p = Fdn.newSyncParent('p2');\n"
+            "  globalThis.heldChild = p.makeChild('c2');\n"
+            "}\n"
+            "gc();\n"
+            "if (globalThis.heldChild.ping() !== 'ok') throw new Error('child broken');\n",
+            "sync_1b_hold.js", &err));
+        g_assert_no_error(err);
+        ev = fl_join(&log);
+        g_assert_cmpstr(ev, ==, "");
+        g_free(ev);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.heldChild = null;\n"
+            "gc();\n",
+            "sync_1b_drop.js", &err));
+        g_assert_no_error(err);
+        ev = fl_join(&log);
+        g_assert_cmpstr(ev, ==, "c2:close_sync,c2:destroy,p2:close_sync,p2:destroy");
+        g_free(ev);
+
+        /* 1c. Unclosed parent+child alive at VM teardown -> flush keeps OPEN so GC auto-closes */
+        fl_reset_events(&log);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.leakP = Fdn.newSyncParent('p3');\n"
+            "globalThis.leakC = globalThis.leakP.makeChild('c3');\n",
+            "sync_1c.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_close(vm);
+        ev = fl_join(&log);
+        g_assert_true(strstr(ev, "c3:close_sync,c3:destroy,p3:close_sync,p3:destroy") != NULL);
+        g_free(ev);
+    }
+
+    /* 2. Independent async parent-child close (without PARENT_CLOSES_CHILDREN) */
+    {
+        FoundationModule mod = { .log = &log };
+        fl_reset_events(&log);
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        fm_register(vm, &mod);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "(async () => {\n"
+            "  const p = Fdn.newAsyncParent();\n"
+            "  const c = p.makeChild();\n"
+            "  const op = c.wait(500);\n"
+            "  const pc = p.close();\n"
+            "  const cc = c.close();\n"
+            "  let opCancelled = false;\n"
+            "  try { await op; } catch (e) { opCancelled = /cancelled/i.test(e.message); }\n"
+            "  const [pr, cr] = await Promise.all([pc, cc]);\n"
+            "  globalThis.asyncRes = `${opCancelled}:${pr}:${cr}`;\n"
+            "})();\n",
+            "async_tree.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+
+        GVariant *rv = gum_quick_vm_get_global(vm, "asyncRes", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "true:true:true");
+        g_variant_unref(rv);
+
+        gchar *ev = fl_join(&log);
+        g_assert_cmpstr(ev, ==,
+            "achild:close_async_start,achild:close_async_done,"
+            "aparent:close_async_start,aparent:close_async_done,"
+            "achild:destroy,aparent:destroy");
+        g_free(ev);
+        gum_quick_vm_close(vm);
+    }
+
+    /* 3. FLAG_KEEP_ALIVE + on_cancel on explicit close and VM flush */
+    {
+        FoundationModule mod = { .log = &log };
+        fl_reset_events(&log);
+        log.on_cancel_count = 0;
+        log.destroy_count = 0;
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        fm_register(vm, &mod);
+
+        g_assert_false(gum_quick_vm_has_pending_activity(vm));
+        g_assert_true(gum_quick_vm_exec(vm, "globalThis.ka1 = Fdn.newKeepAlive();", "ka1.js", &err));
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_has_pending_activity(vm));
+
+        g_assert_true(gum_quick_vm_exec(vm, "globalThis.ka1.close();", "ka1_close.js", &err));
+        g_assert_no_error(err);
+        g_assert_cmpint(log.on_cancel_count, ==, 1);
+        g_assert_false(gum_quick_vm_has_pending_activity(vm));
+
+        g_assert_true(gum_quick_vm_exec(vm, "globalThis.ka2 = Fdn.newKeepAlive();", "ka2.js", &err));
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_has_pending_activity(vm));
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(log.on_cancel_count, ==, 2);
+        g_assert_cmpint(log.destroy_count, ==, 2);
+    }
+
+    /* 4. attach_source, structured cross-thread GError, abandoned resource promise & flush */
+    {
+        FoundationModule mod = { .log = &log };
+        log.user_data_freed_on_js = 0;
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        fm_register(vm, &mod);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "(async () => {\n"
+            "  const ok = await Fdn.attachTimer(5);\n"
+            "  let instantReason = '';\n"
+            "  try {\n"
+            "    await Fdn.attachTimer(0, { signal: AbortSignal.abort('instant-stop') });\n"
+            "  } catch (e) { instantReason = String(e); }\n"
+            "  let liveAbortReason = '';\n"
+            "  try {\n"
+            "    const ac = new AbortController();\n"
+            "    const tp = Fdn.attachTimer(0, { signal: ac.signal });\n"
+            "    ac.abort('live-stop');\n"
+            "    await tp;\n"
+            "  } catch (e) { liveAbortReason = String(e); }\n"
+            "  let timeoutName = '';\n"
+            "  try {\n"
+            "    await Fdn.attachTimer(500, { timeout: 15 });\n"
+            "  } catch (e) { timeoutName = e.name; }\n"
+            "  let gerrSummary = '';\n"
+            "  try {\n"
+            "    await Fdn.rejectGErrorFromThread();\n"
+            "  } catch (e) { gerrSummary = `${e.code}|${e.domain}|${e.message}`; }\n"
+            "  const ap = Fdn.newAsyncParent();\n"
+            "  const ac = ap.makeChild();\n"
+            "  let abandonedOk = false;\n"
+            "  try { await ac.abandon(); } catch (e) { abandonedOk = /abandoned/i.test(e.message); }\n"
+            "  await ap.close();\n"
+            "  globalThis.p4 = `${ok}|${instantReason}|${liveAbortReason}|${timeoutName}|${gerrSummary}|${abandonedOk}`;\n"
+            "})();\n",
+            "promise_cases.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+
+        GVariant *rv = gum_quick_vm_get_global(vm, "p4", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(rv, NULL), ==,
+            "timer-done|instant-stop|live-stop|TimeoutError|EACCES|g-io-error-quark|denied-from-thread|true");
+        g_variant_unref(rv);
+        g_assert_cmpint(log.user_data_freed_on_js, ==, 3);
+
+        /* VM flush while attach_source timer is pending must cancel cleanly without hanging */
+        g_assert_true(gum_quick_vm_exec(vm, "Fdn.attachTimer(5000).catch(() => {});", "p4_flush.js", &err));
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_has_pending_activity(vm));
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(log.user_data_freed_on_js, ==, 4);
+    }
+
+    /* 5. GTask run_in_thread: concurrent, FLAG_SERIALIZED FIFO + queued cancel + close + VM drain */
+    {
+        FoundationModule mod = { .log = &log };
+        fl_reset_events(&log);
+        log.user_data_freed_on_js = 0;
+        log.active_serial_workers = 0;
+        log.max_serial_workers = 0;
+        log.job2_entered_worker = FALSE;
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        fm_register(vm, &mod);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "(async () => {\n"
+            "  const conc = await Promise.all([Fdn.runConcurrent(10, 5), Fdn.runConcurrent(11, 5)]);\n"
+            "  if (conc[0] !== 100 || conc[1] !== 110) throw new Error('concurrent mismatch');\n"
+            "  const sr = Fdn.newSerial('s1');\n"
+            "  const ac2 = new AbortController();\n"
+            "  const p1 = sr.work(1, 25);\n"
+            "  const p2 = sr.work(2, 10, { signal: ac2.signal });\n"
+            "  const p3 = sr.work(3, 10);\n"
+            "  const p4 = sr.work(4, 10);\n"
+            "  ac2.abort('skip-2');\n"
+            "  let r2 = '';\n"
+            "  try { await p2; } catch (e) { r2 = String(e); }\n"
+            "  const [r1, r3, r4] = await Promise.all([p1, p3, p4]);\n"
+            "  await sr.close();\n"
+            "  globalThis.srRes = `${r1}:${r2}:${r3}:${r4}`;\n"
+            "})();\n",
+            "gtask_serial.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+
+        GVariant *rv = gum_quick_vm_get_global(vm, "srRes", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "10:skip-2:30:40");
+        g_variant_unref(rv);
+        g_assert_false(log.job2_entered_worker);
+        g_assert_cmpint(log.max_serial_workers, ==, 1);
+        g_assert_cmpint(log.user_data_freed_on_js, ==, 6);
+
+        gchar *ev = fl_join(&log);
+        g_assert_true(strstr(ev, "job:1,job:3,job:4,s1:close_sync") != NULL);
+        g_free(ev);
+
+        /* 5c. close() mid-work: queued job rejected immediately, in-flight job drains before close_sync */
+        fl_reset_events(&log);
+        log.job2_entered_worker = FALSE;
+        g_assert_true(gum_quick_vm_exec(vm,
+            "(async () => {\n"
+            "  const sr = Fdn.newSerial('s2');\n"
+            "  const w1 = sr.work(1, 200);\n"
+            "  const w2 = sr.work(2, 200);\n"
+            "  const cp = sr.close();\n"
+            "  let c1 = false, c2 = false;\n"
+            "  try { await w1; } catch (e) { c1 = /cancelled/i.test(e.message); }\n"
+            "  try { await w2; } catch (e) { c2 = /cancelled/i.test(e.message); }\n"
+            "  const cr = await cp;\n"
+            "  globalThis.srClose = `${c1}:${c2}:${cr}`;\n"
+            "})();\n",
+            "gtask_close_mid.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+
+        rv = gum_quick_vm_get_global(vm, "srClose", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "true:true:true");
+        g_variant_unref(rv);
+        g_assert_false(log.job2_entered_worker);
+
+        /* 5d. VM close mid-work: DRAIN_ON_FLUSH waits for in-flight work_fn before destroy()
+         *     and skips both finish_fn and JS .then/.catch callbacks during flush/unload. */
+        log.vm_close_work_entered = FALSE;
+        log.vm_close_work_done = FALSE;
+        log.vm_close_work_finished_before_destroy = FALSE;
+        log.vm_close_finish_or_js_ran = FALSE;
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.drainRes = Fdn.newSerial('drain-res');\n"
+            "globalThis.drainRes.work(99, 30, null, true).then(Fdn.markFlushJs, Fdn.markFlushJs);\n"
+            "globalThis.drainRes.work(100, 30).then(Fdn.markFlushJs, Fdn.markFlushJs);\n",
+            "gtask_vm_drain.js", &err));
+        g_assert_no_error(err);
+        g_mutex_lock(&log.lock);
+        while (!log.vm_close_work_entered)
+            g_cond_wait(&log.cond, &log.lock);
+        g_mutex_unlock(&log.lock);
+        gum_quick_vm_close(vm);
+        g_assert_true(log.vm_close_work_done);
+        g_assert_true(log.vm_close_work_finished_before_destroy);
+        g_assert_false(log.vm_close_finish_or_js_ran);
+    }
+
+    fl_clear(&log);
+}
+
 int main(void) {
     test_explicit_constructors_and_dual_loops();
     test_eval_dofile_bytecode_and_globals();
@@ -2106,6 +2977,7 @@ int main(void) {
     test_custom_four_phase_binding_and_native_class();
     test_host_safe_exit_and_script_args();
     test_hardening_regressions();
-    printf("PASS [test_host_lifecycle] 15/15 unified GumQuickVm embedding, multi-thread, exit & regression suites\n");
+    test_resource_lifecycle_and_async_foundation();
+    printf("PASS [test_host_lifecycle] 16/16 unified GumQuickVm embedding, multi-thread, exit, resource & async foundation suites\n");
     return 0;
 }
