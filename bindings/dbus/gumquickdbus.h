@@ -21,6 +21,7 @@ struct _GumQuickDBus
   JSClassID connection_class;
   JSClassID async_inv_box_class;
 
+  GHashTable * connections;
   GHashTable * exports;
   guint next_export_id;
   GHashTable * subscriptions;

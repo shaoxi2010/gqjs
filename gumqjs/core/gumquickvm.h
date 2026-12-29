@@ -22,6 +22,59 @@ G_DECLARE_FINAL_TYPE (GumQuickVm, gum_quick_vm, GUM, QUICK_VM, GObject)
 typedef struct _GumQuickCall GumQuickCall;
 typedef struct _GumQuickCallback GumQuickCallback;
 typedef struct _GumQuickPromise GumQuickPromise;
+typedef struct _GumQuickResource GumQuickResource;
+typedef struct _GumQuickResourceOps GumQuickResourceOps;
+
+typedef enum
+{
+  GUM_QUICK_RESOURCE_OPEN = 0,
+  GUM_QUICK_RESOURCE_CLOSING,
+  GUM_QUICK_RESOURCE_CLOSED,
+} GumQuickResourceState;
+
+typedef enum
+{
+  GUM_QUICK_RESOURCE_FLAG_NONE                   = 0,
+  /* Parent's close callback internally closes child handles (e.g. GIOStream):
+   * parent drains child pending ops and marks children CLOSED without calling
+   * child close callbacks separately. */
+  GUM_QUICK_RESOURCE_FLAG_PARENT_CLOSES_CHILDREN = 1u << 0,
+  /* Keep the VM event loop alive while this resource is OPEN (released on close/flush). */
+  GUM_QUICK_RESOURCE_FLAG_KEEP_ALIVE             = 1u << 1,
+  /* Serialize gum_quick_call_run_in_thread() work items FIFO on this resource (zero lock). */
+  GUM_QUICK_RESOURCE_FLAG_SERIALIZED             = 1u << 2,
+} GumQuickResourceFlags;
+
+/*
+ * Static lifecycle vtable shared by all instances of a native resource class.
+ * Every hook is optional; @destroy NEVER defaults to g_object_unref.
+ */
+struct _GumQuickResourceOps
+{
+  /* Single-shot interrupt hook invoked on close() or VM flush (JS thread). */
+  void (* on_cancel) (gpointer handle);
+  /* Synchronous close (mutually exclusive with close_async; JS thread). */
+  gboolean (* close_sync) (gpointer handle, GError ** error);
+  /* Asynchronous close; must finish via gum_quick_resource_finish_close(). */
+  void (* close_async) (GumQuickResource * res, gpointer handle);
+  /* Final C handle release when ref_count drops to 0. */
+  GDestroyNotify destroy;
+};
+
+typedef enum
+{
+  GUM_QUICK_PROMISE_FLAG_NONE           = 0,
+  /* Wait for completion callback on VM flush before releasing user_data / unpinning
+   * (forced automatically when bound to a GumQuickResource or run_in_thread). */
+  GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH = 1u << 0,
+} GumQuickPromiseFlags;
+
+/* Background thread-pool work callback (pure C; never touches JSContext). */
+typedef gboolean (* GumQuickAsyncWorkFunc) (gpointer handle,
+    gpointer task_data, GCancellable * cancellable, GError ** error);
+/* JS-thread completion callback converting C @task_data into a JSValue. */
+typedef JSValue (* GumQuickAsyncFinishFunc) (JSContext * ctx,
+    gpointer handle, gpointer task_data, GError ** error);
 
 typedef enum
 {
@@ -356,6 +409,23 @@ GUM_API JSValue gum_quick_call_new_promise (GumQuickCall * call,
 GUM_API JSValue gum_quick_call_new_cancellable_promise (GumQuickCall * call,
     JSValueConst options, GumQuickPromise ** out_promise,
     GCancellable ** out_cancellable);
+/* Unified Promise constructor supporting optional @resource, JS { signal, timeout }
+ * @options (pass JS_UNDEFINED if unused), and @flags. On closed resource, unloading VM,
+ * or invalid/pre-aborted options, sets *out_promise = NULL and returns a rejected Promise. */
+GUM_API JSValue gum_quick_call_new_promise_full (GumQuickCall * call,
+    GumQuickResource * resource, JSValueConst options, guint32 flags,
+    GumQuickPromise ** out_promise);
+/* Converts the pending QuickJS exception on @call->ctx into a rejected Promise
+ * (preserving uncatchable exceptions like Process.exit()). */
+GUM_API JSValue gum_quick_call_reject_exception (GumQuickCall * call);
+
+/* Run blocking C @work_fn on GLib's GTask thread pool (always DRAIN_ON_FLUSH;
+ * honors @resource FLAG_SERIALIZED FIFO queue; @task_data_destroy and @finish_fn
+ * always execute on the VM's js_context thread). */
+GUM_API JSValue gum_quick_call_run_in_thread (GumQuickCall * call,
+    GumQuickResource * resource, JSValueConst options,
+    gpointer task_data, GDestroyNotify task_data_destroy,
+    GumQuickAsyncWorkFunc work_fn, GumQuickAsyncFinishFunc finish_fn);
 
 GUM_API JSValue gum_quick_call_throw (GumQuickCall * call,
     const gchar * format, ...) G_GNUC_PRINTF (2, 3);
@@ -395,10 +465,49 @@ GUM_API void gum_quick_callback_call_async (GumQuickCallback * self,
     GVariant * args, GumQuickAsyncCallReady callback, gpointer user_data,
     GDestroyNotify destroy);
 
+/* ── Managed Lifecycle Resources (shared by bindings/ & native .so) ──────── */
+
+GUM_API GumQuickResource * gum_quick_resource_new (GumQuickVm * vm,
+    JSValue wrapper, gpointer handle, const GumQuickResourceOps * ops,
+    GumQuickResource * parent, guint32 flags);
+GUM_API void gum_quick_resource_finalizer (JSRuntime * rt, JSValue val);
+
+GUM_API GumQuickResource * gum_quick_resource_ref (GumQuickResource * self);
+GUM_API void gum_quick_resource_unref (GumQuickResource * self);
+
+GUM_API gpointer gum_quick_resource_get_handle (const GumQuickResource * self);
+GUM_API gboolean gum_quick_resource_is_open (const GumQuickResource * self);
+GUM_API GCancellable * gum_quick_resource_get_cancellable (
+    GumQuickResource * self);
+
+GUM_API gboolean gum_quick_call_unwrap_resource (GumQuickCall * call,
+    JSClassID class_id, gboolean require_open, GumQuickResource ** out_res,
+    gpointer * out_handle);
+
+GUM_API gboolean gum_quick_resource_close_sync (GumQuickResource * self,
+    GError ** error);
+GUM_API JSValue gum_quick_call_close_resource_async (GumQuickCall * call,
+    GumQuickResource * self, JSValue closed_value);
+GUM_API void gum_quick_resource_finish_close (GumQuickResource * self,
+    const GError * error);
+
 /* ── Thread-Safe Async Host Promises ─────────────────────────────────────── */
 
 GUM_API GumQuickPromise * gum_quick_promise_ref (GumQuickPromise * self);
 GUM_API void gum_quick_promise_unref (GumQuickPromise * self);
+GUM_API GCancellable * gum_quick_promise_get_cancellable (
+    GumQuickPromise * self);
+GUM_API GumQuickResource * gum_quick_promise_get_resource (
+    const GumQuickPromise * self);
+GUM_API void gum_quick_promise_set_user_data (GumQuickPromise * self,
+    gpointer user_data, GDestroyNotify destroy);
+GUM_API gpointer gum_quick_promise_get_user_data (const GumQuickPromise * self);
+/* Attach @source to VM's GMainContext; auto-destroys & rejects on cancel/flush.
+ * Callers should transfer @self's initial ref to @source via
+ * g_source_set_callback (source, cb, self, (GDestroyNotify) gum_quick_promise_unref)
+ * so cancellation/flush paths release @self cleanly without leaking a ref. */
+GUM_API void gum_quick_promise_attach_source (GumQuickPromise * self,
+    GSource * source);
 /* Floating ref on @value is consumed; NULL resolves to JS undefined. */
 GUM_API void gum_quick_promise_resolve (GumQuickPromise * self, GVariant * value);
 GUM_API void gum_quick_promise_resolve_bytes (GumQuickPromise * self,
@@ -406,10 +515,14 @@ GUM_API void gum_quick_promise_resolve_bytes (GumQuickPromise * self,
 /* JS-thread only: consumes ownership of @value and resolves @self directly. */
 GUM_API void gum_quick_promise_resolve_js (GumQuickPromise * self,
     JSValue value);
+/* Thread-safe structured GError rejection (preserves code/domain/dbusName). */
 GUM_API void gum_quick_promise_reject (GumQuickPromise * self,
     const GError * error);
 GUM_API void gum_quick_promise_reject_literal (GumQuickPromise * self,
     const gchar * message);
+/* JS-thread only: consumes ownership of @error and applies AbortSignal attribution. */
+GUM_API void gum_quick_promise_reject_js (GumQuickPromise * self,
+    JSValue error);
 
 /* ── Direct QuickJS Context & Scope Access ───────────────────────────────── */
 

@@ -7,6 +7,7 @@
 #include "gumquickdatabase.h"
 
 #include "gumquickmacros.h"
+#include "gumquickresource.h"
 
 typedef struct _GumDatabase GumDatabase;
 typedef struct _GumStatement GumStatement;
@@ -14,18 +15,16 @@ typedef guint GumStorage;
 
 struct _GumDatabase
 {
-  gint ref_count;
   sqlite3 * handle;
   gchar * path;
   GumStorage storage;
   GumQuickDatabase * parent;
-  GHashTable * statements;
 };
 
 struct _GumStatement
 {
   sqlite3_stmt * handle;
-  GumDatabase * db;
+  GumDatabase * db; /* non-owning: stmt GumQuickResource owns a C ref on parent db resource */
 };
 
 enum _GumStorage
@@ -37,22 +36,21 @@ enum _GumStorage
 GUMJS_DECLARE_FUNCTION (gumjs_database_open)
 GUMJS_DECLARE_FUNCTION (gumjs_database_open_inline)
 
-static gboolean gum_database_get_unchecked (JSContext * ctx, JSValueConst val,
-    GumQuickCore * core, GumDatabase ** database);
+static gboolean gum_database_get_resource (JSContext * ctx, JSValueConst val,
+    GumQuickCore * core, gboolean require_open, GumQuickResource ** out_res,
+    GumDatabase ** out_db);
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_database_construct)
-GUMJS_DECLARE_FINALIZER (gumjs_database_finalize)
 GUMJS_DECLARE_FUNCTION (gumjs_database_close)
 GUMJS_DECLARE_FUNCTION (gumjs_database_exec)
 GUMJS_DECLARE_FUNCTION (gumjs_database_prepare)
 GUMJS_DECLARE_FUNCTION (gumjs_database_dump)
 
-static JSValue gum_database_new (JSContext * ctx, sqlite3 * handle,
-    const gchar * path, GumStorage storage, GumQuickDatabase * parent);
-static GumDatabase * gum_database_ref (GumDatabase * self);
-static void gum_database_unref (GumDatabase * self);
-static void gum_database_close (GumDatabase * self);
+static JSValue gum_database_new (JSContext * ctx, GumQuickCore * core,
+    sqlite3 * handle, const gchar * path, GumStorage storage,
+    GumQuickDatabase * parent);
+static gboolean gum_database_close_sync (gpointer handle, GError ** error);
+static void gum_database_destroy (gpointer handle);
 
-GUMJS_DECLARE_FINALIZER (gumjs_statement_finalize)
 GUMJS_DECLARE_GETTER (gumjs_statement_get_column_names)
 GUMJS_DECLARE_GETTER (gumjs_statement_get_column_types)
 GUMJS_DECLARE_GETTER (gumjs_statement_get_declared_types)
@@ -65,18 +63,32 @@ GUMJS_DECLARE_FUNCTION (gumjs_statement_bind_null)
 GUMJS_DECLARE_FUNCTION (gumjs_statement_step)
 GUMJS_DECLARE_FUNCTION (gumjs_statement_reset)
 
-static JSValue gum_statement_new (JSContext * ctx, sqlite3_stmt * handle,
-    GumDatabase * db, GumQuickDatabase * parent);
+static JSValue gum_statement_new (JSContext * ctx, GumQuickCore * core,
+    sqlite3_stmt * handle, GumQuickResource * db_res, GumQuickDatabase * parent);
+static gboolean gum_statement_close_sync (gpointer handle, GError ** error);
+static void gum_statement_destroy (gpointer handle);
 
 static JSValue gum_parse_row (JSContext * ctx, sqlite3_stmt * statement);
 static JSValue gum_parse_column (JSContext * ctx, sqlite3_stmt * statement,
     guint index);
 static const char * gum_column_type_to_string (int type);
 
+static const GumQuickResourceOps gum_database_resource_ops =
+{
+  .close_sync = gum_database_close_sync,
+  .destroy = gum_database_destroy,
+};
+
+static const GumQuickResourceOps gum_statement_resource_ops =
+{
+  .close_sync = gum_statement_close_sync,
+  .destroy = gum_statement_destroy,
+};
+
 static const JSClassDef gumjs_database_def =
 {
   .class_name = "SqliteDatabase",
-  .finalizer = gumjs_database_finalize,
+  .finalizer = gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_database_module_entries[] =
@@ -96,7 +108,7 @@ static const JSCFunctionListEntry gumjs_database_entries[] =
 static const JSClassDef gumjs_statement_def =
 {
   .class_name = "SqliteStatement",
-  .finalizer = gumjs_statement_finalize,
+  .finalizer = gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_statement_entries[] =
@@ -187,7 +199,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_open)
   if (status != SQLITE_OK)
     goto invalid_database;
 
-  return gum_database_new (ctx, handle, path, GUM_STORAGE_FILESYSTEM, self);
+  return gum_database_new (ctx, core, handle, path, GUM_STORAGE_FILESYSTEM,
+      self);
 
 invalid_database:
   {
@@ -231,7 +244,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_open_inline)
   if (status != SQLITE_OK)
     goto invalid_database;
 
-  return gum_database_new (ctx, handle, path, GUM_STORAGE_MEMORY, self);
+  return gum_database_new (ctx, core, handle, path, GUM_STORAGE_MEMORY, self);
 
 invalid_database:
   {
@@ -247,35 +260,41 @@ invalid_database:
 }
 
 static gboolean
-gum_database_get (JSContext * ctx,
-                  JSValueConst val,
-                  GumQuickCore * core,
-                  GumDatabase ** database)
+gum_database_get_resource (JSContext * ctx,
+                           JSValueConst val,
+                           GumQuickCore * core,
+                           gboolean require_open,
+                           GumQuickResource ** out_res,
+                           GumDatabase ** out_db)
 {
-  GumDatabase * db;
+  GumQuickResource * res = NULL;
+  GumDatabase * db = NULL;
 
-  if (!gum_database_get_unchecked (ctx, val, core, &db))
+  if (!_gum_quick_resource_unwrap (ctx, val,
+      gumjs_get_parent_module (core)->database_class, core, FALSE,
+      &res, (gpointer *) &db))
     return FALSE;
 
-  if (db->handle == NULL)
+  if (require_open && (!gum_quick_resource_is_open (res) || db->handle == NULL))
   {
     _gum_quick_throw_literal (ctx, "database is closed");
     return FALSE;
   }
 
-  *database = db;
+  if (out_res != NULL)
+    *out_res = res;
+  if (out_db != NULL)
+    *out_db = db;
   return TRUE;
 }
 
 static gboolean
-gum_database_get_unchecked (JSContext * ctx,
-                            JSValueConst val,
-                            GumQuickCore * core,
-                            GumDatabase ** database)
+gum_database_get (JSContext * ctx,
+                  JSValueConst val,
+                  GumQuickCore * core,
+                  GumDatabase ** database)
 {
-  return _gum_quick_unwrap (ctx, val,
-      gumjs_get_parent_module (core)->database_class, core,
-      (gpointer *) database);
+  return gum_database_get_resource (ctx, val, core, TRUE, NULL, database);
 }
 
 GUMJS_DEFINE_CONSTRUCTOR (gumjs_database_construct)
@@ -283,25 +302,14 @@ GUMJS_DEFINE_CONSTRUCTOR (gumjs_database_construct)
   return _gum_quick_throw_literal (ctx, "not user-instantiable");
 }
 
-GUMJS_DEFINE_FINALIZER (gumjs_database_finalize)
-{
-  GumDatabase * db;
-
-  db = JS_GetOpaque (val, JS_GetClassID (val));
-  if (db == NULL)
-    return;
-
-  gum_database_unref (db);
-}
-
 GUMJS_DEFINE_FUNCTION (gumjs_database_close)
 {
-  GumDatabase * self;
+  GumQuickResource * res;
 
-  if (!gum_database_get_unchecked (ctx, this_val, core, &self))
+  if (!gum_database_get_resource (ctx, this_val, core, FALSE, &res, NULL))
     return JS_EXCEPTION;
 
-  gum_database_close (self);
+  gum_quick_resource_close_sync (res, NULL);
 
   return JS_UNDEFINED;
 }
@@ -335,12 +343,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_exec)
 
 GUMJS_DEFINE_FUNCTION (gumjs_database_prepare)
 {
+  GumQuickResource * db_res;
   GumDatabase * self;
   const gchar * sql;
   sqlite3_stmt * statement = NULL;
   gint status;
 
-  if (!gum_database_get (ctx, this_val, core, &self))
+  if (!gum_database_get_resource (ctx, this_val, core, TRUE, &db_res, &self))
     return JS_EXCEPTION;
 
   if (!_gum_quick_args_parse (args, "s", &sql))
@@ -356,7 +365,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_prepare)
     return JS_EXCEPTION;
   }
 
-  return gum_statement_new (ctx, statement, self,
+  return gum_statement_new (ctx, core, statement, db_res,
       gumjs_get_parent_module (core));
 }
 
@@ -407,6 +416,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_database_dump)
 
 static JSValue
 gum_database_new (JSContext * ctx,
+                  GumQuickCore * core,
                   sqlite3 * handle,
                   const gchar * path,
                   GumStorage storage,
@@ -425,55 +435,26 @@ gum_database_new (JSContext * ctx,
   }
 
   db = g_slice_new (GumDatabase);
-  db->ref_count = 1;
   db->handle = handle;
   db->path = g_strdup (path);
   db->storage = storage;
   db->parent = parent;
-  db->statements = g_hash_table_new (NULL, NULL);
 
-  JS_SetOpaque (wrapper, db);
+  _gum_quick_resource_new (core, wrapper, db, &gum_database_resource_ops,
+      NULL, GUM_QUICK_RESOURCE_FLAG_NONE);
 
   return wrapper;
 }
 
-static GumDatabase *
-gum_database_ref (GumDatabase * self)
+static gboolean
+gum_database_close_sync (gpointer handle,
+                         GError ** error)
 {
-  g_atomic_int_inc (&self->ref_count);
-  return self;
-}
-
-static void
-gum_database_unref (GumDatabase * self)
-{
-  if (!g_atomic_int_dec_and_test (&self->ref_count))
-    return;
-
-  gum_database_close (self);
-  g_clear_pointer (&self->statements, g_hash_table_unref);
-  g_free (self->path);
-  g_slice_free (GumDatabase, self);
-}
-
-static void
-gum_database_close (GumDatabase * self)
-{
-  GHashTableIter iter;
-  gpointer key;
+  GumDatabase * self = handle;
+  (void) error;
 
   if (self->handle == NULL)
-    return;
-
-  if (self->statements != NULL)
-  {
-    g_hash_table_iter_init (&iter, self->statements);
-    while (g_hash_table_iter_next (&iter, &key, NULL))
-    {
-      GumStatement * stmt = key;
-      g_clear_pointer (&stmt->handle, sqlite3_finalize);
-    }
-  }
+    return TRUE;
 
   sqlite3_close_v2 (self->handle);
   self->handle = NULL;
@@ -485,6 +466,16 @@ gum_database_close (GumDatabase * self)
     g_free (journal_path);
     gum_memory_vfs_remove_file (self->parent->memory_vfs, self->path);
   }
+
+  return TRUE;
+}
+
+static void
+gum_database_destroy (gpointer handle)
+{
+  GumDatabase * self = handle;
+  g_free (self->path);
+  g_slice_free (GumDatabase, self);
 }
 
 static gboolean
@@ -493,13 +484,15 @@ gum_statement_get (JSContext * ctx,
                    GumQuickCore * core,
                    GumStatement ** statement)
 {
-  GumStatement * s;
+  GumQuickResource * res = NULL;
+  GumStatement * s = NULL;
 
-  if (!_gum_quick_unwrap (ctx, val,
-      gumjs_get_parent_module (core)->statement_class, core, (gpointer *) &s))
+  if (!_gum_quick_resource_unwrap (ctx, val,
+      gumjs_get_parent_module (core)->statement_class, core, FALSE,
+      &res, (gpointer *) &s))
     return FALSE;
 
-  if (s->handle == NULL)
+  if (!gum_quick_resource_is_open (res) || s->handle == NULL)
   {
     _gum_quick_throw_literal (ctx, "database is closed");
     return FALSE;
@@ -520,25 +513,21 @@ gum_statement_throw_status (JSContext * ctx,
   return _gum_quick_throw_literal (ctx, msg);
 }
 
-GUMJS_DEFINE_FINALIZER (gumjs_statement_finalize)
+static gboolean
+gum_statement_close_sync (gpointer handle,
+                          GError ** error)
 {
-  GumStatement * s = JS_GetOpaque (val, JS_GetClassID (val));
-  if (s == NULL)
-    return;
+  GumStatement * s = handle;
+  (void) error;
+  g_clear_pointer (&s->handle, sqlite3_finalize);
+  return TRUE;
+}
 
-  if (s->db != NULL)
-  {
-    if (s->db->statements != NULL)
-      g_hash_table_remove (s->db->statements, s);
-    g_clear_pointer (&s->handle, sqlite3_finalize);
-    gum_database_unref (s->db);
-    s->db = NULL;
-  }
-  else
-  {
-    g_clear_pointer (&s->handle, sqlite3_finalize);
-  }
-
+static void
+gum_statement_destroy (gpointer handle)
+{
+  GumStatement * s = handle;
+  s->db = NULL;
   g_slice_free (GumStatement, s);
 }
 
@@ -807,8 +796,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_statement_reset)
 
 static JSValue
 gum_statement_new (JSContext * ctx,
+                   GumQuickCore * core,
                    sqlite3_stmt * handle,
-                   GumDatabase * db,
+                   GumQuickResource * db_res,
                    GumQuickDatabase * parent)
 {
   JSValue wrapper = JS_NewObjectClass (ctx, parent->statement_class);
@@ -822,10 +812,10 @@ gum_statement_new (JSContext * ctx,
 
   stmt = g_slice_new (GumStatement);
   stmt->handle = handle;
-  stmt->db = gum_database_ref (db);
-  g_hash_table_add (db->statements, stmt);
+  stmt->db = gum_quick_resource_get_handle (db_res);
 
-  JS_SetOpaque (wrapper, stmt);
+  _gum_quick_resource_new (core, wrapper, stmt, &gum_statement_resource_ops,
+      db_res, GUM_QUICK_RESOURCE_FLAG_NONE);
 
   return wrapper;
 }

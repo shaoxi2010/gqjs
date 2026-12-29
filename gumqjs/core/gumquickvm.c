@@ -169,12 +169,18 @@ _gum_quick_vm_run_on_js_context (GumQuickVm * self,
                                  GumVmOpFunc func,
                                  gpointer data)
 {
-  GMainContext * js_ctx = (self->js_context != NULL)
-      ? g_main_context_ref (self->js_context) : NULL;
+  GMainContext * js_ctx = self->js_context;
 
   if (js_ctx == NULL)
     return;
 
+  if (g_main_context_get_thread_default () == js_ctx)
+  {
+    func (self, data);
+    return;
+  }
+
+  g_main_context_ref (js_ctx);
   g_main_context_push_thread_default (js_ctx);
   func (self, data);
   g_main_context_pop_thread_default (js_ctx);
@@ -378,10 +384,7 @@ gum_quick_vm_init (GumQuickVm * self)
   self->bindings = g_ptr_array_new_with_free_func (
       (GDestroyNotify) _gum_quick_binding_entry_free);
   self->callbacks = g_hash_table_new (NULL, NULL);
-  self->promises = g_hash_table_new (NULL, NULL);
   self->deferred_free_vals = g_array_new (FALSE, FALSE, sizeof (JSValue));
-  self->deferred_abandoned_promises =
-      g_array_new (FALSE, FALSE, sizeof (GumAbandonedPromiseEntry));
   self->pending_sync_sources = g_ptr_array_new_with_free_func (
       (GDestroyNotify) g_source_unref);
   self->native_module_policy = GUM_QUICK_NATIVE_MODULES_DISABLED;
@@ -878,14 +881,12 @@ gum_quick_vm_finalize (GObject * object)
   GumQuickVm * self = GUM_QUICK_VM (object);
 
   g_clear_pointer (&self->deferred_free_vals, g_array_unref);
-  g_clear_pointer (&self->deferred_abandoned_promises, g_array_unref);
   g_clear_pointer (&self->pending_sync_sources, g_ptr_array_unref);
   g_clear_pointer (&self->native_module_dirs, g_ptr_array_unref);
   g_clear_pointer (&self->native_module_defs, g_hash_table_unref);
   g_clear_pointer (&self->native_module_exports, g_hash_table_unref);
   g_clear_pointer (&self->native_module_aliases, g_hash_table_unref);
   g_clear_pointer (&self->callbacks, g_hash_table_unref);
-  g_clear_pointer (&self->promises, g_hash_table_unref);
   g_clear_pointer (&self->bindings, g_ptr_array_unref);
   g_clear_pointer (&self->user_data_boxes, g_ptr_array_unref);
   g_clear_pointer (&self->builtins, g_free);
@@ -1090,6 +1091,8 @@ gum_quick_vm_has_pending_activity (GumQuickVm * self)
     if (core->usage_count > 0 ||
         core->user_pin_count > 0 ||
         core->active_keepalive_timers > 0 ||
+        core->keepalive_resources > 0 ||
+        !g_queue_is_empty (&core->closing_resources) ||
         _gum_quick_dbus_has_pending_activity (&self->builtins->dbus) ||
         _gum_quick_file_monitor_has_pending_activity (&self->builtins->file_monitor) ||
         _gum_quick_os_has_pending_activity (&self->builtins->os) ||

@@ -74,7 +74,8 @@ G_GNUC_INTERNAL gboolean _gum_quick_socket_family_get (JSContext * ctx,
 G_GNUC_INTERNAL JSValue _gum_quick_gsocket_address_to_js (JSContext * ctx,
     GSocketAddress * addr, GumQuickCore * core);
 G_GNUC_INTERNAL JSValue _gum_quick_socket_wrap_resource (JSContext * ctx,
-    JSClassID klass, gpointer handle, GumQuickCore * core);
+    JSClassID klass, gpointer handle, const GumQuickResourceOps * ops,
+    guint32 flags, GumQuickCore * core);
 G_GNUC_INTERNAL JSValue _gum_quick_socket_listen_perform (
     GumQuickSocket * parent, GSocketAddress * address, guint16 port,
     const gchar * path, gint backlog, GumQuickTlsConfig * tls_cfg);

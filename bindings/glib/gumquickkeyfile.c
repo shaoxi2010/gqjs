@@ -53,7 +53,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_key_file_save_sync)
 GUMJS_DECLARE_FUNCTION (gumjs_key_file_save)
 
 static void gum_quick_key_file_save_finish (GObject * source,
-    GAsyncResult * result, GumQuickAsyncTask * task);
+    GAsyncResult * result, GumQuickPromise * p);
 
 static const JSClassDef gumjs_key_file_def =
 {
@@ -1085,7 +1085,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_key_file_save)
   GError * error = NULL;
   gchar * raw;
   GBytes * bytes;
-  GumQuickAsyncTask * task;
+  GumQuickPromise * p;
   JSValue promise;
   GFile * file;
 
@@ -1114,8 +1114,9 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_key_file_save)
     return _gum_quick_throw_error (ctx, &error);
   }
 
-  task = _gum_quick_async_task_new (core, &cancel, &promise);
-  if (task == NULL)
+  p = _gum_quick_promise_new (core, NULL, &cancel,
+      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
+  if (p == NULL)
   {
     g_free (raw);
     return JS_EXCEPTION;
@@ -1124,8 +1125,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_key_file_save)
   bytes = g_bytes_new_take (raw, len);
   file = g_file_new_for_path (path);
   g_file_replace_contents_bytes_async (file, bytes, NULL, make_backup,
-      create_flags, task->cancel.cancellable,
-      (GAsyncReadyCallback) gum_quick_key_file_save_finish, task);
+      create_flags, gum_quick_promise_get_cancellable (p),
+      (GAsyncReadyCallback) gum_quick_key_file_save_finish, p);
   g_object_unref (file);
   g_bytes_unref (bytes);
 
@@ -1135,14 +1136,15 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_key_file_save)
 static void
 gum_quick_key_file_save_finish (GObject * source,
                                 GAsyncResult * result,
-                                GumQuickAsyncTask * task)
+                                GumQuickPromise * p)
 {
   GError * error = NULL;
 
   g_file_replace_contents_finish (G_FILE (source), result, NULL, &error);
 
   if (error != NULL)
-    _gum_quick_async_task_reject_error (task, &error);
+    _gum_quick_promise_reject_take_error (p, &error);
   else
-    _gum_quick_async_task_resolve (task, JS_UNDEFINED);
+    gum_quick_promise_resolve_js (p, JS_UNDEFINED);
+  gum_quick_promise_unref (p);
 }

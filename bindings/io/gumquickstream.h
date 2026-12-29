@@ -34,9 +34,13 @@ G_GNUC_INTERNAL void _gum_quick_stream_dispose (GumQuickStream * self);
 G_GNUC_INTERNAL void _gum_quick_stream_finalize (GumQuickStream * self);
 
 G_GNUC_INTERNAL JSValue _gum_quick_stream_wrap_input (GumQuickCore * core,
-    GInputStream * stream);
+    GInputStream * stream, GumQuickResource * parent);
 G_GNUC_INTERNAL JSValue _gum_quick_stream_wrap_output (GumQuickCore * core,
-    GOutputStream * stream);
+    GOutputStream * stream, GumQuickResource * parent);
+
+G_GNUC_INTERNAL const GumQuickResourceOps * _gum_quick_io_stream_get_ops (void);
+G_GNUC_INTERNAL const GumQuickResourceOps * _gum_quick_input_stream_get_ops (void);
+G_GNUC_INTERNAL const GumQuickResourceOps * _gum_quick_output_stream_get_ops (void);
 
 G_END_DECLS
 

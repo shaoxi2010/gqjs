@@ -67,7 +67,10 @@ struct _GumQuickCore
   GQueue deferred_tick_callbacks;
   GSource * pending_jobs_source;
 
-  GHashTable * resources;
+  GQueue open_resources;
+  GQueue closing_resources;
+  GQueue active_promises;
+  guint keepalive_resources;
   GCancellable * cancellable;
   gboolean flushing;
 

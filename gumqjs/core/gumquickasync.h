@@ -13,7 +13,15 @@
 G_BEGIN_DECLS
 
 typedef struct _GumQuickCancelLink GumQuickCancelLink;
-typedef struct _GumQuickAsyncTask GumQuickAsyncTask;
+typedef struct _GumQuickSourceWatch GumQuickSourceWatch;
+
+typedef enum
+{
+  GUM_PROMISE_PENDING = 0,
+  GUM_PROMISE_SETTLING,
+  GUM_PROMISE_DETACHED,
+  GUM_PROMISE_ABANDONED,
+} GumQuickPromiseState;
 
 struct _GumQuickCancelLink
 {
@@ -27,19 +35,31 @@ struct _GumQuickCancelLink
   gboolean owns_cancellable;
 };
 
-struct _GumQuickAsyncTask
+struct _GumQuickPromise
 {
-  GumQuickCore * core;
-  GumQuickResource * resource;
-  JSValue wrapper;
-  GumQuickCancelLink cancel;
-  JSValue resolve_fn;
-  JSValue reject_fn;
-  gpointer user_data;
-  GDestroyNotify user_data_destroy;
+  gint user_refs;                    /* atomic: external ref/unref; 0 triggers ABANDONED */
+  gint mem_refs;                     /* atomic: user token + active_promises + in-flight jobs */
+  gint state;                        /* atomic GumQuickPromiseState */
+  guint16 flags;                     /* GumQuickPromiseFlags */
+  guint8 js_detached;                /* JS thread: JSValues freed & unlinked from active_promises */
+  guint8 holds_core_pin;             /* JS thread: idempotent guard for _gum_quick_core_unpin */
+
+  GWeakRef vm_ref;                   /* cross-thread routing */
+  GumQuickCore * core;               /* JS thread fast path */
+  GList link;                        /* intrusive node (data=self) in core->active_promises */
+
+  GumQuickResource * resource;       /* optional: owns 1 C ref + 1 pending ticket */
+  GumQuickCancelLink cancel;         /* embedded GCancellable cascade + AbortSignal attribution */
+  GumQuickSourceWatch * source_watch;/* optional: attach_source slot (independent of user_data) */
+
+  JSValue resolve_fn;                /* JS thread only */
+  JSValue reject_fn;                 /* JS thread only */
+
+  gpointer user_data;                /* optional native op state */
+  GDestroyNotify user_data_destroy;  /* called outside JS scope after inputs captured */
 };
 
-/* Pure GCancellable cascade + AbortSignal error attribution (shared with GumQuickPromise) */
+/* Pure GCancellable cascade + AbortSignal error attribution */
 G_GNUC_INTERNAL void _gum_quick_cancel_link_init (GumQuickCancelLink * link,
     GCancellable * parent);
 G_GNUC_INTERNAL void _gum_quick_cancel_link_attach_async (
@@ -51,22 +71,19 @@ G_GNUC_INTERNAL JSValue _gum_quick_cancel_link_resolve_error (
 G_GNUC_INTERNAL void _gum_quick_cancel_link_clear (GumQuickCancelLink * link,
     JSContext * ctx, GumQuickCore * core);
 
-/* Unified async task handle (static & resource-bound operations) */
-G_GNUC_INTERNAL GumQuickAsyncTask * _gum_quick_async_task_new (
-    GumQuickCore * core, GumQuickAsyncCancel * cancel, JSValue * out_promise);
-G_GNUC_INTERNAL GumQuickAsyncTask * _gum_quick_async_task_new_for_resource (
-    GumQuickResource * resource, GumQuickAsyncCancel * cancel,
-    JSValue * out_promise);
-G_GNUC_INTERNAL void _gum_quick_async_task_set_data (GumQuickAsyncTask * self,
-    gpointer user_data, GDestroyNotify destroy);
-G_GNUC_INTERNAL void _gum_quick_async_task_resolve (GumQuickAsyncTask * self,
-    JSValue val);
-G_GNUC_INTERNAL void _gum_quick_async_task_reject (GumQuickAsyncTask * self,
-    JSValue err);
-G_GNUC_INTERNAL void _gum_quick_async_task_reject_error (
-    GumQuickAsyncTask * self, GError ** error);
-G_GNUC_INTERNAL void _gum_quick_async_task_reject_error_with_prop (
-    GumQuickAsyncTask * self, GError ** error, JSAtom prop_atom,
+/* VM-wide active promises lifecycle (owned by GumQuickCore) */
+G_GNUC_INTERNAL void _gum_quick_promises_init (GumQuickCore * core);
+G_GNUC_INTERNAL void _gum_quick_promises_flush (GumQuickCore * core);
+G_GNUC_INTERNAL void _gum_quick_promises_dispose (GumQuickCore * core);
+
+/* Internal fast-path Promise constructors & helpers for bindings/ */
+G_GNUC_INTERNAL GumQuickPromise * _gum_quick_promise_new (
+    GumQuickCore * core, GumQuickResource * resource,
+    GumQuickAsyncCancel * cancel, guint32 flags, JSValue * out_promise);
+G_GNUC_INTERNAL void _gum_quick_promise_reject_take_error (
+    GumQuickPromise * self, GError ** error);
+G_GNUC_INTERNAL void _gum_quick_promise_reject_error_with_prop (
+    GumQuickPromise * self, GError ** error, JSAtom prop_atom,
     JSValue prop_val);
 
 G_END_DECLS

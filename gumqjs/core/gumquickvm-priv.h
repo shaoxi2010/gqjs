@@ -54,22 +54,6 @@ struct _GumQuickCallback
   JSValue func;
 };
 
-struct _GumQuickPromise
-{
-  gint ref_count;
-  GWeakRef vm_ref;
-  JSValue resolve_fn;
-  JSValue reject_fn;
-  GumQuickCancelLink * cancel_link;
-};
-
-typedef struct
-{
-  JSValue resolve_fn;
-  JSValue reject_fn;
-  GumQuickCancelLink * cancel_link;
-} GumAbandonedPromiseEntry;
-
 struct _GumQuickVm
 {
   GObject parent;
@@ -114,9 +98,7 @@ struct _GumQuickVm
   GPtrArray * user_data_boxes;
   GPtrArray * bindings;
   GHashTable * callbacks;
-  GHashTable * promises;
   GArray * deferred_free_vals;          /* JSValue handles awaiting JS-thread free */
-  GArray * deferred_abandoned_promises; /* GumAbandonedPromiseEntry awaiting drain */
   GPtrArray * pending_sync_sources;     /* reffed GSource* for cross-thread run_sync */
 
   JSClassID async_call_box_class;

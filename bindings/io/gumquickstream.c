@@ -42,13 +42,15 @@ GUMJS_DECLARE_CONSTRUCTOR (gumjs_io_stream_construct)
 GUMJS_DECLARE_GETTER (gumjs_io_stream_get_input)
 GUMJS_DECLARE_GETTER (gumjs_io_stream_get_output)
 GUMJS_DECLARE_FUNCTION (gumjs_io_stream_close)
-static void gum_quick_io_stream_close_perform (GumQuickResource * resource);
+static void gum_quick_io_stream_close_async (GumQuickResource * resource,
+    gpointer handle);
 static void gum_quick_io_stream_close_finish (GIOStream * stream,
     GAsyncResult * result, GumQuickResource * resource);
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_input_stream_construct)
 GUMJS_DECLARE_FUNCTION (gumjs_input_stream_close)
-static void gum_quick_input_stream_close_perform (GumQuickResource * resource);
+static void gum_quick_input_stream_close_async (GumQuickResource * resource,
+    gpointer handle);
 static void gum_quick_input_stream_close_finish (GInputStream * stream,
     GAsyncResult * result, GumQuickResource * resource);
 GUMJS_DECLARE_FUNCTION (gumjs_input_stream_read)
@@ -58,11 +60,12 @@ static JSValue gumjs_input_stream_read_with_strategy (JSContext * ctx,
     GumQuickCore * core);
 static void gum_quick_read_data_free (gpointer ptr);
 static void gum_quick_read_finish (GInputStream * stream, GAsyncResult * result,
-    GumQuickAsyncTask * task);
+    GumQuickPromise * p);
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_output_stream_construct)
 GUMJS_DECLARE_FUNCTION (gumjs_output_stream_close)
-static void gum_quick_output_stream_close_perform (GumQuickResource * resource);
+static void gum_quick_output_stream_close_async (GumQuickResource * resource,
+    gpointer handle);
 static void gum_quick_output_stream_close_finish (GOutputStream * stream,
     GAsyncResult * result, GumQuickResource * resource);
 GUMJS_DECLARE_FUNCTION (gumjs_output_stream_write)
@@ -72,12 +75,30 @@ static JSValue gumjs_output_stream_write_with_strategy (JSContext * ctx,
     GumQuickCore * core);
 static void gum_quick_write_data_free (gpointer ptr);
 static void gum_quick_write_finish (GOutputStream * stream,
-    GAsyncResult * result, GumQuickAsyncTask * task);
+    GAsyncResult * result, GumQuickPromise * p);
+
+static const GumQuickResourceOps gum_quick_io_stream_ops =
+{
+  .close_async = gum_quick_io_stream_close_async,
+  .destroy = g_object_unref,
+};
+
+static const GumQuickResourceOps gum_quick_input_stream_ops =
+{
+  .close_async = gum_quick_input_stream_close_async,
+  .destroy = g_object_unref,
+};
+
+static const GumQuickResourceOps gum_quick_output_stream_ops =
+{
+  .close_async = gum_quick_output_stream_close_async,
+  .destroy = g_object_unref,
+};
 
 static const JSClassDef gumjs_io_stream_def =
 {
   .class_name = "IOStream",
-  .finalizer = _gum_quick_resource_finalize,
+  .finalizer = gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_io_stream_entries[] =
@@ -90,7 +111,7 @@ static const JSCFunctionListEntry gumjs_io_stream_entries[] =
 static const JSClassDef gumjs_input_stream_def =
 {
   .class_name = "InputStream",
-  .finalizer = _gum_quick_resource_finalize,
+  .finalizer = gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_input_stream_entries[] =
@@ -103,7 +124,7 @@ static const JSCFunctionListEntry gumjs_input_stream_entries[] =
 static const JSClassDef gumjs_output_stream_def =
 {
   .class_name = "OutputStream",
-  .finalizer = _gum_quick_resource_finalize,
+  .finalizer = gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_output_stream_entries[] =
@@ -209,46 +230,64 @@ gumjs_get_parent_module (GumQuickCore * core)
   return _gum_quick_core_load_module_data (core, "stream");
 }
 
+const GumQuickResourceOps *
+_gum_quick_io_stream_get_ops (void)
+{
+  return &gum_quick_io_stream_ops;
+}
+
+const GumQuickResourceOps *
+_gum_quick_input_stream_get_ops (void)
+{
+  return &gum_quick_input_stream_ops;
+}
+
+const GumQuickResourceOps *
+_gum_quick_output_stream_get_ops (void)
+{
+  return &gum_quick_output_stream_ops;
+}
+
 static JSValue
 gum_quick_stream_wrap_object (GumQuickCore * core,
                               gpointer handle,
-                              JSClassID klass)
+                              JSClassID klass,
+                              const GumQuickResourceOps * ops,
+                              GumQuickResource * parent)
 {
   JSContext * ctx = core->ctx;
-  GumQuickResource * cached;
   JSValue wrapper;
 
   if (handle == NULL)
     return JS_NULL;
 
-  cached = _gum_quick_resource_lookup (core, handle);
-  if (cached != NULL)
-    return JS_DupValue (ctx, cached->wrapper);
-
   wrapper = JS_NewObjectClass (ctx, klass);
   if (JS_IsException (wrapper))
     return JS_EXCEPTION;
 
-  _gum_quick_resource_new (core, wrapper, g_object_ref (handle), NULL);
+  _gum_quick_resource_new (core, wrapper, g_object_ref (handle), ops, parent,
+      GUM_QUICK_RESOURCE_FLAG_NONE);
   return wrapper;
 }
 
 JSValue
 _gum_quick_stream_wrap_input (GumQuickCore * core,
-                              GInputStream * stream)
+                              GInputStream * stream,
+                              GumQuickResource * parent)
 {
-  GumQuickStream * parent = gumjs_get_parent_module (core);
+  GumQuickStream * mod = gumjs_get_parent_module (core);
   return gum_quick_stream_wrap_object (core, stream,
-      parent->input_stream_class);
+      mod->input_stream_class, &gum_quick_input_stream_ops, parent);
 }
 
 JSValue
 _gum_quick_stream_wrap_output (GumQuickCore * core,
-                               GOutputStream * stream)
+                               GOutputStream * stream,
+                               GumQuickResource * parent)
 {
-  GumQuickStream * parent = gumjs_get_parent_module (core);
+  GumQuickStream * mod = gumjs_get_parent_module (core);
   return gum_quick_stream_wrap_object (core, stream,
-      parent->output_stream_class);
+      mod->output_stream_class, &gum_quick_output_stream_ops, parent);
 }
 
 /* ── IOStream ────────────────────────────────────────────────────────────── */
@@ -279,8 +318,6 @@ gum_quick_io_stream_get_substream (JSContext * ctx,
   GumQuickResource * self;
   JSAtom cache_atom;
   gpointer handle;
-  GumQuickResource * cached;
-  GumQuickResource * child;
   JSValue wrapper;
 
   if (!gum_quick_io_stream_get (ctx, this_val, core, &self))
@@ -303,23 +340,13 @@ gum_quick_io_stream_get_substream (JSContext * ctx,
   if (handle == NULL)
     return JS_NULL;
 
-  cached = _gum_quick_resource_lookup (core, handle);
-  if (cached != NULL)
-  {
-    if (cached->parent == NULL)
-      _gum_quick_resource_set_parent (cached, self);
-    wrapper = JS_DupValue (ctx, cached->wrapper);
-  }
-  else
-  {
-    wrapper = JS_NewObjectClass (ctx,
-        is_output ? parent->output_stream_class : parent->input_stream_class);
-    if (JS_IsException (wrapper))
-      return JS_EXCEPTION;
-
-    child = _gum_quick_resource_new (core, wrapper, g_object_ref (handle), NULL);
-    _gum_quick_resource_set_parent (child, self);
-  }
+  wrapper = is_output
+      ? gum_quick_stream_wrap_object (core, handle, parent->output_stream_class,
+          &gum_quick_output_stream_ops, self)
+      : gum_quick_stream_wrap_object (core, handle, parent->input_stream_class,
+          &gum_quick_input_stream_ops, self);
+  if (JS_IsException (wrapper))
+    return JS_EXCEPTION;
 
   if (cache_atom != JS_ATOM_NULL)
   {
@@ -351,14 +378,14 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_io_stream_close)
   if (!gum_quick_io_stream_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  return _gum_quick_resource_close (self, gum_quick_io_stream_close_perform,
-      JS_TRUE);
+  return _gum_quick_resource_close_async (self, ctx, JS_TRUE);
 }
 
 static void
-gum_quick_io_stream_close_perform (GumQuickResource * resource)
+gum_quick_io_stream_close_async (GumQuickResource * resource,
+                                 gpointer handle)
 {
-  g_io_stream_close_async (resource->handle, G_PRIORITY_DEFAULT, NULL,
+  g_io_stream_close_async (handle, G_PRIORITY_DEFAULT, NULL,
       (GAsyncReadyCallback) gum_quick_io_stream_close_finish, resource);
 }
 
@@ -368,10 +395,9 @@ gum_quick_io_stream_close_finish (GIOStream * stream,
                                   GumQuickResource * resource)
 {
   GError * error = NULL;
-  gboolean success = g_io_stream_close_finish (stream, result, &error);
-
-  _gum_quick_resource_finish_close (resource,
-      JS_NewBool (resource->core->ctx, success), &error);
+  g_io_stream_close_finish (stream, result, &error);
+  gum_quick_resource_finish_close (resource, error);
+  g_clear_error (&error);
 }
 
 /* ── InputStream ─────────────────────────────────────────────────────────── */
@@ -399,14 +425,14 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_input_stream_close)
   if (!gum_quick_input_stream_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  return _gum_quick_resource_close (self, gum_quick_input_stream_close_perform,
-      JS_TRUE);
+  return _gum_quick_resource_close_async (self, ctx, JS_TRUE);
 }
 
 static void
-gum_quick_input_stream_close_perform (GumQuickResource * resource)
+gum_quick_input_stream_close_async (GumQuickResource * resource,
+                                    gpointer handle)
 {
-  g_input_stream_close_async (resource->handle, G_PRIORITY_DEFAULT, NULL,
+  g_input_stream_close_async (handle, G_PRIORITY_DEFAULT, NULL,
       (GAsyncReadyCallback) gum_quick_input_stream_close_finish, resource);
 }
 
@@ -416,10 +442,9 @@ gum_quick_input_stream_close_finish (GInputStream * stream,
                                      GumQuickResource * resource)
 {
   GError * error = NULL;
-  gboolean success = g_input_stream_close_finish (stream, result, &error);
-
-  _gum_quick_resource_finish_close (resource,
-      JS_NewBool (resource->core->ctx, success), &error);
+  g_input_stream_close_finish (stream, result, &error);
+  gum_quick_resource_finish_close (resource, error);
+  g_clear_error (&error);
 }
 
 GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_input_stream_read)
@@ -446,7 +471,7 @@ gumjs_input_stream_read_with_strategy (JSContext * ctx,
   JSValue options_val = JS_UNDEFINED;
   GumQuickAsyncCancel cancel;
   gpointer buffer;
-  GumQuickAsyncTask * task;
+  GumQuickPromise * p;
   GumQuickReadData * data;
   JSValue promise;
 
@@ -471,8 +496,9 @@ gumjs_input_stream_read_with_strategy (JSContext * ctx,
     return _gum_quick_throw_literal (ctx, "out of memory");
   }
 
-  task = _gum_quick_async_task_new_for_resource (self, &cancel, &promise);
-  if (task == NULL)
+  p = _gum_quick_promise_new (core, self, &cancel,
+      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
+  if (p == NULL)
   {
     g_free (buffer);
     return JS_EXCEPTION;
@@ -482,20 +508,20 @@ gumjs_input_stream_read_with_strategy (JSContext * ctx,
   data->strategy = strategy;
   data->buffer = buffer;
   data->buffer_size = size;
-  _gum_quick_async_task_set_data (task, data, gum_quick_read_data_free);
+  gum_quick_promise_set_user_data (p, data, gum_quick_read_data_free);
 
   if (strategy == GUM_QUICK_READ_SOME)
   {
     g_input_stream_read_async (self->handle, buffer, size,
-        G_PRIORITY_DEFAULT, task->cancel.cancellable,
-        (GAsyncReadyCallback) gum_quick_read_finish, task);
+        G_PRIORITY_DEFAULT, gum_quick_promise_get_cancellable (p),
+        (GAsyncReadyCallback) gum_quick_read_finish, p);
   }
   else
   {
     g_assert (strategy == GUM_QUICK_READ_ALL);
     g_input_stream_read_all_async (self->handle, buffer, size,
-        G_PRIORITY_DEFAULT, task->cancel.cancellable,
-        (GAsyncReadyCallback) gum_quick_read_finish, task);
+        G_PRIORITY_DEFAULT, gum_quick_promise_get_cancellable (p),
+        (GAsyncReadyCallback) gum_quick_read_finish, p);
   }
 
   return promise;
@@ -531,11 +557,11 @@ gum_quick_read_take_buffer (JSContext * ctx,
 static void
 gum_quick_read_finish (GInputStream * stream,
                        GAsyncResult * result,
-                       GumQuickAsyncTask * task)
+                       GumQuickPromise * p)
 {
-  GumQuickCore * core = task->core;
-  JSContext * ctx = core->ctx;
-  GumQuickReadData * data = task->user_data;
+  GumQuickCore * core = p->core;
+  JSContext * ctx = (core != NULL) ? core->ctx : NULL;
+  GumQuickReadData * data = gum_quick_promise_get_user_data (p);
   gsize bytes_read = 0;
   GError * error = NULL;
   GumQuickScope scope;
@@ -553,6 +579,13 @@ gum_quick_read_finish (GInputStream * stream,
     g_input_stream_read_all_finish (stream, result, &bytes_read, &error);
   }
 
+  if (ctx == NULL)
+  {
+    g_clear_error (&error);
+    gum_quick_promise_unref (p);
+    return;
+  }
+
   if (data->strategy == GUM_QUICK_READ_ALL &&
       (error != NULL || bytes_read != data->buffer_size))
   {
@@ -566,19 +599,22 @@ gum_quick_read_finish (GInputStream * stream,
       JSValue exc = JS_GetException (ctx);
       g_clear_error (&error);
       _gum_quick_scope_leave (&scope);
-      _gum_quick_async_task_reject (task, exc);
+      gum_quick_promise_reject_js (p, exc);
+      gum_quick_promise_unref (p);
       return;
     }
     _gum_quick_scope_leave (&scope);
 
-    _gum_quick_async_task_reject_error_with_prop (task, &error,
+    _gum_quick_promise_reject_error_with_prop (p, &error,
         GUM_QUICK_CORE_ATOM (core, partialData), ab);
+    gum_quick_promise_unref (p);
     return;
   }
 
   if (error != NULL)
   {
-    _gum_quick_async_task_reject_error (task, &error);
+    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_unref (p);
     return;
   }
 
@@ -588,13 +624,14 @@ gum_quick_read_finish (GInputStream * stream,
   {
     JSValue exc = JS_GetException (ctx);
     _gum_quick_scope_leave (&scope);
-    _gum_quick_async_task_reject (task, exc);
+    gum_quick_promise_reject_js (p, exc);
   }
   else
   {
     _gum_quick_scope_leave (&scope);
-    _gum_quick_async_task_resolve (task, ab);
+    gum_quick_promise_resolve_js (p, ab);
   }
+  gum_quick_promise_unref (p);
 }
 
 /* ── OutputStream ────────────────────────────────────────────────────────── */
@@ -622,14 +659,14 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_output_stream_close)
   if (!gum_quick_output_stream_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
 
-  return _gum_quick_resource_close (self, gum_quick_output_stream_close_perform,
-      JS_TRUE);
+  return _gum_quick_resource_close_async (self, ctx, JS_TRUE);
 }
 
 static void
-gum_quick_output_stream_close_perform (GumQuickResource * resource)
+gum_quick_output_stream_close_async (GumQuickResource * resource,
+                                     gpointer handle)
 {
-  g_output_stream_close_async (resource->handle, G_PRIORITY_DEFAULT, NULL,
+  g_output_stream_close_async (handle, G_PRIORITY_DEFAULT, NULL,
       (GAsyncReadyCallback) gum_quick_output_stream_close_finish, resource);
 }
 
@@ -639,10 +676,9 @@ gum_quick_output_stream_close_finish (GOutputStream * stream,
                                       GumQuickResource * resource)
 {
   GError * error = NULL;
-  gboolean success = g_output_stream_close_finish (stream, result, &error);
-
-  _gum_quick_resource_finish_close (resource,
-      JS_NewBool (resource->core->ctx, success), &error);
+  g_output_stream_close_finish (stream, result, &error);
+  gum_quick_resource_finish_close (resource, error);
+  g_clear_error (&error);
 }
 
 GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_output_stream_write)
@@ -668,7 +704,7 @@ gumjs_output_stream_write_with_strategy (JSContext * ctx,
   GBytes * bytes;
   JSValue options_val = JS_UNDEFINED;
   GumQuickAsyncCancel cancel;
-  GumQuickAsyncTask * task;
+  GumQuickPromise * p;
   GumQuickWriteData * data;
   JSValue promise;
   gsize size;
@@ -682,14 +718,15 @@ gumjs_output_stream_write_with_strategy (JSContext * ctx,
   if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
     return JS_EXCEPTION;
 
-  task = _gum_quick_async_task_new_for_resource (self, &cancel, &promise);
-  if (task == NULL)
+  p = _gum_quick_promise_new (core, self, &cancel,
+      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
+  if (p == NULL)
     return JS_EXCEPTION;
 
   data = g_slice_new (GumQuickWriteData);
   data->strategy = strategy;
   data->bytes = _gum_quick_args_steal_bytes (args, bytes);
-  _gum_quick_async_task_set_data (task, data, gum_quick_write_data_free);
+  gum_quick_promise_set_user_data (p, data, gum_quick_write_data_free);
 
   ptr = g_bytes_get_data (data->bytes, &size);
   if (ptr == NULL)
@@ -698,15 +735,15 @@ gumjs_output_stream_write_with_strategy (JSContext * ctx,
   if (strategy == GUM_QUICK_WRITE_SOME)
   {
     g_output_stream_write_async (self->handle, ptr, size,
-        G_PRIORITY_DEFAULT, task->cancel.cancellable,
-        (GAsyncReadyCallback) gum_quick_write_finish, task);
+        G_PRIORITY_DEFAULT, gum_quick_promise_get_cancellable (p),
+        (GAsyncReadyCallback) gum_quick_write_finish, p);
   }
   else
   {
     g_assert (strategy == GUM_QUICK_WRITE_ALL);
     g_output_stream_write_all_async (self->handle, ptr, size,
-        G_PRIORITY_DEFAULT, task->cancel.cancellable,
-        (GAsyncReadyCallback) gum_quick_write_finish, task);
+        G_PRIORITY_DEFAULT, gum_quick_promise_get_cancellable (p),
+        (GAsyncReadyCallback) gum_quick_write_finish, p);
   }
 
   return promise;
@@ -724,11 +761,11 @@ gum_quick_write_data_free (gpointer ptr)
 static void
 gum_quick_write_finish (GOutputStream * stream,
                         GAsyncResult * result,
-                        GumQuickAsyncTask * task)
+                        GumQuickPromise * p)
 {
-  GumQuickCore * core = task->core;
-  JSContext * ctx = core->ctx;
-  GumQuickWriteData * data = task->user_data;
+  GumQuickCore * core = p->core;
+  JSContext * ctx = (core != NULL) ? core->ctx : NULL;
+  GumQuickWriteData * data = gum_quick_promise_get_user_data (p);
   gsize bytes_written = 0;
   GError * error = NULL;
 
@@ -744,6 +781,13 @@ gum_quick_write_finish (GOutputStream * stream,
     g_output_stream_write_all_finish (stream, result, &bytes_written, &error);
   }
 
+  if (ctx == NULL)
+  {
+    g_clear_error (&error);
+    gum_quick_promise_unref (p);
+    return;
+  }
+
   if (data->strategy == GUM_QUICK_WRITE_ALL &&
       (error != NULL || bytes_written != g_bytes_get_size (data->bytes)))
   {
@@ -752,18 +796,21 @@ gum_quick_write_finish (GOutputStream * stream,
       g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
           "short write");
     }
-    _gum_quick_async_task_reject_error_with_prop (task, &error,
+    _gum_quick_promise_reject_error_with_prop (p, &error,
         GUM_QUICK_CORE_ATOM (core, partialSize),
         JS_NewInt64 (ctx, (int64_t) bytes_written));
+    gum_quick_promise_unref (p);
     return;
   }
 
   if (error != NULL)
   {
-    _gum_quick_async_task_reject_error (task, &error);
+    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_unref (p);
     return;
   }
 
-  _gum_quick_async_task_resolve (task,
+  gum_quick_promise_resolve_js (p,
       JS_NewInt64 (ctx, (int64_t) bytes_written));
+  gum_quick_promise_unref (p);
 }

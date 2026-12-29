@@ -19,7 +19,9 @@ struct _GumQuickSubprocess
   GumQuickCore * core;
 
   JSClassID subprocess_class;
-  JSAtom owner_atom;
+  JSAtom cached_stdin_atom;
+  JSAtom cached_stdout_atom;
+  JSAtom cached_stderr_atom;
 };
 
 G_GNUC_INTERNAL void _gum_quick_subprocess_init (GumQuickSubprocess * self,

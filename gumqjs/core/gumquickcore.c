@@ -217,6 +217,7 @@ _gum_quick_core_init (GumQuickCore * self,
   self->pending_jobs_source = NULL;
 
   _gum_quick_resources_init (self);
+  _gum_quick_promises_init (self);
 
   self->subclasses = g_hash_table_new (NULL, NULL);
 
@@ -306,6 +307,7 @@ _gum_quick_core_flush (GumQuickCore * self,
   self->user_pin_count = 0;
 
   _gum_quick_resources_flush (self);
+  _gum_quick_promises_flush (self);
 
   gum_quick_core_clear_deferred_jobs (self);
 
@@ -415,6 +417,7 @@ _gum_quick_core_dispose (GumQuickCore * self)
   self->abort_create_timeout_signal_fn = JS_UNDEFINED;
 
   _gum_quick_resources_dispose (self);
+  _gum_quick_promises_dispose (self);
 
   gum_quick_core_teardown_atoms (self);
 }
@@ -1171,55 +1174,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_create_cancellable)
   return wrapper;
 }
 
-typedef struct _GumQuickSleepData GumQuickSleepData;
-
-struct _GumQuickSleepData
-{
-  GSource * timer_source;
-  GSource * cancel_source;
-};
-
-static void
-gum_quick_sleep_data_free (gpointer ptr)
-{
-  GumQuickSleepData * data = ptr;
-
-  if (data->timer_source != NULL)
-  {
-    g_source_destroy (data->timer_source);
-    g_source_unref (data->timer_source);
-  }
-  if (data->cancel_source != NULL)
-  {
-    g_source_destroy (data->cancel_source);
-    g_source_unref (data->cancel_source);
-  }
-  g_slice_free (GumQuickSleepData, data);
-}
-
-static gboolean
-gum_quick_sleep_on_cancel (GCancellable * cancellable,
-                           gpointer user_data)
-{
-  GumQuickAsyncTask * task = user_data;
-  GError * error = NULL;
-
-  (void) cancellable;
-  g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
-      "sleep cancelled");
-  _gum_quick_async_task_reject_error (task, &error);
-  return G_SOURCE_REMOVE;
-}
-
 static gboolean
 gum_quick_sleep_on_timeout (gpointer user_data)
 {
-  GumQuickAsyncTask * task = user_data;
-
-  if (g_cancellable_is_cancelled (task->cancel.cancellable))
-    return gum_quick_sleep_on_cancel (task->cancel.cancellable, task);
-
-  _gum_quick_async_task_resolve (task, JS_UNDEFINED);
+  GumQuickPromise * p = user_data;
+  gum_quick_promise_resolve_js (p, JS_UNDEFINED);
   return G_SOURCE_REMOVE;
 }
 
@@ -1228,8 +1187,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_sleep)
   double ms = 0.0;
   JSValue options_val = JS_UNDEFINED;
   GumQuickAsyncCancel cancel;
-  GumQuickAsyncTask * task;
-  GumQuickSleepData * data;
+  GumQuickPromise * p;
+  GSource * timer_source;
   JSValue promise;
   guint delay;
 
@@ -1256,27 +1215,20 @@ GUMJS_DEFINE_FUNCTION (gumjs_sleep)
   if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
     return _gum_quick_promise_reject_current_exception (ctx);
 
-  task = _gum_quick_async_task_new (core, &cancel, &promise);
-  if (task == NULL)
+  p = _gum_quick_promise_new (core, NULL, &cancel,
+      GUM_QUICK_PROMISE_FLAG_NONE, &promise);
+  if (p == NULL)
     return _gum_quick_promise_reject_current_exception (ctx);
 
   delay = (ms >= (double) G_MAXINT32) ? (guint) G_MAXINT32 : (guint) trunc (ms);
 
-  data = g_slice_new0 (GumQuickSleepData);
-  data->timer_source = (delay == 0)
+  timer_source = (delay == 0)
       ? g_idle_source_new ()
       : g_timeout_source_new (delay);
-  g_source_set_callback (data->timer_source, gum_quick_sleep_on_timeout,
-      task, NULL);
-
-  data->cancel_source = g_cancellable_source_new (task->cancel.cancellable);
-  g_source_set_callback (data->cancel_source,
-      G_SOURCE_FUNC (gum_quick_sleep_on_cancel), task, NULL);
-
-  _gum_quick_async_task_set_data (task, data, gum_quick_sleep_data_free);
-
-  g_source_attach (data->timer_source, core->js_context);
-  g_source_attach (data->cancel_source, core->js_context);
+  g_source_set_callback (timer_source, gum_quick_sleep_on_timeout,
+      p, (GDestroyNotify) gum_quick_promise_unref);
+  gum_quick_promise_attach_source (p, timer_source);
+  g_source_unref (timer_source);
 
   return promise;
 }
