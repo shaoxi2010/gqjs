@@ -640,5 +640,5 @@ gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) \
    - `gum_quick_call_run_in_thread()` 的 `work_fn` 运行在 GLib 线程池中，严禁调用任何 `JS_*` 接口或无锁修改 JS 线程同步方法也在读写的共享字段（可将采集/计算结果放回 `task_data`，再由 `finish_fn` 在 JS 线程写回句柄状态）。
    - VM 进入 `flush`/卸载排空后，仍在收尾的 `DRAIN_ON_FLUSH` Promise、关闭中的资源 waiter 与 `run_in_thread` 会完成 C 资源清理与脱钩，但**不再调用 `finish_fn` 或任何用户 JS `.then`/`.catch` 回调**。
 3. **`call_async` 回调投递线程**：跨线程发起 `gum_quick_vm_call_async` 时，结果回调会派发回**发起调用时的线程默认 `GMainContext`**，调用线程需运行或迭代该上下文以接收结果。
-4. **进程级全局状态**：`Process.setenv` / `Process.chdir` 会修改整个进程状态，多线程多 VM 宿主应避免在脚本中随意修改。
+4. **进程级全局状态**：`Process.env` / `Process.setenv` / `Process.unsetenv` / `Process.setName` 均按 VM 实例隔离，多线程多 VM 宿主可安全调用；仅 `Process.chdir` 仍会修改整个进程工作目录，多线程宿主应避免随意切换 CWD。
 5. **类型安全的原生能力扩展**：所有面向硬件、驱动或业务 C 接口的扩展均可通过 `GumQuickFuncDef`、`GumQuickResource`、`GumQuickPromise`、`GumQuickBindingDef` 或独立原生 `.so` 模块（`GumQuickModuleDef`）接入，避免向脚本暴露裸内存读写与任意符号调用（见 [`examples/01_native_addon.c`](../examples/01_native_addon.c)、[`examples/03_embed_host_class.c`](../examples/03_embed_host_class.c) 与 [`examples/08_modular_daemon/main.c`](../examples/08_modular_daemon/main.c)）。

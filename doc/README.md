@@ -25,9 +25,9 @@ flowchart TD
     PublicAPI --> Bindings["原生功能绑定 bindings/"]
 
     Bindings --> B1["glib: Process, System, Path, TextEncoder/TextDecoder, Base64, KeyFile, Xml, Subprocess, Checksum/Crypto"]
-    Bindings --> B2["io: File, Fs (+Fs.Dir, Fs.watch), Stream, Socket (+MemoryTlsDatabase TLS, DatagramSocket)"]
-    Bindings --> B3["os: Os.Unix (凭证, isTty, mmap, onSignal, Socket, InputStream/OutputStream)"]
-    Bindings --> B4["dbus: DBus, DBusConnection (共享 GumQuickVariant)"]
+    Bindings --> B2["io: File, Fs (+Fs.Dir, Fs.watch), Stream, Socket (+TLS, DatagramSocket)"]
+    Bindings --> B3["os: Os.Unix (凭证, isTty, mmap, onSignal, kill, Socket, InputStream/OutputStream)"]
+    Bindings --> B4["dbus: DBus, DBusConnection (core / client / export + GumQuickVariant)"]
     Bindings --> B5["storage: SqliteDatabase, SqliteStatement, GumMemoryVfs (可选)"]
 ```
 
@@ -40,9 +40,9 @@ flowchart TD
 | `gumqjs/runtime/` | 极简内建 JS 运行时层（`AbortController`/`AbortSignal` 1:1 `GCancellable` 桥接、定时器延迟规范化、`console`、错误堆栈格式化） |
 | `js/` | 独立可选纯 JS ES 模块（`js/cli.js`、`js/dbus.js`、`js/systemd.js`，安装至 `<prefix>/share/gumqjs/`，不注入 `globalThis`，支持 `gumqjs/*.js` 裸导入） |
 | `bindings/glib/` | `Process`、`System`、`Path`、`Base64`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
-| `bindings/io/` | `File`（含异步 `openRead`/`openWrite`）、`Fs`（含 `Fs.Dir` 与 `Fs.watch`）、异步 `Stream` 与纯 IPv4/IPv6 `Socket`（含内存 CA 库 TLS 与 `DatagramSocket`） |
-| `bindings/os/` | OS 专属组件：`Os.Unix`（凭证、`isTty`、`mmap`、6 槽位 `onSignal`、`Socket`、`InputStream`/`OutputStream`），全仓唯一依赖 `gio-unix` |
-| `bindings/dbus/` | 基于 `GDBusConnection` 与共享 `gumquickvariant` 的 D-Bus 客户端/服务端/信号 |
+| `bindings/io/` | `File`（含异步 `openRead`/`openWrite`）、`Fs`（含 `Fs.Dir` 与 `Fs.watch`）、异步 `Stream` 与纯 IPv4/IPv6 `Socket`（含 GIO TLS 与 `DatagramSocket`） |
+| `bindings/os/` | OS 专属组件：`Os.Unix`（凭证、`isTty`、`mmap`、6 槽位 `onSignal`、`kill`、`Socket`、`InputStream`/`OutputStream`），全仓唯一依赖 `gio-unix` 与 POSIX 系统调用 |
+| `bindings/dbus/` | 按职责拆分为连接/槽位（`gumquickdbus.c`）、客户端（`gumquickdbus-client.c`）与服务端导出（`gumquickdbus-export.c`）的 GDBus 绑定 |
 | `bindings/storage/` | `SqliteDatabase`、`SqliteStatement` 与加锁内存 VFS（`-Dsqlite=auto|enabled|disabled` 可选编译） |
 | `tools/gqjs.c` | 独立 CLI（`run` / `eval` / `compile` / `#!/usr/bin/env gqjs` 直跑、参数透传与 Node.js 风格信号协调） |
 | `libgumqjs.map` | Linux 链接器版本脚本，限制 `libgumqjs.so` 仅导出公开 `gum_quick_*`/`JS_*` ABI 符号 |

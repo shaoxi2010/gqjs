@@ -39,20 +39,20 @@
 | 模块 | `[async]`（返回 `Promise`，需 `await`） | `[callback]`（事件/定时回调） | `[sync]`（同步直接返回） |
 | :--- | :--- | :--- | :--- |
 | **全局基础 / 取消与计时** | **`sleep(ms, opts?)`** | `setTimeout`、`setInterval`、`setImmediate`、`queueMicrotask`、`Script.nextTick` | `clearTimeout`、`clearInterval`、`clearImmediate`、`console.*`、`performance.now/timeOrigin`、`AbortController`/`AbortSignal`、`gc`、`TextEncoder`/`TextDecoder`（可选独立模块：`js/cli.js`） |
-| **`Script` / ESM** | **`Script.load(name, src)`**、**动态 `import()`** | `Script.nextTick` | `Script.evaluate`、`pin`/`unpin`、静态磁盘 `import`、`import.meta.{url,dirname}` |
+| **`Script` / ESM** | **`Script.load(name, src)`**、**动态 `import()`** | `Script.nextTick` | `Script.evaluate`、`pin`/`unpin`、静态磁盘 `import`（含 `file://`）、`import.meta.{url,dirname,filename}` |
 | **`File`** | **`File.readContents(path, opts?)`**、**`File.replaceContents(path, data, opts?)`**、**`File.openRead(path, opts?)`**、**`File.openWrite(path, opts?)`** | — | `File.readAllBytes`/`readAllText`/`writeAllBytes`/`writeAllText`、`new File()` 全部同步分块/随机流方法 |
 | **`Fs`** | — | **`Fs.watch(path, cb, opts?)`**（返回 `FileMonitor`，调 `.cancel()` / `.setRateLimit()`） | `Fs.exists`/`stat`/`statfs`/`listDir`/`openDir`/`Fs.Dir`/`mkdir`/`mkdtemp`/`rmdir`/`unlink`/`remove`/`rename`/`copyFile`/`chmod`/`symlink`/`readLink` |
 | **`KeyFile`** | **`kf.save(path, opts?)`** | — | `new KeyFile`、`loadFromFile`/`loadFromData`/`toData`/`saveSync`/`getStartGroup`/`setListSeparator`/`removeComment` 及全部 `get*`/`set*`/`has*`/`remove*` |
 | **`Xml`** | — | `Xml.parseStream`（同步流式事件回调） | `Xml.parse`、`parseFile`、`stringify`、`escape`、`find`、`findAll`、`textOf` |
-| **`Subprocess`** | **`Subprocess.exec(argv, opts?)`**（支持 `encoding: 'utf8'\|'binary'`）、**`proc.wait(opts?)`**（及 `proc.stdin`/`stdout`/`stderr` 流方法） | — | `Subprocess.spawn(argv, opts?)`、`shellQuote`、`parseArgv`、`proc.pid`/`stdin`/`stdout`/`stderr`/`sendSignal`/`forceExit` |
+| **`Subprocess`** | **`Subprocess.exec(argv, opts?)`**（支持 `encoding: 'utf8'\|'binary'`、`maxBuffer`）、**`proc.wait(opts?)`**（及 `proc.stdin`/`stdout`/`stderr` 流方法） | — | `Subprocess.spawn(argv, opts?)`、`shellQuote`、`parseArgv`、`proc.pid`/`stdin`/`stdout`/`stderr`/`close`/`forceExit` |
 | **`Stream`** | **`input.read`/`readAll`/`close`**、**`output.write`/`writeAll`/`close`**、**`io.close`**（读写均支持 `{ signal, timeout }`） | — | `io.input`/`io.output`（Unix fd 流见 `Os.Unix.InputStream` / `OutputStream`） |
-| **`Socket`** | **`Socket.listen`**、**`Socket.connect`**、**`Socket.bind`**、**`Socket.resolve`**、**`Socket.reverseResolve`**、**`listener.accept`/`close`**、**`conn.setNoDelay`**、**`dgram.send`/`receive`/`close`**（均支持 `{ signal, timeout }`） | — | `Socket.tlsSupported`、`listener.port`/`path`、`conn.setKeepAlive`/`setTimeout`/`localAddress`/`peerAddress`/`fd`、`dgram.localAddress`/`port`/`path`/`fd`/`setBroadcast`/`setMulticast*`/`join|leaveMulticastGroup` |
+| **`Socket`** | **`Socket.listen`**、**`Socket.connect`**、**`Socket.bind`**、**`Socket.resolve`**、**`Socket.reverseResolve`**、**`listener.accept`/`close`**、**`dgram.send`/`receive`/`close`**（均支持 `{ signal, timeout }`） | — | `Socket.tlsSupported`、`listener.port`/`path`、`conn.setNoDelay`/`setKeepAlive`/`setTimeout`/`alpnProtocol`/`localAddress`/`peerAddress`/`fd`、`dgram.localAddress`/`port`/`path`/`fd`/`setBroadcast`/`setMulticast*`/`join|leaveMulticastGroup` |
 | **`Variant`** | — | — | **全部 `[sync]`**（`new Variant(type, value)`、`Variant.from`/`fromBytes`/`parse`、`.type`/`.isContainer`/`.length`/`.unpack()`/`.getChild()`/`.children()`/`.lookup()`/`.equals()`/`.toString()`/`.toBytes()`、`for..of`） |
-| **`DBus`** | **`DBus.session`/`system`**、**`bus.call`**（支持 `noAutoStart`/`allowInteractiveAuthorization`）、**`bus.ownName`**（`session`/`system`/`call` 均支持 `{ signal, timeout }`，`exportObject` 导出方法支持 `async`） | **`bus.subscribeSignal`**（2 参 `(payload, meta)` + `arg0` 过滤）、**`bus.watchName`**、**`bus.exportObject`**（被动回调处理器） | `bus.uniqueName`/`isClosed`、`bus.emitSignal`、`unsubscribeSignal`/`unownName`/`unwatchName`/`unexportObject`（可选独立模块：`gumqjs/dbus.js`） |
-| **`Process`** | *(借助 `getStdin`/`getStdout`/`getStderr` 返回的异步流)* | — | `getPid`/`getTid`/`getCwd`/`chdir`/`getName`/`setName`/`getenv`/`setenv`/`unsetenv`/`listenv`、`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`（systemd 通知见独立模块 `gumqjs/systemd.js`） |
-| **`Os.Unix`** | **`Os.Unix.Socket.listen`/`connect`/`bind`**（及 `Os.Unix.InputStream`/`OutputStream` 异步流） | **`Os.Unix.onSignal(sig, cb)`**（返回 `SignalWatcher`，调 `.cancel()` 停止） | `getUid`/`getEuid`/`getGid`/`getEgid`、`isTty(fd)`、`mmap(path)`、`Os.Unix.Socket.{type,localAddress,peerAddress}(fd)`、`new Os.Unix.InputStream(fd, opts?)`/`OutputStream(fd, opts?)` |
-| **`System` / `Path` / `Base64` / `Crypto` / `Checksum`** | — | — | **全部 `[sync]`**（含 `Crypto.hmac`） |
-| **`SqliteDatabase`** | — | — | **全部 `[sync]`**（`open`/`openInline`/`exec`/`prepare`/`dump`/`close`、`stmt.*`） |
+| **`DBus`** | **`DBus.session`/`system`**、**`bus.call`**（支持 `noAutoStart`/`allowInteractiveAuthorization`）、**`bus.ownName`**（均支持 `{ signal, timeout }`，`exportObject` 导出方法支持 `async`） | **`bus.subscribeSignal`**（2 参 `(payload, meta)` + `arg0` 过滤）、**`bus.watchName`**、**`bus.exportObject`**（被动回调处理器） | `DBus.currentInvocation`、`bus.uniqueName`/`isClosed`、`bus.emitSignal`、`unsubscribeSignal`/`unownName`/`unwatchName`/`unexportObject`（可选独立模块：`gumqjs/dbus.js`） |
+| **`Process`** | *(借助 `getStdin`/`getStdout`/`getStderr` 返回的异步流)* | — | `Process.env`、`getPid`/`getTid`/`getCwd`/`chdir`/`getName`/`setName`/`getenv`/`setenv`/`unsetenv`/`listenv`、`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`（systemd 通知见独立模块 `gumqjs/systemd.js`） |
+| **`Os.Unix`** | **`Os.Unix.Socket.listen`/`connect`/`bind`**（及 `Os.Unix.InputStream`/`OutputStream` 异步流） | **`Os.Unix.onSignal(sig, cb, opts?)`**（返回 `SignalWatcher`，调 `.cancel()` 停止） | `getUid`/`getEuid`/`getGid`/`getEgid`、`isTty(fd)`、`kill(pid[, sig])`、`mmap(path)`、`Os.Unix.Socket.{type,localAddress,peerAddress}(fd)`、`new Os.Unix.InputStream(fd, opts?)`/`OutputStream(fd, opts?)` |
+| **`System` / `Path` / `Base64` / `Crypto` / `Checksum`** | — | — | **全部 `[sync]`**（含 `Crypto.hmac`/`Crypto.Hmac`/`Crypto.timingSafeEqual`、`Path.{normalize,resolve,extname}`） |
+| **`SqliteDatabase`** | — | — | **全部 `[sync]`**（`open`/`openInline`/`busyTimeout`/`exec`/`prepare`/`dump`/`close`、`stmt.*` 含 `stmt.close()`） |
 | **C 宿主扩展** | 宿主调用 `gum_quick_call_new_promise()` / `gum_quick_call_new_cancellable_promise()` 返回的任意函数 | 宿主保存 `GumQuickCallback` 触发的回调 | 宿主普通 `GumQuickFunc` 返回值 |
 
 > **结构化错误约定（类 Node.js）**：所有经 GLib / GIO / POSIX `errno` 与 GDBus 产生的异常对象均自动挂载结构化元信息，可直接程序化分支处理而无需正则匹配错误文本：
@@ -68,10 +68,12 @@
 
 全局日志对象，所有输出均通过类型化日志回调直接送达宿主（在 `gqjs` CLI 中，`log`/`info`/`debug` 输出至 `stdout`，`warn`/`error` 输出至 `stderr`）：
 
-- `console.log(...args)` / `console.info(...args)` — `level: 'info'`
+- `console.log(...args)` / `console.info(...args)` — `level: 'info'`（支持 `%s`/`%d`/`%i`/`%f`/`%o`/`%O`/`%j`/`%%` printf 风格格式化占位符）
 - `console.debug(...args)` — `level: 'debug'`
 - `console.warn(...args)` — `level: 'warning'`
 - `console.error(...args)` — `level: 'error'`
+- `console.trace(...args)` — 输出消息与当前调用堆栈
+- `console.group(...args)` / `console.groupCollapsed(...args)` / `console.groupEnd()` / `console.clear()` — 缩进分组与清屏占位
 - `console.dir(value)` / `console.table(data)` — 格式化检查对象或键值表
 - `console.assert(condition, ...args)` — 条件为假时以 `error` 级别输出 `Assertion failed`
 - `console.count(label = 'default')` / `console.countReset(label = 'default')` — 命名计数器
@@ -89,16 +91,16 @@ console.timeEnd('init');
 ### 1.2 定时器、异步等待 `sleep` 与取消信号 (`AbortController` / `AbortSignal`) `[async]` / `[callback]` / `[sync]`
 
 - **`[async]`** `sleep(ms: number, options?: AbortSignal | { signal?: AbortSignal, timeout?: number }): Promise<void>` — 非阻塞异步等待 `ms` 毫秒，支持通过 `AbortSignal` 或 `timeout` 提前取消
-- `[callback]` `setTimeout(fn, delay = 0, ...args): number` / `[sync]` `clearTimeout(id): boolean`
-- `[callback]` `setInterval(fn, delay, ...args): number` / `[sync]` `clearInterval(id): boolean`
-- `[callback]` `setImmediate(fn, ...args): number` / `[sync]` `clearImmediate(id): boolean`
+- `[callback]` `setTimeout(fn, delay = 0, ...args): number` / `[sync]` `clearTimeout(id): void`
+- `[callback]` `setInterval(fn, delay, ...args): number` / `[sync]` `clearInterval(id): void`
+- `[callback]` `setImmediate(fn, ...args): number` / `[sync]` `clearImmediate(id): void`
 - `[callback]` `queueMicrotask(fn)` / `Script.nextTick(fn, ...args)` — 微任务与本轮末尾调度
 - `[sync]` `performance.now(): number` / `performance.timeOrigin: number` — 高精度单调毫秒计时
 - **`AbortController`** / **`AbortSignal`**（极简原生实现，无 DOM 依赖，默认错误为带 `name: 'AbortError' | 'TimeoutError'` 与 `code: 'ABORT_ERR' | 'TIMEOUT_ERR'` 的标准 `Error`）：
   - `controller.signal`、`controller.abort(reason?)`
-  - `signal.aborted`、`signal.reason`、`signal.onabort`、`signal.throwIfAborted()`、`signal.addEventListener('abort', fn, opts?)` / `removeEventListener('abort', fn)`
+  - `signal.aborted`、`signal.reason`、`signal.onabort`、`signal.throwIfAborted()`、`signal.addEventListener('abort', fnOrListener, { signal? }?)` / `removeEventListener('abort', fnOrListener)`（支持 `{ handleEvent }` 监听器、按注册顺序触发，并支持通过 `options.signal` 自动解绑）
   - `AbortSignal.abort(reason?)`、`AbortSignal.timeout(ms)`（仅在存在监听者期间保活事件循环，不会拖慢进程退出）、`AbortSignal.any(signals)`
-  - 全部 GIO 异步操作（`Socket.*`、`Os.Unix.Socket.*`、`Stream.*`、`Subprocess.exec/wait`、`DBus.session/system/call`、`File.{readContents,replaceContents,openRead,openWrite}`、`KeyFile.save`、`sleep`）均支持单次操作级 `{ signal, timeout }`，底层通过级联 `GCancellable` 独立取消而不影响所属连接或对象继续复用
+  - 全部 GIO 异步操作（`Socket.*`、`Os.Unix.Socket.*`、`Stream.*`、`Subprocess.exec/wait`、`DBus.session/system/call/ownName`、`File.{readContents,replaceContents,openRead,openWrite}`、`KeyFile.save`、`sleep`）均支持单次操作级 `{ signal, timeout }`，底层通过每 Promise 独立子 `GCancellable` 级联取消而不影响所属连接或对象继续复用
 
 ```js
 const ac = new AbortController();
@@ -180,9 +182,10 @@ console.log(cli.values, cli.namedPositionals);
   - 优先查找已通过 `Script.load()` 注册的虚拟模块与 C 宿主预加载的原生模块；
   - 磁盘无后缀模块依次尝试精确路径、`.js`、`.mjs`、`.<SOABI>.so`、`.so` 与目录 `/index.{js,mjs,<SOABI>.so,so}`；显式 `.so` 导入优先匹配 `<stem>.<SOABI>.so` 再回退 `<stem>.so`，并全部经 `realpath` 规范化确保 ESM 单例语义；
   - 原生 `.so` 模块在 `gqjs` CLI 中默认开启，在嵌入式 `GumQuickVm` 中默认关闭（可按需由宿主开启白名单或显式预加载）。
-- **`import.meta`**：所有 ES Module 均自动注入：
+- **`import.meta`**：所有 ES Module 均自动注入（同时支持 `import 'file:///...'` URI 形式）：
   - `import.meta.url: string`（如 `'file:///path/to/app.js'`）
   - `import.meta.dirname: string`（如 `'/path/to'`）
+  - `import.meta.filename: string`（如 `'/path/to/app.js'`）
 
 ### 2.1 `Script` 静态属性与方法
 
@@ -227,11 +230,12 @@ gc();
 | :--- | :---: | :--- | :--- |
 | `Process.getPid()` / `Process.getTid()` | `[sync]` | `number` | 当前进程 PID / 线程 OS TID |
 | `Process.getCwd()` / `Process.chdir(path)` | `[sync]` | `string` / `void` | 获取 / 切换当前工作目录（多线程宿主慎用 `chdir`） |
-| `Process.getName()` / `Process.setName(name)` | `[sync]` | `string \| null` / `void` | 获取 / 设置进程程序名 |
-| `Process.getenv(name)` | `[sync]` | `string \| null` | 读取环境变量 |
-| `Process.setenv(name, value, overwrite = true)` | `[sync]` | `boolean` | 设置环境变量（多线程宿主慎用） |
-| `Process.unsetenv(name)` | `[sync]` | `void` | 删除环境变量 |
-| `Process.listenv()` | `[sync]` | `string[]` | 列出所有环境变量名 |
+| `Process.getName()` / `Process.setName(name)` | `[sync]` | `string \| null` / `void` | 获取 / 设置当前 VM 隔离的进程程序名（不污染进程全局状态） |
+| `Process.env` | `[sync]` | `Record<string, string>` Proxy | 类 Node.js 环境变量代理对象（读写删/`in`/`Object.keys`/解构展开均走线程安全 per-VM `env_overrides`，自动透传给本 VM 启动的 `Subprocess`，不修改进程全局 `environ`） |
+| `Process.getenv(name)` | `[sync]` | `string \| null` | 读取当前 VM 视图下的环境变量 |
+| `Process.setenv(name, value, overwrite = true)` | `[sync]` | `boolean` | 设置当前 VM 环境变量（线程安全，多 VM 互相隔离） |
+| `Process.unsetenv(name)` | `[sync]` | `void` | 在当前 VM 视图中删除环境变量（不修改进程全局 `environ`） |
+| `Process.listenv()` | `[sync]` | `string[]` | 列出当前 VM 视图下所有环境变量名 |
 | `Process.getArgs()` | `[sync]` | `string[]` | 获取传给脚本的命令行参数数组（`gqjs script.js ...` 或宿主 `gum_quick_vm_set_args` 注入） |
 | `Process.getScriptPath()` | `[sync]` | `string \| null` | 获取当前运行脚本的绝对路径（`eval` 模式返回 `null`） |
 | `Process.exit(code?)` | `[sync]` | `never` | **宿主安全退出**：设置退出码（省略则保留当前 `exitCode`，默认 `0`）、立即以不可捕获异常中止当前 VM 并退出事件循环（**永不调用 libc `exit()`**，不会触发错误回调） |
@@ -247,22 +251,22 @@ gc();
 | `Os.Unix.getUid()` / `getEuid()` / `getGid()` / `getEgid()` | `[sync]` | `number` | 当前进程真实/有效 UID 与 GID |
 | `Os.Unix.isTty(fd)` | `[sync]` | `boolean` | 检测文件描述符（如 `0`/`1`/`2`）是否连接交互终端（`isatty(fd) !== 0`） |
 | `Os.Unix.mmap(path)` | `[sync]` | `ArrayBuffer` | Unix 零拷贝映射（`open(O_RDONLY \| O_CLOEXEC \| O_NONBLOCK)` + `MAP_PRIVATE` COW；非普通文件如目录/FIFO/设备分别报 `EISDIR`/`EINVAL`，不阻塞；只读文件与运行中二进制均可零拷贝映射且不触发 `IN_CLOSE_WRITE`/`ETXTBSY`，0 字节返回空 `ArrayBuffer`） |
-| `Os.Unix.onSignal(sig, callback)` | `[callback]` | `SignalWatcher` | 监听 Unix 信号，`sig` 支持名称（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）或正整数信号编号；返回 `{ isCancelled, cancel() }` 句柄 |
-| `Os.Unix.Socket.listen(opts)` / `connect(opts)` / `bind(opts)` | `[async]` | `SocketListener` / `SocketConnection` / `DatagramSocket` | Unix 域流式监听/连接与数据报绑定（`opts`: `{ path?, type?: 'path'\|'abstract'\|'abstract-padded'\|'anonymous', backlog?, tls?, reuseAddress?, signal?, timeout? }`） |
-| `Os.Unix.Socket.type(fd)` / `localAddress(fd)` / `peerAddress(fd)` | `[sync]` | `string \| null` / `{ ip, port } \| { path } \| null` | 基于已打开 Unix 套接字描述符探测协议类型（`'tcp'`/`'udp'`/`'tcp6'`/`'udp6'`/`'unix:stream'`/`'unix:dgram'`）与本地/对端地址 |
-| `new Os.Unix.InputStream(fd, options?)` / `OutputStream(fd, options?)` | `[sync]` 构造 / `[async]` I/O | `InputStream` / `OutputStream` | 将任意已打开的 Unix 文件描述符（管道、串口、socket 等）包装为异步流；`options` 可省略或传 `{ autoClose?: boolean }`（默认 `false`） |
+| `Os.Unix.onSignal(sig, callback, options?)` | `[callback]` | `SignalWatcher` | 监听 Unix 信号，`sig` 支持名称（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）或正整数信号编号；回调接收信号名 `callback(sigName)`；可选 `{ once?: boolean }`；返回 `{ isCancelled, cancel() }` 句柄 |
+| `Os.Unix.kill(pid, signal = 'SIGTERM')` | `[sync]` | `void` | 向指定正整数 `pid` 发送 POSIX 信号（`signal` 支持 `'SIGTERM'`/`'SIGKILL'`/`'SIGINT'` 等信号名、正整数信号编号，或 `0` 用于进程存活探测；`pid <= 0` 拒绝） |
+| `Os.Unix.Socket.listen(opts)` / `connect(opts)` / `bind(opts)` | `[async]` | `SocketListener` / `SocketConnection` / `DatagramSocket` | Unix 域流式监听/连接与数据报绑定（`opts`: `{ path?, type?: 'path'\|'abstract'\|'abstract-padded'\|'anonymous', backlog?, tls?, reuseAddress?, signal?, timeout? }`；关闭路径型 Unix listener/datagram 时自动 `unlink` 套接字文件） |
+| `Os.Unix.Socket.type(fd)` / `localAddress(fd)` / `peerAddress(fd)` | `[sync]` | `string \| null` / `{ ip, port } \| { path, type } \| null` | 基于已打开 Unix 套接字描述符探测协议类型（`'tcp'`/`'udp'`/`'tcp6'`/`'udp6'`/`'unix:stream'`/`'unix:dgram'`）与本地/对端地址 |
+| `new Os.Unix.InputStream(fd, options?)` / `OutputStream(fd, options?)` | `[sync]` 构造 / `[async]` I/O | `InputStream` / `OutputStream` | 将任意已打开的 Unix 文件描述符（管道、串口、socket 等）包装为异步流（校验 `fcntl(F_GETFD)` 并设 `O_NONBLOCK`）；`options` 可省略或传 `{ autoClose?: boolean }`（默认 `false`） |
 
 **`Os.Unix.onSignal` 退订、保活与 CLI 信号语义**：
 - 活跃期间自动保活事件循环；
-- 调用 `watcher.cancel()`（幂等，支持在回调内部重入调用）或回调**严格返回 `false`** 即可取消监听；
+- 调用 `watcher.cancel()`（幂等，支持在回调内部重入调用）或传 `{ once: true }` 即可取消监听（遵循 Node.js `process.on` 语义，忽略回调返回值）；
 - 在 `gqjs` CLI 中采用与 Node.js 一致的信号语义：当脚本注册了活跃的 `'SIGINT'` 或 `'SIGTERM'` 监听器时，信号将交给 JS 回调处理（可完成异步清理后自行调用 `Process.exit(code)`）；若无活跃监听器（或所有监听器取消后），`gqjs` 执行默认优雅中断退出。
 
 ```js
-const sig = Os.Unix.onSignal('SIGUSR1', () => {
-  console.log('收到 SIGUSR1，重新加载配置');
-  return false; // 自动取消监听
+const sig = Os.Unix.onSignal('SIGUSR1', sigName => {
+  console.log(`收到 ${sigName}，重新加载配置`);
+  sig.cancel(); // 或注册时传 { once: true }
 });
-// 也可显式取消：sig.cancel();
 ```
 
 **systemd 通知模块（独立可选 `gumqjs/systemd.js`）**：
@@ -285,8 +289,10 @@ const sig = Os.Unix.onSignal('SIGUSR1', () => {
 
 | 方法 | 返回类型 | 说明 |
 | :--- | :--- | :--- |
-| `Path.join(...parts)` | `string` | 使用平台路径分隔符拼接路径 |
-| `Path.basename(path)` / `Path.dirname(path)` | `string` | 提取文件名 / 父目录 |
+| `Path.join(...parts)` | `string` | 拼接路径并自动规范化消解 `.` / `..` 与多余分隔符（无参或空结果返回 `'.'`） |
+| `Path.normalize(path)` | `string` | 纯词法规范化路径（消解 `.`、`..` 与连续分隔符，保留合法根前缀） |
+| `Path.resolve(...parts)` | `string` | 从右向左将路径片段解析为绝对路径（不足时以 `Process.getCwd()` 为基准） |
+| `Path.basename(path, ext?)` / `Path.dirname(path)` / `Path.extname(path)` | `string` | 提取文件名（支持剥离可选 `ext` 后缀，空串返 `''`）/ 父目录（自动忽略尾部 `/`）/ 扩展名 |
 | `Path.isAbsolute(path)` | `boolean` | 判断是否为绝对路径 |
 | `Path.canonicalize(path, relativeTo = null)` | `string` | 词法规范化路径（消除 `..`/`.`；**`relativeTo` 若非 `null` 必须为绝对路径**） |
 | `Path.getHomeDir()` / `Path.getTmpDir()` | `string` | 用户主目录 / 临时目录 |
@@ -304,6 +310,8 @@ const sig = Os.Unix.onSignal('SIGUSR1', () => {
 | `Crypto.getRandomValues(typedArray)` | `TypedArray` | 原地填充整数 `TypedArray` 的 CSPRNG 随机字节（单次上限 65536 字节，超限抛 `RangeError`） |
 | `Crypto.hash(type, data)` | `string` | 一步计算摘要（等同 `Checksum.compute(type, data)`） |
 | `Crypto.hmac(type, key, data)` | `string` | 基于 GLib `GHmac` 一步计算 HMAC 十六进制摘要（`key`/`data` 均支持字符串或二进制） |
+| `new Crypto.Hmac(type, key)` | `Hmac` | 流式 HMAC 实例，支持 `.update(data)`、`.getString()`、`.getDigest()` |
+| `Crypto.timingSafeEqual(a, b)` | `boolean` | 常量时间比较两个等长二进制缓冲（`ArrayBuffer` / `TypedArray` / `DataView`），长度不同抛 `RangeError` |
 
 ---
 
@@ -367,13 +375,13 @@ interface XmlElement {
 
 - **解析与流式事件**：
   - `Xml.parse(text: string, options?): XmlElement` — 解析完整 UTF-8 XML 文档并返回根元素（禁止多根元素、重复属性、空文档与嵌入 NUL；相邻文本与实体自动合并为单个字符串）。
-  - `Xml.parseFile(path: string, options?): XmlElement` — 直接从磁盘读取并解析 UTF-8 XML 文件。
+  - `Xml.parseFile(path: string, options?): XmlElement` — 直接从磁盘读取并解析 UTF-8 XML 文件（单文件大小上限 32 MiB）。
   - `Xml.parseStream(text: string, handlers, options?): void` — SAX 风格流式解析。`handlers` 支持可选回调 `startElement(name, attrs)`、`endElement(name)`、`text(content)`、`passthrough(raw)`（接收注释、`<?...?>` 处理指令与未展开的 CDATA）；任意回调中 `throw` 都会立即中止解析并原样透传该 JS 异常。
   - `options`（可选，三者通用）：
     - `preserveWhitespace?: boolean`（默认 `false`：跳过仅由空白组成的缩进节点，保留非空白文本与混合内容的原始空格）
     - `treatCdataAsText?: boolean`（默认 `true`：将 `<![CDATA[...]]>` 解包并入文本；设为 `false` 时交由 `passthrough`）
     - `ignoreQualified?: boolean`（默认 `false`：设为 `true` 时忽略带 `ns:` 前缀的标签和属性）
-    - `maxDepth?: number`（默认 `256`，上限 `4096`）
+    - `maxDepth?: number`（默认 `256`，上限 `512`）
 - **序列化与转义**：
   - `Xml.stringify(node: XmlElement, options?): string` — 将元素树序列化为 XML 字符串（自动校验合法标签/属性名、转义文本与属性中的特殊字符及换行/制表符、并防止循环引用）。
     - `options.indent?: number | string`（默认紧凑不缩进；传 `2` 或 `'\t'` 启用缩进，且仅对纯元素容器换行缩进，不破坏叶文本与混合内容）
@@ -450,21 +458,22 @@ console.log(restored.equals(dict));          // true
     - `env?: Record<string, string | null>` — 覆盖环境变量（值为 `null`/`undefined` 表示取消该变量）
     - `clearEnv?: boolean` — 设为 `true` 时先清空继承环境再应用 `env`
     - `stdin?: string | ArrayBuffer | ArrayBufferView` — 一次性写入子进程标准输入并关闭 stdin 管道
-    - `encoding?: 'utf8' | 'binary'` — 输出解码方式（默认 `'utf8'`）
+    - `encoding?: 'utf8' | 'binary'` — 输出解码方式（默认 `'utf8'`，采用 WHATWG 替代字符规范解码）
+    - `maxBuffer?: number` — `stdout`/`stderr` 各自捕获字节上限（默认 `16 * 1024 * 1024` 即 16 MiB；传 `0` 表示不限制）
     - `signal?: AbortSignal` / `timeout?: number` — 单次取消或超时（毫秒）
 - `[sync]` `Subprocess.spawn(argv: string[], options?): Subprocess`
-  - 同步启动子进程，返回 `Subprocess` 实例：
-    - `options`（可选）：`cwd`、`env`、`clearEnv`、以及标准 I/O 重定向：
+  - 同步启动子进程（100% 纯 GIO 跨平台实现），返回 `Subprocess` 实例：
+    - `options`（可选）：`cwd`、`env`、`clearEnv`、`killOnDrop?: boolean`（默认 `false`，仿 Rust `std::process::Child`——丢弃句柄/VM 卸载时不强杀子进程；设为 `true` 时在丢弃或卸载时调用 `forceExit`），以及标准 I/O 重定向：
       - `stdin?: 'null' | 'inherit' | 'pipe'`（默认 `'null'`）
       - `stdout?: 'inherit' | 'pipe' | 'null'`（默认 `'inherit'`）
       - `stderr?: 'inherit' | 'pipe' | 'null' | 'merge'`（默认 `'inherit'`；`'merge'` 将 stderr 合并至 stdout）
-    - `[sync]` `proc.pid: string | null` — 只读属性，子进程 PID 字符串（退出后为 `null`）
+    - `[sync]` `proc.pid: number` — 只读属性，持久化子进程正整数 PID（进程退出后仍保留）
     - `[sync]` `proc.stdin: OutputStream | null` — 仅 `stdin: 'pipe'` 时非 `null`（异步 `.write`/`.writeAll`/`.close`）
     - `[sync]` `proc.stdout: InputStream | null` — 仅 `stdout: 'pipe'` 时非 `null`（异步 `.read`/`.readAll`/`.close`）
     - `[sync]` `proc.stderr: InputStream | null` — 仅 `stderr: 'pipe'` 时非 `null`
     - **`[async]`** `proc.wait(options?: { signal?, timeout? }): Promise<number>` — 异步等待退出并返回退出码
-    - `[sync]` `proc.sendSignal(signum: number): void` — 向子进程发送信号（如 `15` `SIGTERM`）
-    - `[sync]` `proc.forceExit(): void` — 立即强杀子进程（`SIGKILL`）
+    - **`[async]`** `proc.close(): Promise<void>` — 关闭子进程句柄与关联子流
+    - `[sync]` `proc.forceExit(): void` — 立即强杀子进程（跨平台 GIO `g_subprocess_force_exit`；若需发送特定 POSIX 信号，请调用 `Os.Unix.kill(proc.pid, 'SIGTERM')`）
 - **Shell 命令行辅助 `[sync]`**：
   - `[sync]` `Subprocess.shellQuote(raw: string): string` — POSIX Shell 安全单引号转义
   - `[sync]` `Subprocess.parseArgv(cmd: string): string[]` — 按 POSIX Shell 语法拆分命令行为参数数组
@@ -523,17 +532,17 @@ console.log('最终摘要:', cs.getString());
   - `[sync]` `File.readAllBytes(path): ArrayBuffer`（零拷贝封装）
   - `[sync]` `File.readAllText(path): string`（RFC 3629 严格 UTF-8 校验，允许 `/proc/<pid>/cmdline` 等含嵌入式 `\0` 的文本）
   - **`[async]`** `File.readContents(path, options?): Promise<ArrayBuffer | string>`（异步整文件读取，类似 Node.js `fs.promises.readFile`：省略或 `'binary'` 返回 `ArrayBuffer`，传 `'utf8'` 或 `{ encoding: 'utf8', signal?, timeout? }` 返回 UTF-8 字符串）
-  - `[sync]` `File.writeAllBytes(path, bytes): void`（原子写，`bytes` 须为二进制类型，不接受 `string`）
-  - `[sync]` `File.writeAllText(path, text): void`（原子写完整 UTF-8 文本，保留嵌入式 `\0`）
+  - `[sync]` `File.writeAllBytes(path, bytes, options?: { atomic?: boolean }): void`（默认原地覆写以兼容 `/sys`/`/proc` 与保留软链；传 `{ atomic: true }` 切换临时文件原子替换；`bytes` 须为二进制类型，不接受 `string`）
+  - `[sync]` `File.writeAllText(path, text, options?: { atomic?: boolean }): void`（默认原地覆写完整 UTF-8 文本，保留嵌入式 `\0`；传 `{ atomic: true }` 切换原子替换）
   - **`[async]`** `File.replaceContents(path, data, options?: { makeBackup?, private?, signal?, timeout? }): Promise<void>`（异步原子替换写，需 `await`，`data` 支持字符串或二进制；`private: true` 设 `G_FILE_CREATE_PRIVATE` 仅当前用户可读，`makeBackup: true` 生成 `~` 备份）
   - **`[async]`** `File.openRead(path, options?: { signal?, timeout? }): Promise<InputStream>`（基于 GIO `g_file_read_async` 打开标准跨平台异步输入流，适合大文件非阻塞分块读取）
   - **`[async]`** `File.openWrite(path, options?: { append?, makeBackup?, private?, signal?, timeout? }): Promise<OutputStream>`（基于 GIO `g_file_replace_async` / `g_file_append_to_async` 打开标准跨平台异步输出流，`append: true` 追加写入且不可与 `makeBackup: true` 同用；默认替换写入使用 `G_FILE_CREATE_REPLACE_DESTINATION` 并支持 `makeBackup`/`private`）
-- **流式句柄 `new File(path, mode)` `[sync]`**（封装 C `fopen`，如 `'r'`, `'w'`, `'a+'`, `'rb'`）：
-  - `f.tell(): number` / `f.seek(offset, whence = File.SEEK_SET): number`
+- **流式句柄 `new File(path, mode)` `[sync]`**（封装 C `fopen`，如 `'r'`, `'w'`, `'a+'`, `'rb'`，拒绝目录路径）：
+  - `f.tell(): number` / `f.seek(offset, whence = File.SEEK_SET): number`（支持 64 位偏移并返回定位后的新偏移量）
   - `f.readBytes(n?): ArrayBuffer` / `f.readText(n?): string`（省略 `n` 读至文件尾）
-  - `f.readLine(): string`（保留行尾 `\n`，EOF 返回 `''`）
+  - `f.readLine(): string | null`（保留行尾 `\n` 与嵌入式 `\0`，EOF 返回 `null`）
   - `f.write(data): void`（支持字符串或二进制）
-  - `f.flush(): void` / `f.close(): void`（注意：`close()` 不可重复调用）
+  - `f.flush(): void` / `f.close(): void`（幂等）
 
 ```js
 await File.replaceContents('/tmp/demo.txt', 'line1\nline2\n');
@@ -555,7 +564,7 @@ try {
 | `Fs.listDir(path): string[]` | 列出目录下所有条目名（不含 `.` 和 `..`） |
 | `Fs.openDir(path): Fs.Dir` | 打开目录流迭代器（等同 `new Fs.Dir(path)` / `Fs.Dir.open(path)`） |
 | `Fs.mkdir(path, mode = 0o755)` | 递归创建目录（类似 `mkdir -p`，已存在不报错） |
-| `Fs.mkdtemp(tmpl = null): string` | 在系统临时目录创建唯一目录（如 `'app-XXXXXX'`） |
+| `Fs.mkdtemp(prefix = null): string` | 创建唯一临时目录：传带路径前缀（如 `'/data/work-'`）可在同分区创建，仅传名称或模板（如 `'app-XXXXXX'`）则在系统临时目录下创建 |
 | `Fs.rmdir(path)` / `Fs.unlink(path)` / `Fs.remove(path)` | 删除空目录 / 删除文件 / 删除文件或空目录 |
 | `Fs.rename(oldPath, newPath)` / `Fs.copyFile(src, dst, overwrite = true)` | 重命名 / 复制文件 |
 | `Fs.chmod(path, mode)` | 修改文件或目录权限（切换工作目录请用 `Process.chdir(path)`） |
@@ -615,10 +624,11 @@ const mon = Fs.watch('/tmp/conf.d', (ev, p) => {
 ```js
 const listener = await Socket.listen({
   family: 'ipv4',       // null(默认) | 'ipv4' | 'ipv6'
-  host: '127.0.0.1',    // IP 字面量（非域名），null 则按 family 绑定通配地址
+  host: '127.0.0.1',    // IP 字面量或 'localhost'，null 则按 family 绑定通配地址
   port: 0,              // 0 表示内核自动分配端口
   backlog: 10,          // 监听队列长度
-  tls: null,            // 可选 GIO TLS 服务端: { cert?|certFile?, key?|keyFile?, ca?|caFile?, authMode?: 'none'|'requested'|'required', rejectUnauthorized? }
+  ipv6Only: undefined,  // 仅 IPv6 监听时可选设置 IPV6_V6ONLY
+  tls: null,            // 可选 GIO TLS 服务端: { cert?|certFile?, key?|keyFile?, ca?|caFile?, alpnProtocols?, authMode?: 'none'|'requested'|'required', rejectUnauthorized? }
   signal: undefined,    // 可选 AbortSignal
   timeout: undefined,   // 可选超时毫秒数
 });
@@ -633,18 +643,20 @@ const listener = await Socket.listen({
 ```js
 const conn = await Socket.connect({
   family: 'ipv4',       // null | 'ipv4' | 'ipv6'
-  host: 'localhost',    // 主机名或 IP（默认 'localhost'）
-  port: 8080,           // 目标端口
+  host: 'localhost',    // 主机名或 IP（默认 'localhost'；拒绝 host:port 注入）
+  port: 8080,           // 目标端口（1..65535）
   keepAlive: false,     // 是否开启 TCP KeepAlive
-  tls: false,           // boolean 或对象 { ca?|caFile?, cert?|certFile?, key?|keyFile?, serverName?, rejectUnauthorized?: true }
+  tls: false,           // boolean 或对象 { enabled?, ca?|caFile?, cert?|certFile?, key?|keyFile?, alpnProtocols?, serverName?, rejectUnauthorized?: true }
   signal: undefined,    // 可选 AbortSignal
   timeout: undefined,   // 可选超时毫秒数
 });
 ```
 
-- `SocketConnection` 继承自 `IOStream`（具备 `.input` / `.output` / `.close()`），并额外提供：
-  - **`[async]`** `await conn.setNoDelay(noDelay = true): Promise<boolean>` — 开关 `TCP_NODELAY`
-  - `[sync]` `conn.setKeepAlive(enabled = true)` / `conn.setTimeout(ms)`
+- `SocketConnection` 继承自 `IOStream`（具备 `.input` / `.output` / `.close()`；调用 `conn.output.close()` 会触发 TCP `SHUT_WR` 支持半关闭协议），并额外提供：
+  - `[sync]` `conn.setNoDelay(noDelay = true)` — 开关 `TCP_NODELAY`，返回 `this`（仅限 TCP）
+  - `[sync]` `conn.setKeepAlive(enabled = true, initialDelayMs = 0)` — 开关 TCP KeepAlive，返回 `this`
+  - `[sync]` `conn.setTimeout(ms)` — 为 `conn.input`/`conn.output` 设置非破坏性默认单次操作超时（毫秒，`0` 取消），返回 `this`
+  - `[sync]` `conn.alpnProtocol: string | null` — TLS 握手协商完成的 ALPN 协议名
   - `[sync]` `conn.localAddress` / `conn.peerAddress` / `conn.fd`
 
 ### 9.3 `Socket.bind(options?)` 与 `DatagramSocket` (UDP / Unix DGRAM) `[async]`
@@ -652,9 +664,9 @@ const conn = await Socket.connect({
 ```js
 const udp = await Socket.bind({
   family: 'ipv4',          // 'ipv4'(默认) | 'ipv6'
-  host: '0.0.0.0',         // 绑定地址
+  host: '0.0.0.0',         // 绑定地址（支持 IP 字面量或 'localhost'）
   port: 0,                 // 0 自动分配端口
-  reuseAddress: true,      // SO_REUSEADDR
+  reuseAddress: false,     // SO_REUSEADDR（默认 false，对齐 Node.js）
   broadcast: false,        // SO_BROADCAST
   multicastLoopback: true, // IP_MULTICAST_LOOP
   multicastTtl: 1,         // [0, 255]
@@ -665,8 +677,8 @@ const udp = await Socket.bind({
 ```
 
 - `[sync]` `udp.localAddress`、`udp.port`、`udp.path`、`udp.fd`
-- **`[async]`** `await udp.send(data, { host, port } | { path, type? }, options?)` 或 `await udp.send(data, host, port, options?): Promise<number>`（`data` 支持 `string`/`ArrayBuffer`/`TypedArray`/`number[]`；支持 `{ signal, timeout }`）
-- **`[async]`** `await udp.receive(maxSize = 65536, options?: { signal?, timeout? }): Promise<{ data: ArrayBuffer, address: { ip, port } | { path } | null }>`
+- **`[async]`** `await udp.send(data, { host | ip, port, scopeId? } | { path, type? }, options?)` 或 `await udp.send(data, host, port, options?): Promise<number>`（`data` 支持 `string`/`ArrayBuffer`/`TypedArray`/`number[]`；支持直接回传 `receive().address` 与 `{ signal, timeout }`）
+- **`[async]`** `await udp.receive(maxSize = 65536, options?: { signal?, timeout? }): Promise<{ data: ArrayBuffer, address: { ip, port, scopeId? } | { path, type } | null }>`
 - `[sync]` `udp.setBroadcast(enabled)`、`udp.setMulticastTtl(ttl)`、`udp.setMulticastLoopback(enabled)`、`udp.joinMulticastGroup(group, iface?)`、`udp.leaveMulticastGroup(group, iface?)`
 - **`[async]`** `await udp.close(): Promise<void>`
 
@@ -685,7 +697,7 @@ const dec = ab => String.fromCharCode(...new Uint8Array(ab));
 const server = await Socket.listen({ family: 'ipv4', host: '127.0.0.1', port: 0 });
 const clientTask = (async () => {
   const cli = await Socket.connect({ family: 'ipv4', host: '127.0.0.1', port: server.port });
-  await cli.setNoDelay(true);
+  cli.setNoDelay(true);
   await cli.output.writeAll(enc('ping'));
   const reply = await cli.input.readAll(4);
   console.log('client got:', dec(reply)); // 'ping'
@@ -731,9 +743,10 @@ await clientTask;
 
 - **`[async]`** `const nameId = await bus.ownName('org.example.Demo', options?): Promise<number>` — 申请总线名；`[sync]` `bus.unownName(nameId): boolean` 释放。
   - **Node.js 风格独占默认**：未传 `options` 时默认 `G_BUS_NAME_OWNER_FLAGS_NONE`（`replace: false, allowReplacement: false, doNotQueue: false`）——若总线名已被占用，立即以 `err.code === 'EADDRINUSE'` reject 而绝不静默抢占；
-  - 支持 `{ replace?: boolean, allowReplacement?: boolean, doNotQueue?: boolean, onLost?: (name: string) => void }`，已获名后若中途丢名会先释放内部槽位再触发 `onLost(name)`。
+  - 支持 `{ replace?: boolean, allowReplacement?: boolean, doNotQueue?: boolean, onLost?: (name: string) => void, signal?: AbortSignal, timeout?: number }`，排队获取期间支持取消/超时，已获名后若中途丢名会先释放内部槽位再触发 `onLost(name)`。
 - `[callback]` `const expId = bus.exportObject(path, introspectionXml, handlers): number` — 按标准 D-Bus XML 导出一个或多个接口，返回导出 ID；`[sync]` `bus.unexportObject(expId): boolean` 注销。
-  - `handlers` 支持按接口名分组 `{ 'org.example.Iface': { methods: {...}, properties: {...} } }` 或扁平对象；
+  - `handlers` 支持按接口名分组 `{ 'org.example.Iface': { methods: {...}, properties: {...} } }` 或扁平对象（查找严格隔离 `Object.prototype`，支持普通对象、ES6 类与 `Object.create(null)`）；
+  - 方法与属性访问器同步执行期间，可通过只读属性 `[sync]` `DBus.currentInvocation` 读取当前调用元数据 `{ sender, path, iface, member }`（调用外为 `null`）；
   - 方法可直接返回值或返回 **`Promise`（`async` 方法）**；单输出参数直接返回该值，多输出参数返回数组；
   - 同步/异步方法与属性 `get`/`set` 抛出的错误若带有合法 `err.dbusName`（或使用 `gumqjs/dbus.js` 的 `new DBusError(name, msg)`），将原样作为 D-Bus Error Name 返回给对端（否则回退 `'org.gumqjs.Error.Failed'`）；
   - 属性支持常量值，或 `{ get() { ... }, set(val) { ... } }` 访问器。
@@ -814,13 +827,15 @@ bus.unexportObject(expId);
 - **打开与内存导入**：
   - `SqliteDatabase.open(file, options?)`
     - `file`：文件路径或 `':memory:'`；
-    - `options.flags`：默认 `['readwrite', 'create']`，可选组合 `['readonly']`、`['readwrite']`、`['readwrite', 'create']`。
-  - `SqliteDatabase.openInline(encodedString)` — 解码 `dump()` 生成的 Base64(+Gzip) 数据库快照并在内存 VFS 中打开（支持完整读写、`ORDER BY` 临时表、`VACUUM` 与再次 `dump()`）。
+    - `options.flags`：默认 `['readwrite', 'create']`，可选组合 `['readonly']`、`['readwrite']`、`['readwrite', 'create']`；
+    - `options.busyTimeout`：可选锁等待超时毫秒数（等同打开后立即调用 `db.busyTimeout(ms)`）。
+  - `SqliteDatabase.openInline(encodedString)` — 严格校验 RFC 4648 Base64 与 SQLite 魔数头，解码 `dump()` 生成的快照并在内存 VFS 中打开（支持完整读写、`ORDER BY` 临时表、`VACUUM` 与再次 `dump()`）。
 - **数据库方法**：
   - `db.exec(sql: string): void` — 执行一条或多条 DDL/DML SQL
-  - `db.prepare(sql: string): SqliteStatement` — 预编译参数化查询
-  - `db.dump(): string` — 将磁盘或 `openInline` 数据库 gzip + Base64 打包为字符串（不支持对 `':memory:'` 调用）
-  - `db.close(): void` — 关闭数据库（幂等）
+  - `db.prepare(sql: string): SqliteStatement` — 预编译单条参数化查询（拒绝尾随多语句）
+  - `db.busyTimeout(ms: number): void` — 设置 SQLite 忙等锁超时毫秒数（`>= 0`）
+  - `db.dump(): string` — 通过 SQLite 在线备份（`sqlite3_backup` + `sqlite3_serialize`）将磁盘库（含 WAL 模式）、`openInline` 或 `':memory:'` 数据库安全导出为 gzip + Base64 字符串
+  - `db.close(): void` — 关闭数据库（幂等，级联关闭全部未关闭子语句）
 - **预编译语句 `SqliteStatement`**（不支持 `new`，由 `db.prepare()` 返回）：
   - 只读元数据属性：`stmt.columnNames: string[]`、`stmt.columnTypes: ('integer'|'float'|'text'|'blob'|'null')[]`、`stmt.declaredTypes: (string|null)[]`、`stmt.paramsCount: number`
   - 绑定方法（`index` 从 **`1`** 开始）：
@@ -829,7 +844,7 @@ bus.unexportObject(expId);
     - `bindText(index, value)`
     - `bindBlob(index, bytes)`（支持 `ArrayBuffer`/`TypedArray`/`number[]`/`string`，含 0 字节 `BLOB`）
     - `bindNull(index)`
-  - 执行：`stmt.step(): any[] | null`（有行返回列值数组，结束返回 `null`；整数列返回 JS `number`，超出 $\pm(2^{53}-1)$ 时建议在 SQL 中 `CAST(col AS TEXT)` 后转 `BigInt`；若所属 `db` 已 `close()` 则抛 `'resource is closed'`）、`stmt.reset(): void`（重置以便再次绑定执行）
+  - 执行与关闭：`stmt.step(): any[] | null`（有行返回列值数组，结束自动 `sqlite3_reset()` 并返回 `null`；64 位整数列在安全范围内返 `number`，超出 $\pm(2^{53}-1)$ 自动返精确 `BigInt`；若所属 `db` 或 `stmt` 已关闭则抛错）、`stmt.reset(): void`（重置以便再次绑定执行）、`stmt.close(): void`（幂等释放语句句柄与持有的读锁）
 
 ```js
 const db = SqliteDatabase.open(':memory:');
@@ -860,5 +875,5 @@ db.close();
 | 类别 | 现状说明 |
 | :--- | :--- |
 | **保留并精炼的核心绑定** | `Script.{evaluate,load,nextTick,pin,unpin}`、`File`、`IOStream`/`InputStream`/`OutputStream`、`Socket`/`SocketListener`/`SocketConnection`、`Checksum`、`SqliteDatabase`、`console`、`gc`、`setTimeout`/`setInterval`/`setImmediate` |
-| **GumQJS 新增（面向 GLib/GIO 通用层与系统化 OS 组件）** | `AbortController`/`AbortSignal`（全异步单次 `{ signal, timeout }`）、独立 ES 模块 `js/{cli,dbus,systemd}.js`、`TextEncoder`/`TextDecoder`、`sleep(ms, opts?)`、本地磁盘相对 ES Module `import` + `import.meta.{url,dirname}`、`#!/usr/bin/env gqjs` Shebang 直跑、`Fs`（19 项文件系统 API + `Fs.Dir` + `Fs.openDir` + `Fs.watch`）、`Path`（路径拼接规范化 + XDG 目录）、`Process`（`getPid`/`getTid`/`getCwd`/`chdir`/环境变量/`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`）、`Os.Unix`（`getUid`~`getEgid`/`isTty`/`onSignal`/`mmap`/`Socket`/`InputStream`/`OutputStream`）、`System`（宿主机信息/时钟/`which`/`formatSize`）、`Base64`、`Crypto`（`randomUUID`/`randomBytes`/`getRandomValues`/`hash`/`hmac`）、`KeyFile`、`Xml`（基于 `GMarkup` 的解析/流式/序列化）、`Subprocess.{exec,spawn,shellQuote,parseArgv}`（含 `{cwd,env,clearEnv,stdin,stdout,stderr}` 管道流）、`Socket.bind` (`DatagramSocket`) 与 GIO TLS、`DBus`/`DBusConnection`、`File.{readContents,replaceContents,openRead,openWrite}`、以及面向 C 宿主的显式循环/多线程 `GumQuickVm` + `GumQuickFuncDef` + 四阶段 `GumQuickBindingDef` |
+| **GumQJS 新增（面向 GLib/GIO 通用层与系统化 OS 组件）** | `AbortController`/`AbortSignal`（全异步单次 `{ signal, timeout }`）、独立 ES 模块 `js/{cli,dbus,systemd}.js`、`TextEncoder`/`TextDecoder`、`sleep(ms, opts?)`、本地磁盘相对 ES Module `import`（含 `file://`）+ `import.meta.{url,dirname,filename}`、`#!/usr/bin/env gqjs` Shebang 直跑、`Fs`（19 项文件系统 API + `Fs.Dir` + `Fs.openDir` + `Fs.watch`）、`Path`（纯 GLib 跨平台路径规范化 + `normalize`/`resolve`/`extname` + XDG 目录）、`Process`（`Process.env` Proxy + per-VM 隔离环境变量与进程名 + `getPid`/`getTid`/`getCwd`/`chdir`/`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`）、`Os.Unix`（`getUid`~`getEgid`/`isTty`/`onSignal`/`kill`/`mmap`/`Socket`/`InputStream`/`OutputStream`）、`System`（宿主机信息/时钟/`which`/`formatSize`）、`Base64`、`Crypto`（`randomUUID`/`randomBytes`/`getRandomValues`/`hash`/`hmac`/`Hmac`/`timingSafeEqual`）、`KeyFile`、`Xml`（基于 `GMarkup` 的解析/流式/序列化）、`Subprocess.{exec,spawn,shellQuote,parseArgv}`（纯 GIO 跨平台，含 `{cwd,env,clearEnv,stdin,stdout,stderr,killOnDrop,maxBuffer}` 管道流）、`Socket.bind` (`DatagramSocket`) 与 GIO TLS（含 ALPN）、`DBus`/`DBusConnection`（含 `DBus.currentInvocation`）、`File.{readContents,replaceContents,openRead,openWrite}`、以及面向 C 宿主的显式循环/多线程 `GumQuickVm` + `GumQuickFuncDef` + 四阶段 `GumQuickBindingDef` |
 | **刻意移除（不再属于本项目范围）** | 旧杂烩 `GLib` 全局对象、全部动态插桩与裸内存/FFI 对象（`Frida`、`rpc`、`send`、`recv`、`Thread`、`Interceptor`、`Stalker`、`CModule`、`Kernel`、`ObjC`、`Java`、`Swift`、`Worker`、`DebugSymbol`、`ApiResolver`、`Instruction`、`Memory`、`Module`、`NativePointer`/`ptr`/`NULL`、`NativeFunction`、`SystemFunction`、`NativeCallback`、`ArrayBuffer.{wrap,unwrap}`、`OutputStream.writeMemoryRegion`），以及可由现代 ES 标准替代的历史包装（`Int64`/`UInt64` -> `BigInt`、`Script.{bindWeak,unbindWeak}` -> `WeakRef`/`FinalizationRegistry`、`SourceMap`/`hexdump`）；原生 C 能力统一由宿主经 `GumQuickVm` 安全授予 |
