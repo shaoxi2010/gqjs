@@ -138,6 +138,10 @@ executable('my_host', 'host.c',
 
 **循环驱动、线程所有权与控制接口**：
 - `gum_quick_vm_gc(vm)`：在 VM 所属线程触发一次完整 QuickJS 垃圾回收（不隐式调用 `malloc_trim(0)`）。
+- `gum_quick_vm_is_executing(vm, &enter_mono_us, &exec_seq)` / `gum_quick_vm_interrupt_if_seq(vm, expected_seq)`：线程安全获取当前是否处于活跃 JS 执行切片、切片进入时间（微秒单调时钟）与单调递增切片序号，配合 `interrupt_if_seq` 实现两阶段看门狗软打断且不误伤下一切片。
+- `gum_quick_vm_set_exit_handler(vm, cb, ud, destroy)`：注册 `Process.exit()` 事件回调（最外层 JS Scope 退栈解锁后在 VM 线程同步触发，勿在回调内同步调用 `gum_quick_vm_close()`）。
+- `gum_quick_vm_set_subprocess_hook(vm, hook, ud, destroy)`：在 `Subprocess.spawn()`/`Subprocess.exec()` 启动前介入 `GSubprocessLauncher` 与 `argv`（纯 GIO 扩展点：宿主可按需清洗环境、按 `argv` 返回 `GError` 拦截，或在 Unix/Linux 宿主侧通过 `g_subprocess_launcher_set_child_setup()` 设置 `oom_score_adj` / `PR_SET_PDEATHSIG` 等策略；请勿调用 `g_subprocess_launcher_set_flags()` 覆写 stdio 管道标志）。
+- `gum_quick_vm_add_module_dir_alias(vm, prefix, dir)`：按需懒加载裸 ESM 模块前缀（如 `"app/"` 或 `"@app/"` -> 磁盘目录），支持最长前缀匹配、严格 `realpath` 目录围栏（拦截符号链接逃逸与 `.so` 夹带）且命中前缀解析失败时直接报错不静默回退。
 - `gum_quick_vm_run(vm, exit_when_idle)`：在当前线程驱动该 VM 的事件循环（`exit_when_idle = TRUE` 在全部异步/保活结束后自动返回；`FALSE` 持续运行直到 `gum_quick_vm_quit(vm)`）。
 - `gum_quick_vm_quit(vm)`：**线程安全**唤醒并退出 `gum_quick_vm_run()`（即使在进入 `run()` 前一刻调用也不会丢失信号）。
 - `gum_quick_vm_pump(vm, may_block)`：推进一次事件循环迭代（适合自定义外层循环或帧循环）。
