@@ -1513,26 +1513,8 @@ JSValue
 _gum_quick_promise_resolve (JSContext * ctx,
                             JSValue val)
 {
-  JSValue funcs[2] = { JS_UNDEFINED, JS_UNDEFINED };
-  JSValue promise, res;
-
-  promise = JS_NewPromiseCapability (ctx, funcs);
-  if (JS_IsException (promise))
-  {
-    JS_FreeValue (ctx, val);
-    return JS_EXCEPTION;
-  }
-
-  res = JS_Call (ctx, funcs[0], JS_UNDEFINED, 1, &val);
-  JS_FreeValue (ctx, funcs[0]);
-  JS_FreeValue (ctx, funcs[1]);
+  JSValue promise = JS_NewSettledPromise (ctx, FALSE, val);
   JS_FreeValue (ctx, val);
-  if (JS_IsException (res))
-  {
-    JS_FreeValue (ctx, promise);
-    return JS_EXCEPTION;
-  }
-  JS_FreeValue (ctx, res);
   return promise;
 }
 
@@ -1540,8 +1522,7 @@ JSValue
 _gum_quick_promise_reject_current_exception (JSContext * ctx)
 {
   JSValue exc = JS_GetException (ctx);
-  JSValue funcs[2];
-  JSValue promise, res;
+  JSValue promise;
 
   if (JS_IsUninitialized (exc))
     exc = JS_UNDEFINED;
@@ -1550,24 +1531,158 @@ _gum_quick_promise_reject_current_exception (JSContext * ctx)
   if (JS_IsUncatchableError (exc))
     return JS_Throw (ctx, exc);
 
-  promise = JS_NewPromiseCapability (ctx, funcs);
-  if (JS_IsException (promise))
+  promise = JS_NewSettledPromise (ctx, TRUE, exc);
+  JS_FreeValue (ctx, exc);
+  return promise;
+}
+
+typedef struct
+{
+  GumQuickPromiseSettledFunc on_settled;
+  GumQuickPromiseAbandonedFunc on_abandoned;
+  gpointer user_data;
+  gboolean done;
+} GumQuickAwaitState;
+
+static void
+gum_quick_await_state_finalize (gpointer data)
+{
+  GumQuickAwaitState * st = data;
+  if (!st->done && st->on_abandoned != NULL)
   {
-    JS_FreeValue (ctx, exc);
-    return JS_EXCEPTION;
+    st->done = TRUE;
+    st->on_abandoned (st->user_data);
+  }
+}
+
+static void
+gum_quick_await_state_release (void * opaque)
+{
+  g_rc_box_release_full (opaque, gum_quick_await_state_finalize);
+}
+
+static JSValue
+gum_quick_await_on_settled (JSContext * ctx,
+                            JSValueConst this_val,
+                            int argc,
+                            JSValueConst * argv,
+                            int magic,
+                            void * opaque)
+{
+  GumQuickAwaitState * st = opaque;
+  GumQuickPromiseSettledFunc cb;
+  gpointer ud;
+
+  (void) this_val;
+  if (st->done)
+    return JS_UNDEFINED;
+
+  st->done = TRUE;
+  cb = st->on_settled;
+  ud = st->user_data;
+  st->on_abandoned = NULL;
+  st->user_data = NULL;
+
+  if (cb != NULL)
+    cb (ctx, magic != 0, (argc > 0) ? argv[0] : JS_UNDEFINED, ud);
+  return JS_UNDEFINED;
+}
+
+GumQuickAwaitResult
+_gum_quick_promise_await (JSContext * ctx,
+                          JSValueConst val,
+                          GumQuickPromiseSettledFunc on_settled,
+                          GumQuickPromiseAbandonedFunc on_abandoned,
+                          gpointer user_data)
+{
+  gboolean is_promise;
+  JSValue then_fn = JS_UNDEFINED;
+  GumQuickAwaitState * st;
+  JSValue on_ok, on_err, chained;
+  GumQuickAwaitResult res = GUM_QUICK_AWAIT_ATTACHED;
+
+  if (!JS_IsObject (val))
+    return GUM_QUICK_AWAIT_NOT_THENABLE;
+
+  is_promise = JS_IsPromise (val);
+  if (!is_promise)
+  {
+    then_fn = JS_GetPropertyStr (ctx, val, "then");
+    if (JS_IsException (then_fn))
+      return GUM_QUICK_AWAIT_ERROR;
+    if (!JS_IsFunction (ctx, then_fn))
+    {
+      JS_FreeValue (ctx, then_fn);
+      return GUM_QUICK_AWAIT_NOT_THENABLE;
+    }
   }
 
-  res = JS_Call (ctx, funcs[1], JS_UNDEFINED, 1, &exc);
-  JS_FreeValue (ctx, funcs[0]);
-  JS_FreeValue (ctx, funcs[1]);
-  JS_FreeValue (ctx, exc);
-  if (JS_IsException (res))
+  st = g_rc_box_new0 (GumQuickAwaitState);
+  st->on_settled = on_settled;
+  st->on_abandoned = on_abandoned;
+  st->user_data = user_data;
+
+  /* Pass name = NULL to avoid JS_NewCClosure's JS_NewAtom ambiguous-finalize path. */
+  on_ok = JS_NewCClosure (ctx, gum_quick_await_on_settled, NULL,
+      gum_quick_await_state_release, 1, 0, g_rc_box_acquire (st));
+  if (JS_IsException (on_ok))
   {
-    JS_FreeValue (ctx, promise);
-    return JS_EXCEPTION;
+    g_rc_box_release (st);
+    st->done = TRUE;
+    st->on_abandoned = NULL;
+    g_rc_box_release (st);
+    JS_FreeValue (ctx, then_fn);
+    return GUM_QUICK_AWAIT_ERROR;
   }
-  JS_FreeValue (ctx, res);
-  return promise;
+
+  on_err = JS_NewCClosure (ctx, gum_quick_await_on_settled, NULL,
+      gum_quick_await_state_release, 1, 1, g_rc_box_acquire (st));
+  if (JS_IsException (on_err))
+  {
+    g_rc_box_release (st);
+    st->done = TRUE;
+    st->on_abandoned = NULL;
+    JS_FreeValue (ctx, on_ok);
+    g_rc_box_release (st);
+    JS_FreeValue (ctx, then_fn);
+    return GUM_QUICK_AWAIT_ERROR;
+  }
+
+  if (is_promise)
+  {
+    chained = JS_PromiseThen (ctx, val, on_ok, on_err);
+  }
+  else
+  {
+    JSValue args[2] = { on_ok, on_err };
+    chained = JS_Call (ctx, then_fn, val, 2, args);
+  }
+
+  if (JS_IsException (chained))
+  {
+    if (!st->done)
+    {
+      st->done = TRUE;
+      st->on_abandoned = NULL;
+      st->user_data = NULL;
+      res = GUM_QUICK_AWAIT_ERROR;
+    }
+    else
+    {
+      /* Synchronous settle inside custom .then() already consumed user_data. */
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+  }
+  else
+  {
+    JS_FreeValue (ctx, chained);
+  }
+
+  JS_FreeValue (ctx, on_ok);
+  JS_FreeValue (ctx, on_err);
+  JS_FreeValue (ctx, then_fn);
+  g_rc_box_release_full (st, gum_quick_await_state_finalize);
+  return res;
 }
 
 void

@@ -1173,7 +1173,6 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
 
   _gum_quick_core_store_module_data (core, "vm", self);
 
-  _gum_quick_eval_register_classes (rt, self);
   _gum_quick_host_register_classes (rt, ctx, global_obj, self);
   JS_FreeValue (ctx, global_obj);
 

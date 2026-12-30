@@ -159,8 +159,6 @@ _gum_quick_dbus_init (GumQuickDBus * self,
   _gum_quick_dbus_export_register (ctx, proto);
   JS_DefinePropertyValueStr (ctx, ns, gumjs_dbus_connection_def.class_name,
       ctor, JS_PROP_C_W_E);
-
-  _gum_quick_dbus_export_init_classes (self, ctx, core);
 }
 
 static void

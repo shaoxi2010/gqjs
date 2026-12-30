@@ -34,22 +34,6 @@ struct _GumQuickAsyncCallDispatch
   GDestroyNotify destroy;
 };
 
-static void gum_quick_async_call_box_finalize (JSRuntime * rt, JSValue val);
-
-static const JSClassDef gum_quick_async_call_box_def =
-{
-  .class_name = "GumQuickAsyncCallBox",
-  .finalizer = gum_quick_async_call_box_finalize,
-};
-
-void
-_gum_quick_eval_register_classes (JSRuntime * rt,
-                                  GumQuickVm * self)
-{
-  JS_NewClassID (rt, &self->async_call_box_class);
-  JS_NewClass (rt, self->async_call_box_class, &gum_quick_async_call_box_def);
-}
-
 /* ── Internal exception formatting & path traversal ──────────────────────── */
 
 void
@@ -1032,11 +1016,9 @@ gum_quick_deliver_async_call (GumQuickAsyncCallBox * box,
 }
 
 static void
-gum_quick_async_call_box_finalize (JSRuntime * rt,
-                                 JSValue val)
+gum_quick_async_call_on_abandoned (gpointer user_data)
 {
-  GumQuickAsyncCallBox * box = JS_GetOpaque (val, JS_GetClassID (val));
-  (void) rt;
+  GumQuickAsyncCallBox * box = user_data;
   if (box == NULL)
     return;
 
@@ -1053,41 +1035,34 @@ gum_quick_async_call_box_finalize (JSRuntime * rt,
   g_free (box);
 }
 
-static JSValue
+static void
 gum_quick_async_call_on_settled (JSContext * ctx,
-                               JSValueConst this_val,
-                               int argc,
-                               JSValueConst * argv,
-                               int magic,
-                               JSValue * func_data)
+                                 gboolean is_reject,
+                                 JSValueConst value,
+                                 gpointer user_data)
 {
-  GumQuickAsyncCallBox * box =
-      JS_GetOpaque (func_data[0], JS_GetClassID (func_data[0]));
-  (void) this_val;
+  GumQuickAsyncCallBox * box = user_data;
+  GError * err = NULL;
 
-  if (box == NULL || (box->callback == NULL && box->destroy == NULL))
-    return JS_UNDEFINED;
+  if (box == NULL)
+    return;
 
-  /* Defer delivery onto reply_context so host callbacks never re-enter QuickJS scope. */
-  if (magic == 0)
+  if (box->callback != NULL || box->destroy != NULL)
   {
-    GError * err = NULL;
-    GVariant * res = (argc > 0)
-        ? gum_quick_js_to_variant (ctx, argv[0], &err) : NULL;
-    gum_quick_deliver_async_call (box, res, err);
-  }
-  else
-  {
-    GError * err = NULL;
-    if (argc > 0)
-      _gum_quick_set_error_from_exception (ctx, argv[0], &err);
+    /* Defer delivery onto reply_context so host callbacks never re-enter QuickJS scope. */
+    if (!is_reject)
+    {
+      GVariant * res = gum_quick_js_to_variant (ctx, value, &err);
+      gum_quick_deliver_async_call (box, res, err);
+    }
     else
-      g_set_error_literal (&err, GUM_ERROR, GUM_ERROR_FAILED,
-          "Promise rejected");
-    gum_quick_deliver_async_call (box, NULL, err);
+    {
+      _gum_quick_set_error_from_exception (ctx, value, &err);
+      gum_quick_deliver_async_call (box, NULL, err);
+    }
   }
-
-  return JS_UNDEFINED;
+  g_clear_pointer (&box->reply_context, g_main_context_unref);
+  g_free (box);
 }
 
 typedef struct
@@ -1161,106 +1136,24 @@ gum_quick_vm_do_call_async_job (GumQuickVm * self,
     return;
   }
 
-  if (JS_IsObject (res))
+  GumQuickAwaitResult await_res = _gum_quick_promise_await (ctx, res,
+      gum_quick_async_call_on_settled, gum_quick_async_call_on_abandoned, box);
+  if (await_res == GUM_QUICK_AWAIT_ATTACHED)
   {
-    JSValue then_fn = JS_GetPropertyStr (ctx, res, "then");
-    if (JS_IsException (then_fn))
-    {
-      JSValue exc = JS_GetException (ctx);
-      _gum_quick_set_error_from_exception (ctx, exc, &err);
-      JS_FreeValue (ctx, exc);
-      JS_FreeValue (ctx, res);
-      _gum_quick_scope_leave (&scope);
-      gum_quick_deliver_async_call (box, NULL, err);
-      g_free (box);
-      return;
-    }
-    if (JS_IsFunction (ctx, then_fn))
-    {
-      JSValue box_obj = JS_NewObjectClass (ctx, self->async_call_box_class);
-      if (JS_IsException (box_obj))
-      {
-        JSValue exc = JS_GetException (ctx);
-        _gum_quick_set_error_from_exception (ctx, exc, &err);
-        JS_FreeValue (ctx, exc);
-        JS_FreeValue (ctx, then_fn);
-        JS_FreeValue (ctx, res);
-        _gum_quick_scope_leave (&scope);
-        gum_quick_deliver_async_call (box, NULL, err);
-        g_free (box);
-        return;
-      }
-      JS_SetOpaque (box_obj, box);
-
-      JSValue handlers[2];
-      handlers[0] = JS_NewCFunctionData (ctx, gum_quick_async_call_on_settled,
-          1, 0, 1, &box_obj);
-      handlers[1] = JS_NewCFunctionData (ctx, gum_quick_async_call_on_settled,
-          1, 1, 1, &box_obj);
-
-      gboolean deliver_err = FALSE;
-      GMainContext * err_reply_ctx = NULL;
-      GumQuickAsyncCallReady err_cb = NULL;
-      gpointer err_ud = NULL;
-      GDestroyNotify err_destroy = NULL;
-
-      if (JS_IsException (handlers[0]) || JS_IsException (handlers[1]))
-      {
-        JSValue exc = JS_GetException (ctx);
-        _gum_quick_set_error_from_exception (ctx, exc, &err);
-        JS_FreeValue (ctx, exc);
-        deliver_err = TRUE;
-      }
-      else
-      {
-        JSValue chained = JS_Call (ctx, then_fn, res, 2, handlers);
-        if (JS_IsException (chained))
-        {
-          JSValue exc = JS_GetException (ctx);
-          _gum_quick_set_error_from_exception (ctx, exc, &err);
-          JS_FreeValue (ctx, exc);
-          deliver_err = TRUE;
-        }
-        else
-        {
-          JS_FreeValue (ctx, chained);
-        }
-      }
-
-      if (deliver_err)
-      {
-        if (box->callback != NULL || box->destroy != NULL)
-        {
-          err_reply_ctx = g_steal_pointer (&box->reply_context);
-          err_cb = box->callback;
-          err_ud = box->user_data;
-          err_destroy = box->destroy;
-          box->callback = NULL;
-          box->user_data = NULL;
-          box->destroy = NULL;
-        }
-        else
-        {
-          g_clear_error (&err);
-          deliver_err = FALSE;
-        }
-      }
-
-      JS_FreeValue (ctx, handlers[0]);
-      JS_FreeValue (ctx, handlers[1]);
-      JS_FreeValue (ctx, box_obj);
-      JS_FreeValue (ctx, then_fn);
-      JS_FreeValue (ctx, res);
-      _gum_quick_scope_leave (&scope);
-
-      if (deliver_err)
-      {
-        _gum_quick_deliver_async_fields (err_reply_ctx, err_cb, err_ud,
-            err_destroy, NULL, err);
-      }
-      return;
-    }
-    JS_FreeValue (ctx, then_fn);
+    JS_FreeValue (ctx, res);
+    _gum_quick_scope_leave (&scope);
+    return;
+  }
+  if (await_res == GUM_QUICK_AWAIT_ERROR)
+  {
+    JSValue exc = JS_GetException (ctx);
+    _gum_quick_set_error_from_exception (ctx, exc, &err);
+    JS_FreeValue (ctx, exc);
+    JS_FreeValue (ctx, res);
+    _gum_quick_scope_leave (&scope);
+    gum_quick_deliver_async_call (box, NULL, err);
+    g_free (box);
+    return;
   }
 
   GVariant * out = gum_quick_js_to_variant (ctx, res, &err);

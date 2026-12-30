@@ -84,8 +84,6 @@ G_GNUC_INTERNAL void _gum_quick_dbus_client_register (JSContext * ctx,
     JSValueConst proto);
 G_GNUC_INTERNAL void _gum_quick_dbus_export_register (JSContext * ctx,
     JSValueConst proto);
-G_GNUC_INTERNAL void _gum_quick_dbus_export_init_classes (GumQuickDBus * self,
-    JSContext * ctx, GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_dbus_export_flush_invocations (
     GumQuickDBus * self);
 

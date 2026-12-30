@@ -167,10 +167,24 @@ G_GNUC_INTERNAL gpointer _gum_quick_core_load_module_data (GumQuickCore * self,
 G_GNUC_INTERNAL gboolean _gum_quick_cancellable_unwrap (JSContext * ctx,
     JSValueConst val, GumQuickCore * core, GCancellable ** out_cancellable);
 
+typedef enum
+{
+  GUM_QUICK_AWAIT_NOT_THENABLE = 0,
+  GUM_QUICK_AWAIT_ATTACHED     = 1,
+  GUM_QUICK_AWAIT_ERROR        = -1,
+} GumQuickAwaitResult;
+
+typedef void (* GumQuickPromiseSettledFunc) (JSContext * ctx,
+    gboolean is_reject, JSValueConst value, gpointer user_data);
+typedef void (* GumQuickPromiseAbandonedFunc) (gpointer user_data);
+
 G_GNUC_INTERNAL JSValue _gum_quick_promise_resolve (JSContext * ctx,
     JSValue val);
 G_GNUC_INTERNAL JSValue _gum_quick_promise_reject_current_exception (
     JSContext * ctx);
+G_GNUC_INTERNAL GumQuickAwaitResult _gum_quick_promise_await (JSContext * ctx,
+    JSValueConst val, GumQuickPromiseSettledFunc on_settled,
+    GumQuickPromiseAbandonedFunc on_abandoned, gpointer user_data);
 G_GNUC_INTERNAL gboolean _gum_quick_cancel_options_parse (JSContext * ctx,
     JSValueConst options_val, GumQuickCore * core,
     GumQuickAsyncCancel * out_cancel);

@@ -20,7 +20,6 @@ struct _GumQuickDBus
   GumQuickCore * core;
 
   JSClassID connection_class;
-  JSClassID async_inv_box_class;
 
   GHashTable * connections;
   GHashTable * exports;

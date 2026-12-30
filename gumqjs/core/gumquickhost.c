@@ -19,11 +19,9 @@ static JSValue gum_quick_vm_host_ctor_call (JSContext * ctx,
     JSValueConst func_obj, JSValueConst this_val, int argc,
     JSValueConst * argv, int flags);
 
-static const JSClassDef gum_quick_host_entry_box_def =
-{
-  .class_name = "GumQuickHostEntryBox",
-  .finalizer = gum_quick_host_entry_finalize,
-};
+static JSValue gum_quick_vm_host_ctor_call (JSContext * ctx,
+    JSValueConst func_obj, JSValueConst this_val, int argc,
+    JSValueConst * argv, int flags);
 
 static const JSClassDef gum_quick_host_ctor_def =
 {
@@ -39,9 +37,6 @@ _gum_quick_host_register_classes (JSRuntime * rt,
                                   GumQuickVm * self)
 {
   JSValue func_ctor, func_proto;
-
-  JS_NewClassID (rt, &self->host_entry_box_class);
-  JS_NewClass (rt, self->host_entry_box_class, &gum_quick_host_entry_box_def);
 
   JS_NewClassID (rt, &self->host_ctor_class);
   JS_NewClass (rt, self->host_ctor_class, &gum_quick_host_ctor_def);
@@ -242,23 +237,16 @@ gum_quick_host_entry_finalize (JSRuntime * rt,
 
 static JSValue
 gum_quick_vm_trampoline (JSContext * ctx,
-                       JSValueConst this_val,
-                       int argc,
-                       JSValueConst * argv,
-                       int magic,
-                       JSValue * func_data)
+                         JSValueConst this_val,
+                         int argc,
+                         JSValueConst * argv,
+                         int magic,
+                         void * opaque)
 {
-  GumQuickCore * core = JS_GetContextOpaque (ctx);
-  GumQuickVm * vm;
-  GumQuickHostEntry * entry;
+  GumQuickHostEntry * entry = opaque;
 
   (void) magic;
 
-  vm = _gum_quick_core_load_module_data (core, "vm");
-  if (vm == NULL)
-    return _gum_quick_throw_literal (ctx, "VM is no longer active");
-
-  entry = JS_GetOpaque (func_data[0], vm->host_entry_box_class);
   if (entry == NULL)
     return _gum_quick_throw_literal (ctx, "host function is no longer active");
   return gum_quick_vm_invoke_entry (entry, ctx, this_val, argc, argv);
@@ -341,31 +329,47 @@ gum_quick_get_or_create_target_obj (JSContext * ctx,
   return target;
 }
 
+static void
+gum_quick_host_entry_closure_free (void * opaque)
+{
+  if (opaque != NULL)
+    gum_quick_host_entry_free (opaque);
+}
+
 static JSValue
 gum_quick_vm_make_func_val (GumQuickVm * self,
-                          JSContext * ctx,
-                          const gchar * name,
-                          GumQuickFunc func,
-                          gint length,
-                          gpointer user_data)
+                            JSContext * ctx,
+                            const gchar * name,
+                            GumQuickFunc func,
+                            gint length,
+                            gpointer user_data)
 {
   GumQuickHostEntry * e;
-  JSValue box, wrapper;
-
-  box = JS_NewObjectClass (ctx, self->host_entry_box_class);
-  if (JS_IsException (box))
-    return JS_EXCEPTION;
+  JSValue wrapper;
 
   e = g_new0 (GumQuickHostEntry, 1);
   e->vm = self;
   e->name = g_strdup (name);
   e->func = func;
   e->user_data = user_data;
-  JS_SetOpaque (box, e);
 
-  wrapper = JS_NewCFunctionData (ctx, gum_quick_vm_trampoline, length,
-      0, 1, &box);
-  JS_FreeValue (ctx, box);
+  /* Pass name = NULL to avoid JS_NewCClosure's JS_NewAtom ambiguous-finalize path. */
+  wrapper = JS_NewCClosure (ctx, gum_quick_vm_trampoline, NULL,
+      gum_quick_host_entry_closure_free, length, 0, e);
+  if (JS_IsException (wrapper))
+  {
+    gum_quick_host_entry_free (e);
+    return JS_EXCEPTION;
+  }
+
+  if (name != NULL && name[0] != '\0')
+  {
+    JSValue name_val = JS_NewString (ctx, name);
+    if (JS_IsException (name_val) ||
+        JS_DefinePropertyValueStr (ctx, wrapper, "name", name_val,
+            JS_PROP_CONFIGURABLE) < 0)
+      JS_FreeValue (ctx, JS_GetException (ctx));
+  }
 
   return wrapper;
 }

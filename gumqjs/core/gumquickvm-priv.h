@@ -112,8 +112,6 @@ struct _GumQuickVm
   GArray * deferred_free_vals;          /* JSValue handles awaiting JS-thread free */
   GPtrArray * pending_sync_sources;     /* reffed GSource* for cross-thread run_sync */
 
-  JSClassID async_call_box_class;
-  JSClassID host_entry_box_class;
   JSClassID host_ctor_class;
 
   GumQuickNativeModulePolicy native_module_policy; /* protected by state_mutex */
@@ -158,8 +156,6 @@ G_GNUC_INTERNAL gboolean _gum_quick_vm_invoke_subprocess_hook (
 
 /* ── Internal hooks provided by gumquickeval.c ───────────────────────────── */
 
-G_GNUC_INTERNAL void _gum_quick_eval_register_classes (JSRuntime * rt,
-    GumQuickVm * self);
 G_GNUC_INTERNAL gchar * _gum_quick_canonicalize_path (const gchar * path,
     gboolean require_existing);
 G_GNUC_INTERNAL void _gum_quick_set_error_from_exception (JSContext * ctx,

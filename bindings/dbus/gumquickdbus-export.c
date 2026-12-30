@@ -28,8 +28,6 @@ struct _GumQuickDBusAsyncInv
   gboolean done;
 };
 
-static void gum_quick_dbus_async_inv_box_finalize (JSRuntime * rt, JSValue val);
-
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_export_object)
 GUMJS_DECLARE_FUNCTION (gumjs_dbus_connection_unexport_object)
 
@@ -39,29 +37,12 @@ static const JSCFunctionListEntry gumjs_dbus_export_entries[] =
   JS_CFUNC_DEF ("unexportObject", 1, gumjs_dbus_connection_unexport_object),
 };
 
-static const JSClassDef gumjs_dbus_async_inv_box_def =
-{
-  .class_name = "DBusAsyncInvBox",
-  .finalizer = gum_quick_dbus_async_inv_box_finalize,
-};
-
 void
 _gum_quick_dbus_export_register (JSContext * ctx,
                                  JSValueConst proto)
 {
   JS_SetPropertyFunctionList (ctx, proto, gumjs_dbus_export_entries,
       G_N_ELEMENTS (gumjs_dbus_export_entries));
-}
-
-void
-_gum_quick_dbus_export_init_classes (GumQuickDBus * self,
-                                     JSContext * ctx,
-                                     GumQuickCore * core)
-{
-  JSValue proto;
-
-  _gum_quick_create_class (ctx, &gumjs_dbus_async_inv_box_def, core,
-      &self->async_inv_box_class, &proto);
 }
 
 void
@@ -195,16 +176,12 @@ complete_dbus_reply (JSContext * ctx,
 }
 
 static void
-gum_quick_dbus_async_inv_box_finalize (JSRuntime * rt,
-                                       JSValue val)
+dbus_async_inv_abandoned (gpointer user_data)
 {
-  GumQuickDBusAsyncInv * ai = JS_GetOpaque (val, JS_GetClassID (val));
-
-  (void) rt;
+  GumQuickDBusAsyncInv * ai = user_data;
   if (ai == NULL)
     return;
 
-  JS_SetOpaque (val, NULL);
   if (ai->module != NULL && ai->module->pending_invocations != NULL)
     g_hash_table_remove (ai->module->pending_invocations, ai);
   ai->module = NULL;
@@ -393,37 +370,32 @@ dbus_take_js_exception_message (JSContext * ctx,
   return msg;
 }
 
-static JSValue
+static void
 on_exported_promise_settled (JSContext * ctx,
-                             JSValueConst this_val,
-                             int argc,
-                             JSValueConst * argv,
-                             int magic,
-                             JSValue * func_data)
+                             gboolean is_reject,
+                             JSValueConst arg,
+                             gpointer user_data)
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
   GumQuickDBus * parent = _gum_quick_dbus_get_parent_module (core);
-  GumQuickDBusAsyncInv * ai = JS_GetOpaque (func_data[0],
-      parent->async_inv_box_class);
+  GumQuickDBusAsyncInv * ai = user_data;
 
-  (void) this_val;
-  if (ai == NULL || ai->done)
-    return JS_UNDEFINED;
+  if (ai == NULL)
+    return;
 
-  ai->done = TRUE;
-  if (ai->module != NULL && ai->module->pending_invocations != NULL)
-    g_hash_table_remove (ai->module->pending_invocations, ai);
-  ai->module = NULL;
-
-  if (parent->flushing)
+  if (!ai->done)
   {
-    g_dbus_method_invocation_return_dbus_error (ai->invocation,
-        "org.gumqjs.Error.Unloaded", "Script unloaded");
-  }
-  else
-  {
-    JSValueConst arg = (argc > 0) ? argv[0] : JS_UNDEFINED;
-    if (magic == 0)
+    ai->done = TRUE;
+    if (ai->module != NULL && ai->module->pending_invocations != NULL)
+      g_hash_table_remove (ai->module->pending_invocations, ai);
+    ai->module = NULL;
+
+    if (parent->flushing)
+    {
+      g_dbus_method_invocation_return_dbus_error (ai->invocation,
+          "org.gumqjs.Error.Unloaded", "Script unloaded");
+    }
+    else if (!is_reject)
     {
       const GDBusMethodInfo * minfo =
           g_dbus_method_invocation_get_method_info (ai->invocation);
@@ -442,8 +414,6 @@ on_exported_promise_settled (JSContext * ctx,
 
   g_clear_object (&ai->invocation);
   g_free (ai);
-  JS_SetOpaque (func_data[0], NULL);
-  return JS_UNDEFINED;
 }
 
 /* ---- Handler lookup & GDBusInterfaceVTable dispatch ---- */
@@ -559,13 +529,12 @@ on_dbus_method_call (GDBusConnection * conn,
   GumQuickDBus * parent;
   GumQuickCore * core;
   JSContext * ctx;
-  JSClassID async_box_class;
   const GDBusMethodInfo * minfo;
   GumQuickScope scope;
   GumQuickDBusInvocationContext inv_ctx;
   const GumQuickDBusInvocationContext * prev_inv;
   JSValue cont = JS_UNDEFINED, methods = JS_UNDEFINED, fn = JS_UNDEFINED;
-  JSValue ret = JS_UNDEFINED, then_fn = JS_UNDEFINED;
+  JSValue ret = JS_UNDEFINED;
   gboolean has_methods = FALSE, has_fn = FALSE;
   gsize n_args;
   JSValue * argv;
@@ -580,7 +549,6 @@ on_dbus_method_call (GDBusConnection * conn,
   }
 
   core = parent->core;
-  async_box_class = parent->async_inv_box_class;
   minfo = g_dbus_method_invocation_get_method_info (inv);
   _gum_quick_scope_enter (&scope, core);
 
@@ -684,94 +652,41 @@ on_dbus_method_call (GDBusConnection * conn,
     goto out;
   }
 
-  then_fn = JS_IsObject (ret) ? JS_GetPropertyStr (ctx, ret, "then")
-                              : JS_UNDEFINED;
-  if (JS_IsException (then_fn))
+  if (JS_IsObject (ret))
   {
-    gchar * msg = dbus_take_js_exception_message (ctx, "Error reading .then");
-    g_dbus_method_invocation_return_dbus_error (inv,
-        "org.gumqjs.Error.Failed", msg);
-    g_free (msg);
-    goto out;
-  }
-  if (JS_IsFunction (ctx, then_fn))
-  {
-    JSValue box = JS_NewObjectClass (ctx, async_box_class);
-    JSValue on_ok = JS_UNDEFINED;
-    JSValue on_err = JS_UNDEFINED;
-    GumQuickDBusAsyncInv * ai;
+    GumQuickDBusAsyncInv * ai = g_new0 (GumQuickDBusAsyncInv, 1);
+    GumQuickAwaitResult await_res;
 
-    if (JS_IsException (box))
+    ai->module = parent;
+    ai->invocation = g_object_ref (inv);
+    if (parent->pending_invocations != NULL)
+      g_hash_table_add (parent->pending_invocations, ai);
+
+    await_res = _gum_quick_promise_await (ctx, ret,
+        on_exported_promise_settled, dbus_async_inv_abandoned, ai);
+    if (await_res == GUM_QUICK_AWAIT_ATTACHED)
+      goto out;
+
+    if (parent->pending_invocations != NULL)
+      g_hash_table_remove (parent->pending_invocations, ai);
+    g_clear_object (&ai->invocation);
+    g_free (ai);
+
+    if (await_res == GUM_QUICK_AWAIT_ERROR)
     {
-      gchar * msg = dbus_take_js_exception_message (ctx, "Out of memory");
+      gchar * msg = dbus_take_js_exception_message (ctx,
+          "Error attaching .then");
       g_dbus_method_invocation_return_dbus_error (inv,
           "org.gumqjs.Error.Failed", msg);
       g_free (msg);
       goto out;
     }
-
-    ai = g_new0 (GumQuickDBusAsyncInv, 1);
-    ai->module = parent;
-    ai->invocation = g_object_ref (inv);
-    JS_SetOpaque (box, ai);
-    if (parent->pending_invocations != NULL)
-      g_hash_table_add (parent->pending_invocations, ai);
-
-    on_ok = JS_NewCFunctionData (ctx, on_exported_promise_settled,
-        1, 0, 1, &box);
-    on_err = JS_NewCFunctionData (ctx, on_exported_promise_settled,
-        1, 1, 1, &box);
-    if (JS_IsException (on_ok) || JS_IsException (on_err))
-    {
-      gchar * msg = dbus_take_js_exception_message (ctx, "Out of memory");
-      GumQuickDBusAsyncInv * cur = JS_GetOpaque (box, async_box_class);
-      if (cur != NULL && !cur->done)
-      {
-        cur->done = TRUE;
-        if (cur->module != NULL && cur->module->pending_invocations != NULL)
-          g_hash_table_remove (cur->module->pending_invocations, cur);
-        cur->module = NULL;
-        g_dbus_method_invocation_return_dbus_error (cur->invocation,
-            "org.gumqjs.Error.Failed", msg);
-        g_clear_object (&cur->invocation);
-      }
-      g_free (msg);
-    }
-    else
-    {
-      JSValue targs[2] = { on_ok, on_err };
-      JSValue chained = JS_Call (ctx, then_fn, ret, 2, targs);
-      if (JS_IsException (chained))
-      {
-        gchar * msg = dbus_take_js_exception_message (ctx,
-            "Error attaching .then");
-        /* Re-fetch opaque: synchronous settle inside .then() may have already freed ai. */
-        GumQuickDBusAsyncInv * cur = JS_GetOpaque (box, async_box_class);
-        if (cur != NULL && !cur->done)
-        {
-          cur->done = TRUE;
-          if (cur->module != NULL && cur->module->pending_invocations != NULL)
-            g_hash_table_remove (cur->module->pending_invocations, cur);
-          cur->module = NULL;
-          g_dbus_method_invocation_return_dbus_error (cur->invocation,
-              "org.gumqjs.Error.Failed", msg);
-          g_clear_object (&cur->invocation);
-        }
-        g_free (msg);
-      }
-      JS_FreeValue (ctx, chained);
-    }
-    JS_FreeValue (ctx, on_ok);
-    JS_FreeValue (ctx, on_err);
-    JS_FreeValue (ctx, box);
-    goto out;
   }
 
   complete_dbus_reply (ctx, core, inv, minfo, ret);
 
 out:
   parent->current_invocation = prev_inv;
-  JS_FreeValue (ctx, then_fn);
   JS_FreeValue (ctx, ret);
   JS_FreeValue (ctx, fn);
   JS_FreeValue (ctx, methods);
