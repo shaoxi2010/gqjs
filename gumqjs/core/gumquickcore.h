@@ -88,8 +88,6 @@ struct _GumQuickCore
   JSClassID variant_class;
   JSClassID data_view_class;
   JSClassID shared_array_buffer_class;
-  JSClassID non_dict_classes[7]; /* Promise, Map, Set, Date, RegExp, WeakMap, WeakSet */
-  guint n_non_dict_classes;
 
   JSValue ta_buffer_getter;
   JSValue ta_byte_offset_getter;

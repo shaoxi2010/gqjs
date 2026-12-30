@@ -264,7 +264,6 @@ _gum_quick_core_init (GumQuickCore * self,
 
   self->data_view_class = 0;
   self->shared_array_buffer_class = 0;
-  self->n_non_dict_classes = 0;
   self->ta_buffer_getter = JS_UNDEFINED;
   self->ta_byte_offset_getter = JS_UNDEFINED;
   self->ta_byte_length_getter = JS_UNDEFINED;
@@ -391,38 +390,6 @@ _gum_quick_core_init (GumQuickCore * self,
         JS_FreeValue (ctx, JS_GetException (ctx));
       }
       JS_FreeValue (ctx, u8_ctor);
-    }
-
-    /* Cache built-in non-plain-dictionary class IDs for GVariant conversion. */
-    {
-      static const char * const non_dict_names[] = {
-        "Map", "Set", "Date", "RegExp", "WeakMap", "WeakSet"
-      };
-      for (guint i = 0; i < G_N_ELEMENTS (non_dict_names); i++)
-      {
-        JSValue ctor = JS_GetPropertyStr (ctx, ns, non_dict_names[i]);
-        if (JS_IsFunction (ctx, ctor))
-        {
-          JSValue inst = JS_CallConstructor (ctx, ctor, 0, NULL);
-          if (!JS_IsException (inst))
-          {
-            JSClassID cid = JS_GetClassID (inst);
-            if (cid != 0 &&
-                self->n_non_dict_classes < G_N_ELEMENTS (self->non_dict_classes))
-              self->non_dict_classes[self->n_non_dict_classes++] = cid;
-          }
-          else
-          {
-            JS_FreeValue (ctx, JS_GetException (ctx));
-          }
-          JS_FreeValue (ctx, inst);
-        }
-        else if (JS_IsException (ctor))
-        {
-          JS_FreeValue (ctx, JS_GetException (ctx));
-        }
-        JS_FreeValue (ctx, ctor);
-      }
     }
 
     JSValue sab_ctor = JS_GetPropertyStr (ctx, ns, "SharedArrayBuffer");

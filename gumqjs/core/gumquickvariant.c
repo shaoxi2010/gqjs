@@ -639,23 +639,19 @@ variant_is_rejected_non_plain_object (JSContext * ctx,
                                       JSValueConst val,
                                       GumQuickCore * core)
 {
-  JSClassID cid;
+  (void) ctx;
+  (void) core;
 
-  if (JS_IsError (val) || JS_PromiseState (ctx, val) != JS_PROMISE_NOT_A_PROMISE)
-    return TRUE;
-
-  if (core == NULL)
-    core = JS_GetContextOpaque (ctx);
-  if (core == NULL)
-    return FALSE;
-
-  cid = JS_GetClassID (val);
-  for (guint i = 0; i < core->n_non_dict_classes; i++)
-  {
-    if (core->non_dict_classes[i] != 0 && cid == core->non_dict_classes[i])
-      return TRUE;
-  }
-  return FALSE;
+  return JS_IsError (val) ||
+      JS_IsPromise (val) ||
+      JS_IsMap (val) ||
+      JS_IsSet (val) ||
+      JS_IsDate (val) ||
+      JS_IsRegExp (val) ||
+      JS_IsWeakMap (val) ||
+      JS_IsWeakSet (val) ||
+      JS_IsWeakRef (val) ||
+      JS_IsDataView (val);
 }
 
 static JSValue
