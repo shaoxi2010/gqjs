@@ -573,6 +573,27 @@
     T.eq(await File.readContents(fEmpty, 'utf8'), '');
     T.eq(Os.Unix.mmap(fEmpty).transfer(8).byteLength, 8);
 
+    /* Os.Unix.mmap({ readonly: true }) returns PROT_READ immutable ArrayBuffer */
+    const roMap = Os.Unix.mmap(fAsync, { readonly: true });
+    T.eq(roMap.immutable, true);
+    T.eq(new TextDecoder().decode(roMap), new TextDecoder().decode(mappedAb));
+    const roView = new Uint8Array(roMap);
+    const origByte0 = roView[0];
+    roView[0] = origByte0 ^ 0xff;
+    T.eq(roView[0], origByte0);
+    (() => { 'use strict'; roView[0] = origByte0 ^ 0xff; })();
+    T.eq(roView[0], origByte0);
+    T.ok(T.throws(() => roView.set([0x58])) instanceof TypeError);
+    T.ok(T.throws(() => new DataView(roMap).setUint8(0, 0x58)) instanceof TypeError);
+    T.ok(T.throws(() => roMap.transfer()) instanceof TypeError);
+    T.ok(T.throws(() => roMap.slice(0, 1)) instanceof TypeError);
+    T.ok(T.throws(() => Crypto.getRandomValues(roView)) instanceof TypeError);
+    T.ok(T.throws(() => new TextEncoder().encodeInto('x', roView)) instanceof TypeError);
+    const roEmpty = Os.Unix.mmap(fEmpty, { readonly: true });
+    T.eq(roEmpty.byteLength, 0);
+    T.eq(roEmpty.immutable, true);
+    T.ok(T.throws(() => roEmpty.transfer(8)) instanceof TypeError);
+
     const fBadUtf8 = Path.join(workDir, 'bad_utf8_async.bin');
     File.writeAllBytes(fBadUtf8, new Uint8Array([0xff, 0xfe]));
     await T.rejects(() => File.readContents(fBadUtf8, 'utf8'), /can't decode byte/);

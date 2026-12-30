@@ -396,6 +396,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_encoder_encode_into)
     return JS_EXCEPTION;
   }
 
+  if (JS_IsImmutableArrayBuffer (span.backing) == 1)
+  {
+    _gum_quick_buffer_span_release (ctx, &span);
+    JS_FreeCString (ctx, src_str);
+    return JS_ThrowTypeError (ctx, "cannot write to an immutable ArrayBuffer");
+  }
+
   dst = span.data;
   dst_len = span.size;
 

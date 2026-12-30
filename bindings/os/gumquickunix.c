@@ -141,15 +141,34 @@ gum_quick_unix_mmap_ab_free (JSRuntime * rt,
     munmap (ptr, len);
 }
 
+static JSValue
+gum_quick_unix_mmap_finalize_ab (JSContext * ctx,
+                                 JSValue ab,
+                                 gboolean readonly)
+{
+  if (readonly && !JS_IsException (ab) &&
+      JS_SetImmutableArrayBuffer (ab, true) < 0)
+  {
+    JS_FreeValue (ctx, ab);
+    return JS_ThrowTypeError (ctx, "failed to mark ArrayBuffer immutable");
+  }
+  return ab;
+}
+
 GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
 {
   const gchar * path;
+  JSValue opts_val = JS_NULL;
+  gboolean readonly = FALSE;
   int fd;
   struct stat st;
   size_t len;
   void * mapped;
+  JSValue ab;
 
-  if (!_gum_quick_args_parse (args, "s", &path))
+  if (!_gum_quick_args_parse (args, "s|O?", &path, &opts_val))
+    return JS_EXCEPTION;
+  if (!_gum_quick_opt_bool (ctx, opts_val, "readonly", &readonly))
     return JS_EXCEPTION;
 
   /* O_NONBLOCK prevents hanging forever when opening an unconnected FIFO. */
@@ -190,7 +209,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   if (st.st_size <= 0)
   {
     close (fd);
-    return JS_NewArrayBufferCopy (ctx, NULL, 0);
+    return gum_quick_unix_mmap_finalize_ab (ctx,
+        JS_NewArrayBufferCopy (ctx, NULL, 0), readonly);
   }
 
   if ((uint64_t) st.st_size > (uint64_t) G_MAXINT32)
@@ -202,7 +222,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
 
   len = (size_t) st.st_size;
   /* O_RDONLY + MAP_PRIVATE COW avoids IN_CLOSE_WRITE/ETXTBSY and isolates writes. */
-  mapped = mmap (NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  mapped = mmap (NULL, len, readonly ? PROT_READ : (PROT_READ | PROT_WRITE),
+      MAP_PRIVATE, fd, 0);
   if (mapped == MAP_FAILED)
   {
     int saved = errno;
@@ -212,8 +233,9 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   }
   close (fd);
 
-  return _gum_quick_array_buffer_new_external (ctx, core, (uint8_t *) mapped,
+  ab = _gum_quick_array_buffer_new_external (ctx, core, (uint8_t *) mapped,
       len, gum_quick_unix_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE, FALSE);
+  return gum_quick_unix_mmap_finalize_ab (ctx, ab, readonly);
 }
 
 static JSValue

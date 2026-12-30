@@ -507,6 +507,12 @@ GUMJS_DEFINE_FUNCTION (gumjs_crypto_get_random_values)
     return JS_EXCEPTION;
   }
 
+  if (JS_IsImmutableArrayBuffer (span.backing) == 1)
+  {
+    _gum_quick_buffer_span_release (ctx, &span);
+    return JS_ThrowTypeError (ctx, "cannot write to an immutable ArrayBuffer");
+  }
+
   if (span.size > GUM_CRYPTO_MAX_GET_RANDOM_BYTES)
   {
     _gum_quick_buffer_span_release (ctx, &span);
