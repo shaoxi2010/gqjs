@@ -496,7 +496,72 @@ def main():
     r = run_gqjs("compile", "--disallow-code-generation-from-strings", "a.js", "-o", "/tmp/unused.qjs")
     assert r.returncode == 2, (r.returncode, r.stderr)
 
-    print("PASS [test_cli] 27/27 CLI end-to-end tests")
+    # 28. Import attributes (`with { type: 'json' }`), JSON modules & compile roundtrip
+    with tempfile.TemporaryDirectory(prefix="gqjs_json_mod_") as td:
+        cfg_json = os.path.join(td, "cfg.json")
+        bad_json = os.path.join(td, "bad.json")
+        plain_js = os.path.join(td, "plain.js")
+        entry = os.path.join(td, "entry.js")
+        out_qjs = os.path.join(td, "entry.qjs")
+        with open(cfg_json, "w", encoding="utf-8") as f:
+            f.write('{"name":"gqjs","n":42}\n')
+        with open(bad_json, "w", encoding="utf-8") as f:
+            f.write("{not valid json")
+        with open(plain_js, "w", encoding="utf-8") as f:
+            f.write("export const x = 1;\n")
+        with open(entry, "w", encoding="utf-8") as f:
+            f.write(
+                'import cfg from "./cfg.json" with { type: "json" };\n'
+                'const dyn = (await import("./cfg.json", { with: { type: "json" } })).default;\n'
+                'let missingAttr = null;\n'
+                'try { await import("./cfg.json"); } catch (e) { missingAttr = e; }\n'
+                'let badAttr = null;\n'
+                'try { await import("./cfg.json", { with: { foo: "1" } }); } catch (e) { badAttr = e; }\n'
+                'let badType = null;\n'
+                'try { await import("./cfg.json", { with: { type: "css" } }); } catch (e) { badType = e; }\n'
+                'let badSyntax = null;\n'
+                'try { await import("./bad.json", { with: { type: "json" } }); } catch (e) { badSyntax = e; }\n'
+                'let jsAsJson = null;\n'
+                'try { await import("./plain.js", { with: { type: "json" } }); } catch (e) { jsAsJson = e; }\n'
+                'console.log(JSON.stringify({\n'
+                '  name: cfg.name, n: cfg.n, same: cfg === dyn,\n'
+                '  miss: missingAttr instanceof TypeError,\n'
+                '  attr: badAttr instanceof TypeError,\n'
+                '  type: badType instanceof TypeError,\n'
+                '  syn: badSyntax instanceof SyntaxError,\n'
+                '  jsj: jsAsJson instanceof SyntaxError,\n'
+                '}));\n'
+            )
+
+        r = run_gqjs("run", entry)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert r.stdout.strip() == '{"name":"gqjs","n":42,"same":true,"miss":true,"attr":true,"type":true,"syn":true,"jsj":true}', r.stdout
+
+        # QuickJS-NG v0.19 JS_WriteObject drops static req_module_entries.attributes:
+        # gqjs compile rejects static import attributes cleanly, while dynamic import() works.
+        r = run_gqjs("compile", entry, "-o", out_qjs)
+        assert r.returncode != 0 and "bytecode" in r.stderr, (r.returncode, r.stderr)
+
+        dyn_entry = os.path.join(td, "dyn_entry.js")
+        with open(dyn_entry, "w", encoding="utf-8") as f:
+            f.write(
+                'const cfg = (await import("./cfg.json", { with: { type: "json" } })).default;\n'
+                'console.log(JSON.stringify(cfg));\n'
+            )
+        r = run_gqjs("compile", dyn_entry, "-o", out_qjs)
+        assert r.returncode == 0, r.stderr
+        r = subprocess.run([GQJS, "run", out_qjs], cwd="/tmp", capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0 and r.stdout.strip() == '{"name":"gqjs","n":42}', (r.stdout, r.stderr)
+
+        # Static unknown attribute fails at compile and runtime; compiling .json directly is rejected
+        bad_entry = os.path.join(td, "bad_attr.js")
+        with open(bad_entry, "w", encoding="utf-8") as f:
+            f.write('import x from "./cfg.json" with { type: "css" };\n')
+        assert run_gqjs("run", bad_entry).returncode != 0
+        assert run_gqjs("compile", bad_entry, "-o", out_qjs).returncode != 0
+        assert run_gqjs("compile", cfg_json, "-o", out_qjs).returncode == 2
+
+    print("PASS [test_cli] 28/28 CLI end-to-end tests")
 
 
 if __name__ == "__main__":

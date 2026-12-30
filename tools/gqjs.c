@@ -207,6 +207,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "gqjs compile: option '--disallow-code-generation-from-strings' is not supported\n");
             return 2;
         }
+        if (g_str_has_suffix(target, ".json")) {
+            fprintf(stderr, "gqjs compile: cannot compile JSON module '%s'\n", target);
+            return 2;
+        }
         GError *err = NULL;
         char *src = NULL;
         int rc = 0;

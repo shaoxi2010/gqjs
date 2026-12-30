@@ -19,13 +19,17 @@
 static GResource * gum_quick_get_runtime_resource (void);
 static char * gum_normalize_module_name (JSContext * ctx,
     const char * base_name, const char * name, void * opaque);
+static int gum_check_import_attributes (JSContext * ctx, void * opaque,
+    JSValueConst attributes);
+static int gum_compile_check_import_attributes (JSContext * ctx, void * opaque,
+    JSValueConst attributes);
 static JSModuleDef * gum_load_module (JSContext * ctx,
-    const char * module_name, void * opaque);
+    const char * module_name, void * opaque, JSValueConst attributes);
 static JSValue gum_compile_module (JSContext * ctx, const GumESAsset * asset);
 static char * gum_compile_stub_normalize (JSContext * ctx,
     const char * base_name, const char * name, void * opaque);
 static JSModuleDef * gum_compile_stub_load (JSContext * ctx,
-    const char * module_name, void * opaque);
+    const char * module_name, void * opaque, JSValueConst attributes);
 
 static GResource *
 gum_quick_get_runtime_resource (void)
@@ -82,8 +86,8 @@ gum_quick_ensure_runtime_cache (void)
     g_array_set_clear_func (cache, gum_runtime_bytecode_clear);
 
     if (rt != NULL)
-      JS_SetModuleLoaderFunc (rt, gum_compile_stub_normalize,
-          gum_compile_stub_load, NULL);
+      JS_SetModuleLoaderFunc2 (rt, gum_compile_stub_normalize,
+          gum_compile_stub_load, gum_check_import_attributes, NULL);
 
     if (children != NULL && ctx != NULL)
     {
@@ -190,9 +194,10 @@ gum_es_program_new_runtime (JSContext * ctx)
 
   gum_quick_ensure_runtime_cache ();
 
-  JS_SetModuleLoaderFunc (JS_GetRuntime (ctx),
+  JS_SetModuleLoaderFunc2 (JS_GetRuntime (ctx),
       gum_normalize_module_name,
       gum_load_module,
+      gum_check_import_attributes,
       program);
 
   return program;
@@ -624,10 +629,176 @@ gum_compile_stub_normalize (JSContext * ctx,
 static JSModuleDef *
 gum_compile_stub_load (JSContext * ctx,
                        const char * module_name,
-                       void * opaque)
+                       void * opaque,
+                       JSValueConst attributes)
 {
   (void) opaque;
+  (void) attributes;
   return JS_NewCModule (ctx, module_name, NULL);
+}
+
+static int
+gum_check_import_attributes (JSContext * ctx,
+                             void * opaque,
+                             JSValueConst attributes)
+{
+  JSPropertyEnum * tab = NULL;
+  uint32_t len = 0;
+
+  (void) opaque;
+  if (JS_IsUndefined (attributes) || JS_IsNull (attributes))
+    return 0;
+  if (!JS_IsObject (attributes))
+  {
+    JS_ThrowTypeError (ctx, "import attributes must be an object");
+    return -1;
+  }
+
+  if (JS_GetOwnPropertyNames (ctx, &tab, &len, attributes,
+      JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+    return -1;
+
+  for (uint32_t i = 0; i < len; i++)
+  {
+    const char * key = JS_AtomToCString (ctx, tab[i].atom);
+    JSValue val;
+    const char * str;
+
+    if (key == NULL)
+      goto fail;
+    if (g_strcmp0 (key, "type") != 0)
+    {
+      JS_ThrowTypeError (ctx, "unsupported import attribute '%s'", key);
+      JS_FreeCString (ctx, key);
+      goto fail;
+    }
+    JS_FreeCString (ctx, key);
+
+    val = JS_GetProperty (ctx, attributes, tab[i].atom);
+    if (JS_IsException (val))
+      goto fail;
+    if (!JS_IsString (val))
+    {
+      JS_FreeValue (ctx, val);
+      JS_ThrowTypeError (ctx, "import attribute 'type' must be a string");
+      goto fail;
+    }
+    str = JS_ToCString (ctx, val);
+    JS_FreeValue (ctx, val);
+    if (str == NULL)
+      goto fail;
+    if (g_strcmp0 (str, "json") != 0)
+    {
+      JS_ThrowTypeError (ctx, "unsupported import attribute type '%s'", str);
+      JS_FreeCString (ctx, str);
+      goto fail;
+    }
+    JS_FreeCString (ctx, str);
+  }
+
+  JS_FreePropertyEnum (ctx, tab, len);
+  return 0;
+
+fail:
+  JS_FreePropertyEnum (ctx, tab, len);
+  return -1;
+}
+
+static int
+gum_compile_check_import_attributes (JSContext * ctx,
+                                     void * opaque,
+                                     JSValueConst attributes)
+{
+  JSPropertyEnum * tab = NULL;
+  uint32_t len = 0;
+
+  if (gum_check_import_attributes (ctx, opaque, attributes) < 0)
+    return -1;
+  if (JS_IsUndefined (attributes) || JS_IsNull (attributes))
+    return 0;
+  if (JS_GetOwnPropertyNames (ctx, &tab, &len, attributes,
+      JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+    return -1;
+  JS_FreePropertyEnum (ctx, tab, len);
+  if (len > 0)
+  {
+    JS_ThrowTypeError (ctx,
+        "static import attributes are not preserved in QuickJS bytecode; "
+        "run source directly or use dynamic import()");
+    return -1;
+  }
+  return 0;
+}
+
+static gboolean
+gum_is_json_import (JSContext * ctx,
+                    JSValueConst attributes,
+                    gboolean * out_is_json)
+{
+  JSValue val;
+  const char * str;
+
+  *out_is_json = FALSE;
+  if (JS_IsUndefined (attributes) || !JS_IsObject (attributes))
+    return TRUE;
+
+  val = JS_GetPropertyStr (ctx, attributes, "type");
+  if (JS_IsException (val))
+    return FALSE;
+  if (JS_IsString (val))
+  {
+    str = JS_ToCString (ctx, val);
+    JS_FreeValue (ctx, val);
+    if (str == NULL)
+      return FALSE;
+    *out_is_json = (g_strcmp0 (str, "json") == 0);
+    JS_FreeCString (ctx, str);
+    return TRUE;
+  }
+  JS_FreeValue (ctx, val);
+  return TRUE;
+}
+
+static int
+gum_json_module_init (JSContext * ctx,
+                      JSModuleDef * m)
+{
+  JSValue val = JS_GetModulePrivateValue (ctx, m);
+  JS_SetModulePrivateValue (ctx, m, JS_UNDEFINED);
+  return JS_SetModuleExport (ctx, m, "default", val);
+}
+
+static JSModuleDef *
+gum_create_json_module (JSContext * ctx,
+                        const char * module_name,
+                        const gchar * data,
+                        gsize size,
+                        gboolean nul_terminated)
+{
+  gchar * copy = nul_terminated ? NULL : g_strndup (data, size);
+  const gchar * json_buf = (copy != NULL) ? copy : data;
+  JSValue val;
+  JSModuleDef * m;
+
+  /* Parse before JS_NewCModule so syntax errors leave loaded_modules clean. */
+  val = JS_ParseJSON (ctx, json_buf, size, module_name);
+  g_free (copy);
+  if (JS_IsException (val))
+    return NULL;
+
+  m = JS_NewCModule (ctx, module_name, gum_json_module_init);
+  if (m == NULL)
+  {
+    JS_FreeValue (ctx, val);
+    return NULL;
+  }
+  if (JS_AddModuleExport (ctx, m, "default") != 0)
+  {
+    JS_FreeValue (ctx, val);
+    return NULL;
+  }
+  JS_SetModulePrivateValue (ctx, m, val); /* steals val */
+  return m;
 }
 
 GBytes *
@@ -640,6 +811,13 @@ gum_es_compile_bytecode (const gchar * name,
   gchar * filename;
   JSValue val;
   GBytes * bytes = NULL;
+
+  if (name != NULL && g_str_has_suffix (name, ".json"))
+  {
+    g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Cannot compile JSON module '%s' to bytecode", name);
+    return NULL;
+  }
 
   rt = JS_NewRuntime ();
   if (rt == NULL)
@@ -680,9 +858,10 @@ gum_es_compile_bytecode (const gchar * name,
     }
   }
 
-  /* Single-file ESM compilation: record raw specifiers; load deps at runtime. */
-  JS_SetModuleLoaderFunc (rt, gum_compile_stub_normalize,
-      gum_compile_stub_load, NULL);
+  /* Single-file ESM compilation: record raw specifiers; load deps at runtime.
+   * Upstream QuickJS v0.19 JS_WriteObject drops static req_module_entries.attributes. */
+  JS_SetModuleLoaderFunc2 (rt, gum_compile_stub_normalize,
+      gum_compile_stub_load, gum_compile_check_import_attributes, NULL);
 
   val = _gum_quick_compile_source (ctx, source, strlen (source), filename, NULL);
 
@@ -742,16 +921,29 @@ gum_quick_compile_bytecode (const gchar * source,
 static JSModuleDef *
 gum_load_module (JSContext * ctx,
                  const char * module_name,
-                 void * opaque)
+                 void * opaque,
+                 JSValueConst attributes)
 {
   GumESProgram * program = opaque;
   GumESAsset * asset;
   JSValue val;
   JSModuleDef * mod;
+  gboolean is_json = FALSE;
+  gboolean is_json_path;
+
+  if (!gum_is_json_import (ctx, attributes, &is_json))
+    return NULL;
+  is_json_path = g_str_has_suffix (module_name, ".json");
 
   if (program->allow_runtime_load &&
       g_str_has_prefix (module_name, GUM_QUICK_RUNTIME_PREFIX "/"))
   {
+    if (is_json)
+    {
+      JS_ThrowTypeError (ctx,
+          "module '%s' cannot be imported with { type: 'json' }", module_name);
+      return NULL;
+    }
     GBytes * bc = gum_quick_lookup_runtime_bytecode (module_name);
     if (bc != NULL)
     {
@@ -775,6 +967,16 @@ gum_load_module (JSContext * ctx,
       : NULL;
   if (asset != NULL)
   {
+    if (is_json)
+      return gum_create_json_module (ctx, module_name, asset->data,
+          asset->data_size, FALSE);
+    if (is_json_path)
+    {
+      JS_ThrowTypeError (ctx,
+          "module '%s' needs an import attribute of { type: 'json' }",
+          module_name);
+      return NULL;
+    }
     val = gum_compile_module (ctx, asset);
     if (JS_IsException (val))
       return NULL;
@@ -791,6 +993,13 @@ gum_load_module (JSContext * ctx,
     if (vm != NULL && (_gum_quick_is_native_module_path (module_name) ||
         _gum_quick_host_is_preloaded_native (vm, module_name)))
     {
+      if (is_json)
+      {
+        JS_ThrowTypeError (ctx,
+            "native module '%s' cannot be imported with { type: 'json' }",
+            module_name);
+        return NULL;
+      }
       return _gum_quick_host_load_native_esm (vm, ctx, module_name);
     }
   }
@@ -803,12 +1012,27 @@ gum_load_module (JSContext * ctx,
     GError * err = NULL;
     GumESAsset * disk_asset;
 
+    if (!is_json && is_json_path)
+    {
+      JS_ThrowTypeError (ctx,
+          "module '%s' needs an import attribute of { type: 'json' }",
+          module_name);
+      return NULL;
+    }
+
     if (!g_file_get_contents (module_name, &contents, &size, &err))
     {
       JS_ThrowPlainError (ctx, "%s",
           err != NULL ? err->message : "failed to read module");
       g_clear_error (&err);
       return NULL;
+    }
+
+    if (is_json)
+    {
+      mod = gum_create_json_module (ctx, module_name, contents, size, TRUE);
+      g_free (contents);
+      return mod;
     }
 
     disk_asset = gum_es_asset_new (module_name, contents, size, g_free);
