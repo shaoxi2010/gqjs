@@ -2,7 +2,9 @@
 
 本手册完整描述当前 `gqjs` / `libgumqjs` 运行时向 JavaScript 暴露的全部全局函数、对象、类、属性、行为约定与实战样例。你**无需查阅 C 源码**即可编写 Linux 系统脚本、网络服务、D-Bus 守护程序与嵌入式脚本插件。
 
-> **引擎基础**：内置上游 `quickjs-ng v0.19.0`（支持 ES2023+、ES Modules、Top-Level `await`、`async`/`await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`、`TypedArray`、`Promise.allSettled` 等）。脚本默认运行在严格模式（`'use strict'`）下；64 位大整数与弱引用析构请直接使用原生 ES2020 `BigInt` 与 ES2021 `WeakRef` / `FinalizationRegistry`。
+> **引擎基础**：内置上游 `quickjs-ng v0.19.0`（支持 ES2023+、ES Modules、Import Attributes `with { type: 'json' }`、Explicit Resource Management `using` / `await using` / `DisposableStack` / `AsyncDisposableStack` / `SuppressedError`、原生 `Uint8Array.{fromBase64,toBase64,fromHex,toHex}`、Top-Level `await`、`async`/`await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`、`TypedArray`、`Promise.allSettled` 等）。脚本默认运行在严格模式（`'use strict'`）下；64 位大整数与弱引用析构请直接使用原生 ES2020 `BigInt` 与 ES2021 `WeakRef` / `FinalizationRegistry`。
+
+> **显式资源管理 (`using` / `await using`)**：同步关闭资源挂载 `[Symbol.dispose]`（`File` 单独幂等实现以保留手动二次 `close()` 抛错；`Fs.Dir`、`FileMonitor`、`SignalWatcher`、`Subprocess`、`SqliteDatabase`、`SqliteStatement`、`DBusProxy` 与其订阅句柄均幂等），异步关闭资源挂载 `[Symbol.asyncDispose]`（`IOStream`/`SocketConnection`/`InputStream`/`OutputStream`/`SocketListener`/`DatagramSocket`，普通同步 `using` 会抛 `TypeError`；`await using` 对同步资源自动回退至 `[Symbol.dispose]`）。
 
 ---
 
@@ -11,7 +13,7 @@
 0. [执行模型总览：`[async]` / `[sync]` / `[callback]` 速查表](#0-执行模型总览async--sync--callback-速查表)
 1. [全局基础：日志、定时器、`sleep`、`TextEncoder`/`TextDecoder` 与独立 `js/cli.js` 模块](#1-全局基础日志定时器sleeptextencodertextdecoder-与独立-jsclijs-模块)
 2. [脚本与磁盘 ES Module (`Script` / `import.meta`)](#2-脚本与磁盘-es-module-script--importmeta)
-3. [进程、系统、路径、OS 组件、Base64 与 Crypto (`Process` / `Os.Unix` / `System` / `Path` / `Base64` / `Crypto`)](#3-进程系统路径base64-与-crypto)
+3. [进程、系统、路径、OS 组件与 Crypto (`Process` / `Os.Unix` / `System` / `Path` / `Crypto`)](#3-进程系统路径os-组件与-crypto)
 4. [INI 配置文件与轻量 XML (`KeyFile` / `Xml`)](#4-ini-配置文件与轻量-xml-keyfile--xml)
 5. [子进程管理 (`Subprocess`)](#5-子进程管理-subprocess)
 6. [哈希校验 (`Checksum` / `Crypto.hash`)](#6-哈希校验-checksum-sync)
@@ -50,8 +52,8 @@
 | **`Variant`** | — | — | **全部 `[sync]`**（`new Variant(type, value)`、`Variant.from`/`fromBytes`/`parse`、`.type`/`.isContainer`/`.length`/`.unpack()`/`.getChild()`/`.children()`/`.lookup()`/`.equals()`/`.toString()`/`.toBytes()`、`for..of`） |
 | **`DBus`** | **`DBus.session`/`system`**、**`bus.call`**（支持 `noAutoStart`/`allowInteractiveAuthorization`）、**`bus.ownName`**（均支持 `{ signal, timeout }`，`exportObject` 导出方法支持 `async`） | **`bus.subscribeSignal`**（2 参 `(payload, meta)` + `arg0` 过滤）、**`bus.watchName`**、**`bus.exportObject`**（被动回调处理器） | `DBus.currentInvocation`、`bus.uniqueName`/`isClosed`、`bus.emitSignal`、`unsubscribeSignal`/`unownName`/`unwatchName`/`unexportObject`（可选独立模块：`gumqjs/dbus.js`） |
 | **`Process`** | *(借助 `getStdin`/`getStdout`/`getStderr` 返回的异步流)* | — | `Process.env`、`getPid`/`getTid`/`getCwd`/`chdir`/`getName`/`setName`/`getenv`/`setenv`/`unsetenv`/`listenv`、`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`（systemd 通知见独立模块 `gumqjs/systemd.js`） |
-| **`Os.Unix`** | **`Os.Unix.Socket.listen`/`connect`/`bind`**（及 `Os.Unix.InputStream`/`OutputStream` 异步流） | **`Os.Unix.onSignal(sig, cb, opts?)`**（返回 `SignalWatcher`，调 `.cancel()` 停止） | `getUid`/`getEuid`/`getGid`/`getEgid`、`isTty(fd)`、`kill(pid[, sig])`、`mmap(path)`、`Os.Unix.Socket.{type,localAddress,peerAddress}(fd)`、`new Os.Unix.InputStream(fd, opts?)`/`OutputStream(fd, opts?)` |
-| **`System` / `Path` / `Base64` / `Crypto` / `Checksum`** | — | — | **全部 `[sync]`**（含 `Crypto.hmac`/`Crypto.Hmac`/`Crypto.timingSafeEqual`、`Path.{normalize,resolve,extname}`） |
+| **`Os.Unix`** | **`Os.Unix.Socket.listen`/`connect`/`bind`**（及 `Os.Unix.InputStream`/`OutputStream` 异步流） | **`Os.Unix.onSignal(sig, cb, opts?)`**（返回 `SignalWatcher`，调 `.cancel()` 停止） | `getUid`/`getEuid`/`getGid`/`getEgid`、`isTty(fd)`、`kill(pid[, sig])`、`mmap(path[, { readonly }])`、`Os.Unix.Socket.{type,localAddress,peerAddress}(fd)`、`new Os.Unix.InputStream(fd, opts?)`/`OutputStream(fd, opts?)` |
+| **`System` / `Path` / `Crypto` / `Checksum`** | — | — | **全部 `[sync]`**（含 `Crypto.hmac`/`Crypto.Hmac`/`Crypto.timingSafeEqual`、`Path.{normalize,resolve,extname}`；Base64/Hex 用原生 `Uint8Array` API） |
 | **`SqliteDatabase`** | — | — | **全部 `[sync]`**（`open`/`openInline`/`busyTimeout`/`exec`/`prepare`/`dump`/`close`、`stmt.*` 含 `stmt.close()`） |
 | **C 宿主扩展** | 宿主调用 `gum_quick_call_new_promise()` / `gum_quick_call_new_cancellable_promise()` 返回的任意函数 | 宿主保存 `GumQuickCallback` 触发的回调 | 宿主普通 `GumQuickFunc` 返回值 |
 
@@ -220,7 +222,7 @@ gc();
 
 ---
 
-## 3. 进程、OS 组件、系统、路径、Base64 与 Crypto
+## 3. 进程、系统、路径、OS 组件与 Crypto
 
 所有基础系统能力按功能域拆分为独立顶层命名空间（已彻底移除旧的 `GLib` 全局对象），所有查询统一采用方法调用风格。
 
@@ -250,7 +252,7 @@ gc();
 | :--- | :---: | :--- | :--- |
 | `Os.Unix.getUid()` / `getEuid()` / `getGid()` / `getEgid()` | `[sync]` | `number` | 当前进程真实/有效 UID 与 GID |
 | `Os.Unix.isTty(fd)` | `[sync]` | `boolean` | 检测文件描述符（如 `0`/`1`/`2`）是否连接交互终端（`isatty(fd) !== 0`） |
-| `Os.Unix.mmap(path)` | `[sync]` | `ArrayBuffer` | Unix 零拷贝映射（`open(O_RDONLY \| O_CLOEXEC \| O_NONBLOCK)` + `MAP_PRIVATE` COW；非普通文件如目录/FIFO/设备分别报 `EISDIR`/`EINVAL`，不阻塞；只读文件与运行中二进制均可零拷贝映射且不触发 `IN_CLOSE_WRITE`/`ETXTBSY`，0 字节返回空 `ArrayBuffer`） |
+| `Os.Unix.mmap(path, options?)` | `[sync]` | `ArrayBuffer` | Unix 零拷贝映射（`open(O_RDONLY \| O_CLOEXEC \| O_NONBLOCK)` + `MAP_PRIVATE`；非普通文件如目录/FIFO/设备分别报 `EISDIR`/`EINVAL`，不阻塞；默认 COW 可写，传 `{ readonly: true }` 时使用 `PROT_READ` + `JS_SetImmutableArrayBuffer(ab, true)`，0 字节文件同样标为 `immutable: true`；在不可变缓冲上调用 `transfer()`/`slice()`/`TypedArray.set()`/`DataView.set*()`/`Crypto.getRandomValues()`/`TextEncoder.encodeInto()` 均抛 `TypeError`，索引赋值在 `quickjs-ng v0.19.0` 下静默无效且不触发 SIGSEGV） |
 | `Os.Unix.onSignal(sig, callback, options?)` | `[callback]` | `SignalWatcher` | 监听 Unix 信号，`sig` 支持名称（`'SIGHUP'`/`'SIGINT'`/`'SIGTERM'`/`'SIGUSR1'`/`'SIGUSR2'`/`'SIGWINCH'`）或正整数信号编号；回调接收信号名 `callback(sigName)`；可选 `{ once?: boolean }`；返回 `{ isCancelled, cancel() }` 句柄 |
 | `Os.Unix.kill(pid, signal = 'SIGTERM')` | `[sync]` | `void` | 向指定正整数 `pid` 发送 POSIX 信号（`signal` 支持 `'SIGTERM'`/`'SIGKILL'`/`'SIGINT'` 等信号名、正整数信号编号，或 `0` 用于进程存活探测；`pid <= 0` 拒绝） |
 | `Os.Unix.Socket.listen(opts)` / `connect(opts)` / `bind(opts)` | `[async]` | `SocketListener` / `SocketConnection` / `DatagramSocket` | Unix 域流式监听/连接与数据报绑定（`opts`: `{ path?, type?: 'path'\|'abstract'\|'abstract-padded'\|'anonymous', backlog?, tls?, reuseAddress?, signal?, timeout? }`；关闭路径型 Unix listener/datagram 时自动 `unlink` 套接字文件） |
@@ -299,12 +301,12 @@ const sig = Os.Unix.onSignal('SIGUSR1', sigName => {
 | `Path.getUserConfigDir()` / `getUserDataDir()` / `getUserCacheDir()` / `getUserRuntimeDir()` | `string` | XDG 用户级目录 |
 | `Path.getSystemConfigDirs()` / `getSystemDataDirs()` | `string[]` | XDG 系统级目录列表 |
 
-### 3.4 编解码与加密随机数 (`Base64` / `Crypto`) `[sync]`
+### 3.4 加密随机数与 HMAC (`Crypto`) `[sync]`
+
+> **Base64 / Hex 编解码**：已移除冗余的 `globalThis.Base64`，请直接使用 `quickjs-ng v0.19.0` 原生 TC39 API：`new TextEncoder().encode(str).toBase64()`、`Uint8Array.fromBase64(text, { alphabet?, lastChunkHandling? })`（返回紧凑 `Uint8Array`，允许 ASCII 空白与可选尾部 `=`，非法输入抛 `SyntaxError`；支持 `{ alphabet: 'base64url' }`）、`u8.setFromBase64(text)` 以及 `u8.toHex()` / `Uint8Array.fromHex(hex)`。
 
 | 方法 | 返回类型 | 说明 |
 | :--- | :--- | :--- |
-| `Base64.encode(data)` | `string` | 对 `string` / `ArrayBuffer` / `TypedArray` / `number[]` 做 Base64 编码 |
-| `Base64.decode(text)` | `ArrayBuffer` | 严格按 RFC 4648（允许 ASCII 空白与可选尾部 `=` 填充）解码 Base64 为 `ArrayBuffer`，非法字符或错位填充抛错 |
 | `Crypto.randomUUID()` | `string` | 生成随机 UUIDv4 字符串 |
 | `Crypto.randomBytes(size)` | `Uint8Array` | 通过平台 CSPRNG（Windows `BCryptGenRandom`、Apple/BSD `arc4random_buf`、Linux `getrandom()` 回退 `/dev/urandom`）生成密码学安全随机字节 |
 | `Crypto.getRandomValues(typedArray)` | `TypedArray` | 原地填充整数 `TypedArray` 的 CSPRNG 随机字节（单次上限 65536 字节，超限抛 `RangeError`） |
@@ -875,5 +877,5 @@ db.close();
 | 类别 | 现状说明 |
 | :--- | :--- |
 | **保留并精炼的核心绑定** | `Script.{evaluate,load,nextTick,pin,unpin}`、`File`、`IOStream`/`InputStream`/`OutputStream`、`Socket`/`SocketListener`/`SocketConnection`、`Checksum`、`SqliteDatabase`、`console`、`gc`、`setTimeout`/`setInterval`/`setImmediate` |
-| **GumQJS 新增（面向 GLib/GIO 通用层与系统化 OS 组件）** | `AbortController`/`AbortSignal`（全异步单次 `{ signal, timeout }`）、独立 ES 模块 `js/{cli,dbus,systemd}.js`、`TextEncoder`/`TextDecoder`、`sleep(ms, opts?)`、本地磁盘相对 ES Module `import`（含 `file://`）+ `import.meta.{url,dirname,filename}`、`#!/usr/bin/env gqjs` Shebang 直跑、`Fs`（19 项文件系统 API + `Fs.Dir` + `Fs.openDir` + `Fs.watch`）、`Path`（纯 GLib 跨平台路径规范化 + `normalize`/`resolve`/`extname` + XDG 目录）、`Process`（`Process.env` Proxy + per-VM 隔离环境变量与进程名 + `getPid`/`getTid`/`getCwd`/`chdir`/`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`）、`Os.Unix`（`getUid`~`getEgid`/`isTty`/`onSignal`/`kill`/`mmap`/`Socket`/`InputStream`/`OutputStream`）、`System`（宿主机信息/时钟/`which`/`formatSize`）、`Base64`、`Crypto`（`randomUUID`/`randomBytes`/`getRandomValues`/`hash`/`hmac`/`Hmac`/`timingSafeEqual`）、`KeyFile`、`Xml`（基于 `GMarkup` 的解析/流式/序列化）、`Subprocess.{exec,spawn,shellQuote,parseArgv}`（纯 GIO 跨平台，含 `{cwd,env,clearEnv,stdin,stdout,stderr,killOnDrop,maxBuffer}` 管道流）、`Socket.bind` (`DatagramSocket`) 与 GIO TLS（含 ALPN）、`DBus`/`DBusConnection`（含 `DBus.currentInvocation`）、`File.{readContents,replaceContents,openRead,openWrite}`、以及面向 C 宿主的显式循环/多线程 `GumQuickVm` + `GumQuickFuncDef` + 四阶段 `GumQuickBindingDef` |
+| **GumQJS 新增（面向 GLib/GIO 通用层与系统化 OS 组件）** | `AbortController`/`AbortSignal`（全异步单次 `{ signal, timeout }`）、`using`/`await using` 资源协议、JSON 模块导入属性（`with { type: 'json' }`）、独立 ES 模块 `js/{cli,dbus,systemd}.js`、`TextEncoder`/`TextDecoder`、`sleep(ms, opts?)`、本地磁盘相对 ES Module `import`（含 `file://`）+ `import.meta.{url,dirname,filename}`、`#!/usr/bin/env gqjs` Shebang 直跑、`Fs`（19 项文件系统 API + `Fs.Dir` + `Fs.openDir` + `Fs.watch`）、`Path`（纯 GLib 跨平台路径规范化 + `normalize`/`resolve`/`extname` + XDG 目录）、`Process`（`Process.env` Proxy + per-VM 隔离环境变量与进程名 + `getPid`/`getTid`/`getCwd`/`chdir`/`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`）、`Os.Unix`（`getUid`~`getEgid`/`isTty`/`onSignal`/`kill`/`mmap(path[, { readonly }])`/`Socket`/`InputStream`/`OutputStream`）、`System`（宿主机信息/时钟/`which`/`formatSize`）、`Crypto`（`randomUUID`/`randomBytes`/`getRandomValues`/`hash`/`hmac`/`Hmac`/`timingSafeEqual`；Base64/Hex 复用原生 `Uint8Array`）、`KeyFile`、`Xml`（基于 `GMarkup` 的解析/流式/序列化）、`Subprocess.{exec,spawn,shellQuote,parseArgv}`（纯 GIO 跨平台，含 `{cwd,env,clearEnv,stdin,stdout,stderr,killOnDrop,maxBuffer}` 管道流）、`Socket.bind` (`DatagramSocket`) 与 GIO TLS（含 ALPN）、`DBus`/`DBusConnection`（含 `DBus.currentInvocation`）、`File.{readContents,replaceContents,openRead,openWrite}`、以及面向 C 宿主的显式循环/多线程 `GumQuickVm` + `GumQuickFuncDef` + 四阶段 `GumQuickBindingDef` |
 | **刻意移除（不再属于本项目范围）** | 旧杂烩 `GLib` 全局对象、全部动态插桩与裸内存/FFI 对象（`Frida`、`rpc`、`send`、`recv`、`Thread`、`Interceptor`、`Stalker`、`CModule`、`Kernel`、`ObjC`、`Java`、`Swift`、`Worker`、`DebugSymbol`、`ApiResolver`、`Instruction`、`Memory`、`Module`、`NativePointer`/`ptr`/`NULL`、`NativeFunction`、`SystemFunction`、`NativeCallback`、`ArrayBuffer.{wrap,unwrap}`、`OutputStream.writeMemoryRegion`），以及可由现代 ES 标准替代的历史包装（`Int64`/`UInt64` -> `BigInt`、`Script.{bindWeak,unbindWeak}` -> `WeakRef`/`FinalizationRegistry`、`SourceMap`/`hexdump`）；原生 C 能力统一由宿主经 `GumQuickVm` 安全授予 |

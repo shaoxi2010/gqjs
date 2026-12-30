@@ -90,7 +90,9 @@ gqjs --help
   - 若脚本调用了 `Process.setExitCode(code)` 且正常结束：返回 `code`
   - `0`：正常结束且无未捕获错误，`-h`/`--help` 或 `-V`/`--version`，或收到 `SIGINT`/`SIGTERM` 干净退出
   - `1`：文件读取失败、编译/语法错误，或运行期至少发生 1 次未捕获 JS 异常
-  - `2`：`gqjs` CLI 参数缺失/未知选项/`compile` 缺少 `-o`，或使用独立 `js/cli.js` 模块时 `Cli.parse()` 遇到非法参数
+  - `2`：`gqjs` CLI 参数缺失/未知选项/`compile` 缺少 `-o` 或传入 `.json`/不支持 `--disallow-code-generation-from-strings`，或使用独立 `js/cli.js` 模块时 `Cli.parse()` 遇到非法参数
+- **禁用动态代码生成（对齐 Node.js）**：`gqjs [run|eval] --disallow-code-generation-from-strings ...` 禁止 `eval()` / `Function()` / `AsyncFunction` / `GeneratorFunction` / `AsyncGeneratorFunction` 编译字符串（抛防篡改 `EvalError`，非字符串 `eval(x)` 原样返回，C API `gum_quick_vm_eval()` 与正常 ESM 加载不受影响）。
+- **JSON 模块与 `with` 导入属性**：`gqjs run` / `eval` 支持静态与动态 `with { type: 'json' }`（拒绝未知属性与裸导 `.json`）；因上游 `quickjs-ng v0.19.0` `JS_WriteObject` 不保留静态导入属性，`gqjs compile` 会拒绝静态 `with { ... }` 与直接编译 `.json`（动态 `import('./x.json', { with: { type: 'json' } })` 可正常编译运行）。
 - **原生 `.so` 模块（CLI 默认开启，支持 Python SOABI 风格多架构）**：支持在脚本中直接 `import mod, { fn } from './addon'` / `'./addon.so'` 或配置 `GQJS_MODULE_PATH=/dir1:/dir2` 后按模块名/包路径导入（如 `import addon from 'native_addon'`、`import sensor from 'hw/sensor'`），自动优先匹配当前架构的 `.<SOABI>.so` 并向下兼容普通 `.so`。
 - **事件循环自动保活条件**（`gum_quick_vm_has_pending_activity`）：
   以下任意一项活跃时，事件循环会保持运行直到全部结束或收到 `SIGINT`/`SIGTERM`：
@@ -134,7 +136,7 @@ executable('my_host', 'host.c',
 | :--- | :--- | :--- |
 | `gum_quick_vm_new(NULL, &err)` | 当前线程上下文（`g_main_context_ref_thread_default()`） | CLI、GTK / Qt 主线程（自动命中 `g_main_context_default()`）、**Qt `QThread`**（自动命中 `QEventDispatcherGlib` 推入的线程上下文，无需获取 Qt 内部指针） |
 | `gum_quick_vm_new(ctx, &err)` | 调用方创建传入的 `GMainContext *`（如 `g_main_context_new()` 或 `g_main_loop_get_context(loop)`） | 守护进程自定义 `GMainLoop`、单线程多 VM 共享循环、或多线程工作池（每工作线程独立 `GMainContext` 互不干扰） |
-| `gum_quick_vm_new_with_options(ctx, &opts, &err)` | 同上，并应用 `GumQuickVmOptions` 配额 | `memory_limit_bytes`（`0` = 不限，含已记账外部堆 `ArrayBuffer`）、`max_stack_size_bytes`（`0` = QuickJS 默认 256 KiB）、`gc_threshold_bytes`（`0` = QuickJS 默认） |
+| `gum_quick_vm_new_with_options(ctx, &opts, &err)` | 同上，并应用 `GumQuickVmOptions` 配额与安全选项 | `memory_limit_bytes`（`0` = 不限，含已记账外部堆 `ArrayBuffer`）、`max_stack_size_bytes`（`0` = QuickJS 默认 256 KiB）、`gc_threshold_bytes`（`0` = QuickJS 默认）、`disallow_code_generation`（`TRUE` 时启用 `JS_SetDynamicCodeHooks` 禁止 `eval()`/`Function()` 字符串编译并抛 `EvalError`） |
 
 **循环驱动、线程所有权与控制接口**：
 - `gum_quick_vm_gc(vm)`：在 VM 所属线程触发一次完整 QuickJS 垃圾回收（不隐式调用 `malloc_trim(0)`）。

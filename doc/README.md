@@ -7,7 +7,7 @@
 | 文档 | 目标读者 | 核心内容 |
 | :--- | :--- | :--- |
 | [项目总览 (README)](../README.md) | 所有用户 | 项目简介、核心优势、构建安装、7 组示例矩阵、快速上手、许可与致谢 |
-| [JavaScript API 参考手册](./js-api-reference.md) | 脚本开发者 | **按功能域组织的完整 JS 手册**（含 `[async]`/`[sync]`/`[callback]` 速查、`AbortController`/`TextEncoder`/`TextDecoder`/`sleep`/磁盘 ESM/`Fs`/`File`/`Path`/`Process`/`Os.Unix`/`System`/`Subprocess`/`KeyFile`/`Xml`/`Variant`/`Base64`/`Crypto`/`Checksum`/`Socket`/`Stream`/`DBus`/`SqliteDatabase` 与独立模块 `js/{cli,dbus,systemd}.js`） |
+| [JavaScript API 参考手册](./js-api-reference.md) | 脚本开发者 | **按功能域组织的完整 JS 手册**（含 `[async]`/`[sync]`/`[callback]` 速查、`using`/`await using`、`AbortController`/`TextEncoder`/`TextDecoder`/`sleep`/磁盘 ESM & JSON 模块/`Fs`/`File`/`Path`/`Process`/`Os.Unix`/`System`/`Subprocess`/`KeyFile`/`Xml`/`Variant`/`Crypto`/`Checksum`/`Socket`/`Stream`/`DBus`/`SqliteDatabase` 与独立模块 `js/{cli,dbus,systemd}.js`） |
 | [GumQJS 使用与外部集成指南](./gumqjs-usage.md) | 宿主应用、`.so` 与 CLI 开发者 | 构建安装（含 `-Dsqlite`）、`gqjs` CLI、单一 `gum_quick_vm_new(ctx, &err)` 循环接入、统一 `GumQuickCall`/`GumQuickFuncDef`、公开 **`GumQuickResource` 生命周期管理器**、统一 **`GumQuickPromise`（回调/`GSource`/GLib `GTask` 线程池与 `FLAG_SERIALIZED`）**、四阶段 `GumQuickBindingDef`、原生 `.so` 模块（`GumQuickModuleDef`）、多线程并发 VM 与 `GVariant` 映射 |
 | [Binding 编程规划与实现详解](./bindings-guide.md) | 运行时与绑定开发者 | Binding 目录分层、生命周期四阶段、宏与共享参数解析/GVariant 引擎、三轴正交公开资源生命周期管理器（`GumQuickResource`）与统一异步/`GSource`/`GTask` 引擎（`GumQuickPromise`/`GumQuickCancelLink`）、新增 Binding 检查清单，以及全部 15 个模块实现剖析 |
 
@@ -24,7 +24,7 @@ flowchart TD
     Core --> RuntimeJS["gumqjs/runtime/*.js (GLib GResource 压缩内嵌)"]
     PublicAPI --> Bindings["原生功能绑定 bindings/"]
 
-    Bindings --> B1["glib: Process, System, Path, TextEncoder/TextDecoder, Base64, KeyFile, Xml, Subprocess, Checksum/Crypto"]
+    Bindings --> B1["glib: Process, System, Path, TextEncoder/TextDecoder, KeyFile, Xml, Subprocess, Checksum/Crypto"]
     Bindings --> B2["io: File, Fs (+Fs.Dir, Fs.watch), Stream, Socket (+TLS, DatagramSocket)"]
     Bindings --> B3["os: Os.Unix (凭证, isTty, mmap, onSignal, kill, Socket, InputStream/OutputStream)"]
     Bindings --> B4["dbus: DBus, DBusConnection (core / client / export + GumQuickVariant)"]
@@ -39,7 +39,7 @@ flowchart TD
 | `gumqjs/core/` | 引擎核心：`GumQuickVm` 公开 API 与四阶段生命周期、`gumquickeval`、`gumquickhost`（宿主桥与原生 `.so` 模块）、`gumquickesm`（磁盘 ESM/TLA/`#!`/`gumqjs/*`/字节码）、共享 `gumquickcore`/`gumquickvalue`/`gumquickvariant`/`gumquickresource`（公开三轴正交资源生命周期管理器）/`gumquickasync`（统一 `GumQuickPromise`、`GSource` 托管、GLib `GTask` 线程池与 `FLAG_SERIALIZED` 串行队列） |
 | `gumqjs/runtime/` | 极简内建 JS 运行时层（`AbortController`/`AbortSignal` 1:1 `GCancellable` 桥接、定时器延迟规范化、`console`、错误堆栈格式化） |
 | `js/` | 独立可选纯 JS ES 模块（`js/cli.js`、`js/dbus.js`、`js/systemd.js`，安装至 `<prefix>/share/gumqjs/`，不注入 `globalThis`，支持 `gumqjs/*.js` 裸导入） |
-| `bindings/glib/` | `Process`、`System`、`Path`、`Base64`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
+| `bindings/glib/` | `Process`、`System`、`Path`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
 | `bindings/io/` | `File`（含异步 `openRead`/`openWrite`）、`Fs`（含 `Fs.Dir` 与 `Fs.watch`）、异步 `Stream` 与纯 IPv4/IPv6 `Socket`（含 GIO TLS 与 `DatagramSocket`） |
 | `bindings/os/` | OS 专属组件：`Os.Unix`（凭证、`isTty`、`mmap`、6 槽位 `onSignal`、`kill`、`Socket`、`InputStream`/`OutputStream`），全仓唯一依赖 `gio-unix` 与 POSIX 系统调用 |
 | `bindings/dbus/` | 按职责拆分为连接/槽位（`gumquickdbus.c`）、客户端（`gumquickdbus-client.c`）与服务端导出（`gumquickdbus-export.c`）的 GDBus 绑定 |
