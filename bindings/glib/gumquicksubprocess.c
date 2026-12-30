@@ -535,6 +535,7 @@ apply_launcher_env (JSContext * ctx,
 static gboolean
 build_subprocess_launcher (JSContext * ctx,
                            GumQuickCore * core,
+                           const gchar * const * argv,
                            JSValueConst opts_val,
                            GSubprocessFlags base_flags,
                            gboolean allow_stdio,
@@ -603,6 +604,23 @@ build_subprocess_launcher (JSContext * ctx,
     _gum_quick_vm_apply_env_overrides (core->vm, launcher);
   }
 
+  if (core != NULL && core->flushing)
+  {
+    _gum_quick_throw_literal (ctx, "VM is unloading");
+    goto fail;
+  }
+
+  if (core != NULL && core->vm != NULL)
+  {
+    GError * hook_error = NULL;
+    if (!_gum_quick_vm_invoke_subprocess_hook (core->vm, launcher, argv,
+        &hook_error))
+    {
+      _gum_quick_throw_error (ctx, &hook_error);
+      goto fail;
+    }
+  }
+
   *out_launcher = launcher;
   if (out_flags != NULL)
     *out_flags = flags;
@@ -645,18 +663,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_spawn)
       "expected non-empty argv array", &strv, NULL))
     return JS_EXCEPTION;
 
-  if (!build_subprocess_launcher (ctx, core, opts_val, G_SUBPROCESS_FLAGS_NONE,
-      TRUE, &launcher, &flags, NULL))
+  if (!build_subprocess_launcher (ctx, core, (const gchar * const *) strv,
+      opts_val, G_SUBPROCESS_FLAGS_NONE, TRUE, &launcher, &flags, NULL))
   {
     g_strfreev (strv);
     return JS_EXCEPTION;
-  }
-
-  if (core->flushing)
-  {
-    g_object_unref (launcher);
-    g_strfreev (strv);
-    return _gum_quick_throw_literal (ctx, "VM is unloading");
   }
 
   proc = g_subprocess_launcher_spawnv (launcher, (const gchar * const *) strv,
@@ -1025,22 +1036,14 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_subprocess_exec)
     return JS_EXCEPTION;
   }
 
-  if (!build_subprocess_launcher (ctx, core, plain_opts,
+  if (!build_subprocess_launcher (ctx, core, (const gchar * const *) strv,
+      plain_opts,
       G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
       FALSE, &launcher, NULL, &stdin_bytes))
   {
     g_strfreev (strv);
     _gum_quick_cancel_options_clear (ctx, core, &cancel);
     return JS_EXCEPTION;
-  }
-
-  if (core->flushing)
-  {
-    g_object_unref (launcher);
-    g_strfreev (strv);
-    g_clear_pointer (&stdin_bytes, g_bytes_unref);
-    _gum_quick_cancel_options_clear (ctx, core, &cancel);
-    return _gum_quick_throw_literal (ctx, "VM is unloading");
   }
 
   proc = g_subprocess_launcher_spawnv (launcher, (const gchar * const *) strv,

@@ -43,26 +43,17 @@ enum
 #define GUM_INTERRUPT_STATE_MASK 0x03
 #define GUM_INTERRUPT_EXECUTING  0x04
 
-struct _GumLogHandlerBox
+struct _GumHandlerBox
 {
   gint ref_count;
-  GumQuickLogHandler handler;
-  gpointer data;
-  GDestroyNotify destroy;
-};
-
-struct _GumErrorHandlerBox
-{
-  gint ref_count;
-  GumQuickErrorHandler handler;
-  gpointer data;
-  GDestroyNotify destroy;
-};
-
-struct _GumSignalHandlerBox
-{
-  gint ref_count;
-  GumQuickUnhandledSignalHandler handler;
+  union
+  {
+    GumQuickLogHandler log;
+    GumQuickErrorHandler error;
+    GumQuickExitHandler exit;
+    GumQuickUnhandledSignalHandler signal;
+    GumQuickSubprocessHook subprocess;
+  } fn;
   gpointer data;
   GDestroyNotify destroy;
 };
@@ -93,7 +84,9 @@ static void gum_quick_vm_dispose (GObject * object);
 static void gum_quick_vm_finalize (GObject * object);
 static void gum_quick_vm_destroy_js_context (GumQuickVm * self);
 static void gum_quick_vm_do_start_unload (GumQuickVm * self, gpointer unused);
+static void gum_quick_vm_do_deferred_close (GumQuickVm * self, gpointer unused);
 static void gum_quick_vm_try_unload (GumQuickVm * self);
+static void gum_quick_vm_finish_close (GumQuickVm * self, gboolean on_js);
 static void gum_quick_vm_close_internal (GumQuickVm * self);
 static void gum_quick_vm_emit_log (GumQuickLogLevel level, const gchar * text,
     gpointer user_data);
@@ -414,6 +407,7 @@ static void
 gum_quick_vm_init (GumQuickVm * self)
 {
   g_rec_mutex_init (&self->scope_mutex);
+  g_mutex_init (&self->exec_mutex);
   g_mutex_init (&self->unload_mutex);
   g_cond_init (&self->unload_cond);
   g_mutex_init (&self->handler_mutex);
@@ -433,6 +427,8 @@ gum_quick_vm_init (GumQuickVm * self)
       g_free, g_free);
   self->native_module_policy = GUM_QUICK_NATIVE_MODULES_DISABLED;
   self->native_module_dirs = g_ptr_array_new_with_free_func (g_free);
+  self->module_dir_aliases = g_ptr_array_new_with_free_func (
+      _gum_quick_module_dir_alias_free);
   self->native_module_defs = g_hash_table_new_full (NULL, NULL, NULL,
       _gum_quick_native_reg_free);
   self->native_module_exports = g_hash_table_new_full (g_str_hash, g_str_equal,
@@ -441,8 +437,19 @@ gum_quick_vm_init (GumQuickVm * self)
       g_free, g_free);
 }
 
-static GumLogHandlerBox *
-gum_log_handler_box_ref (GumLogHandlerBox * box)
+static GumHandlerBox *
+gum_handler_box_new (gpointer data,
+                     GDestroyNotify destroy)
+{
+  GumHandlerBox * box = g_slice_new0 (GumHandlerBox);
+  box->ref_count = 1;
+  box->data = data;
+  box->destroy = destroy;
+  return box;
+}
+
+static GumHandlerBox *
+gum_handler_box_ref (GumHandlerBox * box)
 {
   if (box != NULL)
     g_atomic_int_inc (&box->ref_count);
@@ -450,31 +457,56 @@ gum_log_handler_box_ref (GumLogHandlerBox * box)
 }
 
 static void
-gum_log_handler_box_unref (GumLogHandlerBox * box)
+gum_handler_box_unref (GumHandlerBox * box)
 {
   if (box == NULL || !g_atomic_int_dec_and_test (&box->ref_count))
     return;
   if (box->destroy != NULL)
     box->destroy (box->data);
-  g_slice_free (GumLogHandlerBox, box);
-}
-
-static GumErrorHandlerBox *
-gum_error_handler_box_ref (GumErrorHandlerBox * box)
-{
-  if (box != NULL)
-    g_atomic_int_inc (&box->ref_count);
-  return box;
+  g_slice_free (GumHandlerBox, box);
 }
 
 static void
-gum_error_handler_box_unref (GumErrorHandlerBox * box)
+gum_quick_vm_replace_handler_box (GumQuickVm * self,
+                                  GumHandlerBox ** slot,
+                                  GumHandlerBox * next)
 {
-  if (box == NULL || !g_atomic_int_dec_and_test (&box->ref_count))
+  GumHandlerBox * prev = NULL;
+
+  g_mutex_lock (&self->handler_mutex);
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+  {
+    prev = next;
+  }
+  else
+  {
+    prev = *slot;
+    *slot = next;
+  }
+  g_mutex_unlock (&self->handler_mutex);
+
+  gum_handler_box_unref (prev);
+}
+
+void
+_gum_quick_vm_emit_exit (GumQuickVm * self,
+                         gint code)
+{
+  GumHandlerBox * box = NULL;
+
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
     return;
-  if (box->destroy != NULL)
-    box->destroy (box->data);
-  g_slice_free (GumErrorHandlerBox, box);
+
+  g_mutex_lock (&self->handler_mutex);
+  if (!g_atomic_int_get (&self->closing) && !g_atomic_int_get (&self->closed))
+    box = gum_handler_box_ref (self->exit_box);
+  g_mutex_unlock (&self->handler_mutex);
+
+  if (box != NULL)
+  {
+    box->fn.exit (self, code, box->data);
+    gum_handler_box_unref (box);
+  }
 }
 
 static void
@@ -483,16 +515,16 @@ gum_quick_vm_emit_log (GumQuickLogLevel level,
                        gpointer user_data)
 {
   GumQuickVm * self = user_data;
-  GumLogHandlerBox * box;
+  GumHandlerBox * box;
 
   g_mutex_lock (&self->handler_mutex);
-  box = gum_log_handler_box_ref (self->log_box);
+  box = gum_handler_box_ref (self->log_box);
   g_mutex_unlock (&self->handler_mutex);
 
   if (box != NULL)
   {
-    box->handler (level, text, box->data);
-    gum_log_handler_box_unref (box);
+    box->fn.log (level, text, box->data);
+    gum_handler_box_unref (box);
   }
 }
 
@@ -501,16 +533,16 @@ gum_quick_vm_emit_error (const GumQuickErrorInfo * info,
                          gpointer user_data)
 {
   GumQuickVm * self = user_data;
-  GumErrorHandlerBox * box;
+  GumHandlerBox * box;
 
   g_mutex_lock (&self->handler_mutex);
-  box = gum_error_handler_box_ref (self->error_box);
+  box = gum_handler_box_ref (self->error_box);
   g_mutex_unlock (&self->handler_mutex);
 
   if (box != NULL)
   {
-    box->handler (info, box->data);
-    gum_error_handler_box_unref (box);
+    box->fn.error (info, box->data);
+    gum_handler_box_unref (box);
   }
 }
 
@@ -571,7 +603,27 @@ gum_quick_vm_interrupt_handler (JSRuntime * runtime,
 void
 _gum_quick_vm_on_scope_entered (GumQuickVm * self)
 {
+  gboolean live;
   gint old_val, new_val;
+
+  live = !g_atomic_int_get (&self->unloading) &&
+      !g_atomic_int_get (&self->unloaded) &&
+      !g_atomic_int_get (&self->closing) &&
+      !g_atomic_int_get (&self->closed);
+
+  g_mutex_lock (&self->exec_mutex);
+  if (live)
+  {
+    self->exec_active = TRUE;
+    self->exec_enter_mono_us = g_get_monotonic_time ();
+    self->exec_seq = ++self->exec_seq_counter;
+  }
+  else
+  {
+    self->exec_active = FALSE;
+    self->exec_enter_mono_us = 0;
+    self->exec_seq = 0;
+  }
 
   do
   {
@@ -580,12 +632,18 @@ _gum_quick_vm_on_scope_entered (GumQuickVm * self)
   }
   while (!g_atomic_int_compare_and_exchange (&self->interrupt_state,
       old_val, new_val));
+  g_mutex_unlock (&self->exec_mutex);
 }
 
 void
 _gum_quick_vm_on_scope_left (GumQuickVm * self)
 {
   gint old_val, new_val;
+
+  g_mutex_lock (&self->exec_mutex);
+  self->exec_active = FALSE;
+  self->exec_enter_mono_us = 0;
+  self->exec_seq = 0;
 
   do
   {
@@ -596,6 +654,7 @@ _gum_quick_vm_on_scope_left (GumQuickVm * self)
   }
   while (!g_atomic_int_compare_and_exchange (&self->interrupt_state,
       old_val, new_val));
+  g_mutex_unlock (&self->exec_mutex);
 }
 
 static void
@@ -689,6 +748,8 @@ gum_quick_vm_try_unload (GumQuickVm * self)
     g_atomic_int_set (&self->unloaded, TRUE);
     g_cond_broadcast (&self->unload_cond);
     g_mutex_unlock (&self->unload_mutex);
+    if (g_atomic_int_get (&self->deferred_close))
+      gum_quick_vm_finish_close (self, TRUE);
     return;
   }
 
@@ -732,6 +793,9 @@ gum_quick_vm_try_unload (GumQuickVm * self)
     g_atomic_int_set (&self->unloaded, TRUE);
     g_cond_broadcast (&self->unload_cond);
     g_mutex_unlock (&self->unload_mutex);
+
+    if (g_atomic_int_get (&self->deferred_close))
+      gum_quick_vm_finish_close (self, TRUE);
   }
 }
 
@@ -749,15 +813,14 @@ gum_quick_vm_do_start_unload (GumQuickVm * self,
 }
 
 static void
-gum_signal_handler_box_unref (GumSignalHandlerBox * box)
+gum_quick_vm_do_deferred_close (GumQuickVm * self,
+                                gpointer unused)
 {
-  if (box == NULL)
-    return;
-  if (!g_atomic_int_dec_and_test (&box->ref_count))
-    return;
-  if (box->destroy != NULL)
-    box->destroy (box->data);
-  g_slice_free (GumSignalHandlerBox, box);
+  (void) unused;
+
+  gum_quick_vm_do_start_unload (self, NULL);
+  if (g_atomic_int_get (&self->unloaded))
+    gum_quick_vm_finish_close (self, TRUE);
 }
 
 static void
@@ -777,7 +840,7 @@ gum_quick_vm_do_deliver_signal (GumQuickVm * self,
   gint signum = GPOINTER_TO_INT (data);
   gint idx = _gum_quick_os_signal_slot_index (signum);
   gboolean handled = FALSE;
-  GumSignalHandlerBox * box = NULL;
+  GumHandlerBox * box = NULL;
 
   if (idx < 0)
     return;
@@ -791,95 +854,42 @@ gum_quick_vm_do_deliver_signal (GumQuickVm * self,
   if (!handled && _gum_quick_vm_is_live (self) &&
       self->signal_unhandled[idx] != NULL)
   {
-    box = self->signal_unhandled[idx];
-    g_atomic_int_inc (&box->ref_count);
+    box = gum_handler_box_ref (self->signal_unhandled[idx]);
   }
   g_mutex_unlock (&self->state_mutex);
 
   if (box != NULL)
   {
-    box->handler (self, signum, box->data);
-    gum_signal_handler_box_unref (box);
+    box->fn.signal (self, signum, box->data);
+    gum_handler_box_unref (box);
   }
 }
 
 static void
-gum_quick_vm_close_internal (GumQuickVm * self)
+gum_quick_vm_finish_close (GumQuickVm * self,
+                           gboolean on_js)
 {
-  GMainContext * js_ctx;
-  gboolean on_js;
+  GMainContext * js_ctx = NULL;
   GPtrArray * sync_sources_to_cancel = NULL;
   GPtrArray * bindings_to_free;
   GPtrArray * user_data_to_free;
 
-  /* Leave self->closed FALSE during unload so a concurrent owner-thread
-   * gum_quick_vm_run() keeps pumping js_context until teardown completes. */
-  if (!g_atomic_int_compare_and_exchange (&self->closing, FALSE, TRUE))
+  if (!g_atomic_int_compare_and_exchange (&self->close_finished, FALSE, TRUE))
     return;
 
-  js_ctx = (self->js_context != NULL)
-      ? g_main_context_ref (self->js_context) : NULL;
-  on_js = _gum_quick_vm_is_on_js_thread (self);
-
-  if (g_atomic_int_get (&self->loaded) || g_atomic_int_get (&self->unloading))
+  /* Clear handlers so queued threaded log/error/exit/subprocess/signal dispatches never fire post-close. */
   {
-    if (on_js && js_ctx != NULL)
-    {
-      if (self->core.scope_depth > 0)
-      {
-        /* Re-entrant close inside an active JS callback: cannot destroy
-         * JSRuntime on the live QuickJS stack; request exit and defer unload. */
-        g_warning ("gum_quick_vm_close() called re-entrantly inside JS scope; deferring unload");
-        gum_quick_vm_set_interrupt_forever (self);
-        _gum_quick_vm_post_job (self, gum_quick_vm_do_start_unload, NULL, NULL);
-        g_clear_pointer (&js_ctx, g_main_context_unref);
-        return;
-      }
-      g_main_context_push_thread_default (js_ctx);
-      gum_quick_vm_do_start_unload (self, NULL);
-      while (!g_atomic_int_get (&self->unloaded))
-        g_main_context_iteration (js_ctx, TRUE);
-      g_main_context_pop_thread_default (js_ctx);
-    }
-    else if (js_ctx != NULL)
-    {
-      /* If nobody currently owns/pumps js_ctx (e.g. gum_quick_vm_run returned idle),
-       * acquire it and pump unload locally instead of deadlocking on unload_cond. */
-      if (g_main_context_acquire (js_ctx))
-      {
-        g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
-        on_js = TRUE;
-        g_main_context_push_thread_default (js_ctx);
-        gum_quick_vm_do_start_unload (self, NULL);
-        while (!g_atomic_int_get (&self->unloaded))
-          g_main_context_iteration (js_ctx, TRUE);
-        g_main_context_pop_thread_default (js_ctx);
-        g_main_context_release (js_ctx);
-      }
-      else
-      {
-        _gum_quick_vm_post_job (self, gum_quick_vm_do_start_unload, NULL, NULL);
-        g_mutex_lock (&self->unload_mutex);
-        while (!g_atomic_int_get (&self->unloaded))
-          g_cond_wait (&self->unload_cond, &self->unload_mutex);
-        g_mutex_unlock (&self->unload_mutex);
-      }
-    }
-  }
-  else
-  {
-    g_atomic_int_set (&self->unloaded, TRUE);
-  }
-
-  /* Clear handlers so queued threaded log/error/signal dispatches never fire post-close. */
-  {
-    GumLogHandlerBox * prev_log;
-    GumErrorHandlerBox * prev_err;
-    GumSignalHandlerBox * prev_sig[GUM_QUICK_VM_SIGNAL_SLOTS] = { NULL };
+    GumHandlerBox * prev_log;
+    GumHandlerBox * prev_err;
+    GumHandlerBox * prev_exit;
+    GumHandlerBox * prev_subproc;
+    GumHandlerBox * prev_sig[GUM_QUICK_VM_SIGNAL_SLOTS] = { NULL };
 
     g_mutex_lock (&self->handler_mutex);
     prev_log = g_steal_pointer (&self->log_box);
     prev_err = g_steal_pointer (&self->error_box);
+    prev_exit = g_steal_pointer (&self->exit_box);
+    prev_subproc = g_steal_pointer (&self->subprocess_box);
     g_mutex_unlock (&self->handler_mutex);
 
     g_mutex_lock (&self->state_mutex);
@@ -890,13 +900,17 @@ gum_quick_vm_close_internal (GumQuickVm * self)
     }
     g_mutex_unlock (&self->state_mutex);
 
-    gum_log_handler_box_unref (prev_log);
-    gum_error_handler_box_unref (prev_err);
+    gum_handler_box_unref (prev_log);
+    gum_handler_box_unref (prev_err);
+    gum_handler_box_unref (prev_exit);
+    gum_handler_box_unref (prev_subproc);
     for (gint i = 0; i < GUM_QUICK_VM_SIGNAL_SLOTS; i++)
-      gum_signal_handler_box_unref (prev_sig[i]);
+      gum_handler_box_unref (prev_sig[i]);
   }
 
   g_mutex_lock (&self->state_mutex);
+  if (self->js_context != NULL)
+    js_ctx = g_main_context_ref (self->js_context);
   g_atomic_int_set (&self->closed, TRUE);
   g_atomic_int_set (&self->quit_requested, TRUE);
   self->flushed = TRUE;
@@ -950,6 +964,77 @@ gum_quick_vm_close_internal (GumQuickVm * self)
 }
 
 static void
+gum_quick_vm_close_internal (GumQuickVm * self)
+{
+  GMainContext * js_ctx;
+  gboolean on_js;
+
+  /* Leave self->closed FALSE during unload so a concurrent owner-thread
+   * gum_quick_vm_run() keeps pumping js_context until teardown completes. */
+  if (!g_atomic_int_compare_and_exchange (&self->closing, FALSE, TRUE))
+    return;
+
+  js_ctx = (self->js_context != NULL)
+      ? g_main_context_ref (self->js_context) : NULL;
+  on_js = _gum_quick_vm_is_on_js_thread (self);
+
+  if (g_atomic_int_get (&self->loaded) || g_atomic_int_get (&self->unloading))
+  {
+    if (on_js && js_ctx != NULL)
+    {
+      if (self->core.scope_depth > 0)
+      {
+        /* Re-entrant close inside an active JS callback: cannot destroy
+         * JSRuntime on the live QuickJS stack; defer unload & finish_close. */
+        g_warning ("gum_quick_vm_close() called re-entrantly inside JS scope; deferring unload");
+        g_atomic_int_set (&self->deferred_close, TRUE);
+        gum_quick_vm_set_interrupt_forever (self);
+        _gum_quick_vm_post_job (self, gum_quick_vm_do_deferred_close, NULL,
+            NULL);
+        g_clear_pointer (&js_ctx, g_main_context_unref);
+        return;
+      }
+      g_main_context_push_thread_default (js_ctx);
+      gum_quick_vm_do_start_unload (self, NULL);
+      while (!g_atomic_int_get (&self->unloaded))
+        g_main_context_iteration (js_ctx, TRUE);
+      g_main_context_pop_thread_default (js_ctx);
+    }
+    else if (js_ctx != NULL)
+    {
+      /* If nobody currently owns/pumps js_ctx (e.g. gum_quick_vm_run returned idle),
+       * acquire it and pump unload locally instead of deadlocking on unload_cond. */
+      if (g_main_context_acquire (js_ctx))
+      {
+        g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
+        on_js = TRUE;
+        g_main_context_push_thread_default (js_ctx);
+        gum_quick_vm_do_start_unload (self, NULL);
+        while (!g_atomic_int_get (&self->unloaded))
+          g_main_context_iteration (js_ctx, TRUE);
+        g_main_context_pop_thread_default (js_ctx);
+        g_main_context_release (js_ctx);
+      }
+      else
+      {
+        _gum_quick_vm_post_job (self, gum_quick_vm_do_start_unload, NULL, NULL);
+        g_mutex_lock (&self->unload_mutex);
+        while (!g_atomic_int_get (&self->unloaded))
+          g_cond_wait (&self->unload_cond, &self->unload_mutex);
+        g_mutex_unlock (&self->unload_mutex);
+      }
+    }
+  }
+  else
+  {
+    g_atomic_int_set (&self->unloaded, TRUE);
+  }
+
+  g_clear_pointer (&js_ctx, g_main_context_unref);
+  gum_quick_vm_finish_close (self, on_js);
+}
+
+static void
 gum_quick_vm_dispose (GObject * object)
 {
   GumQuickVm * self = GUM_QUICK_VM (object);
@@ -967,6 +1052,7 @@ gum_quick_vm_finalize (GObject * object)
   g_clear_pointer (&self->deferred_free_vals, g_array_unref);
   g_clear_pointer (&self->pending_sync_sources, g_ptr_array_unref);
   g_clear_pointer (&self->native_module_dirs, g_ptr_array_unref);
+  g_clear_pointer (&self->module_dir_aliases, g_ptr_array_unref);
   g_clear_pointer (&self->native_module_defs, g_hash_table_unref);
   g_clear_pointer (&self->native_module_exports, g_hash_table_unref);
   g_clear_pointer (&self->native_module_aliases, g_hash_table_unref);
@@ -975,8 +1061,12 @@ gum_quick_vm_finalize (GObject * object)
   g_clear_pointer (&self->user_data_boxes, g_ptr_array_unref);
   g_clear_pointer (&self->builtins, g_free);
   g_clear_pointer (&self->js_context, g_main_context_unref);
-  g_clear_pointer (&self->log_box, gum_log_handler_box_unref);
-  g_clear_pointer (&self->error_box, gum_error_handler_box_unref);
+  g_clear_pointer (&self->log_box, gum_handler_box_unref);
+  g_clear_pointer (&self->error_box, gum_handler_box_unref);
+  g_clear_pointer (&self->exit_box, gum_handler_box_unref);
+  g_clear_pointer (&self->subprocess_box, gum_handler_box_unref);
+  for (gint i = 0; i < GUM_QUICK_VM_SIGNAL_SLOTS; i++)
+    g_clear_pointer (&self->signal_unhandled[i], gum_handler_box_unref);
   g_strfreev (self->script_args);
   g_free (self->script_path);
   g_clear_pointer (&self->env_overrides, g_hash_table_unref);
@@ -986,6 +1076,7 @@ gum_quick_vm_finalize (GObject * object)
   g_mutex_clear (&self->handler_mutex);
   g_cond_clear (&self->unload_cond);
   g_mutex_clear (&self->unload_mutex);
+  g_mutex_clear (&self->exec_mutex);
   g_rec_mutex_clear (&self->scope_mutex);
 
   G_OBJECT_CLASS (gum_quick_vm_parent_class)->finalize (object);
@@ -1315,6 +1406,37 @@ _gum_quick_vm_apply_env_overrides (GumQuickVm * self,
   g_mutex_unlock (&self->process_mutex);
 }
 
+gboolean
+_gum_quick_vm_invoke_subprocess_hook (GumQuickVm * self,
+                                      GSubprocessLauncher * launcher,
+                                      const gchar * const * argv,
+                                      GError ** error)
+{
+  GumHandlerBox * box = NULL;
+  gboolean ok = TRUE;
+
+  if (self == NULL || launcher == NULL)
+    return TRUE;
+
+  g_mutex_lock (&self->handler_mutex);
+  if (!g_atomic_int_get (&self->closing) && !g_atomic_int_get (&self->closed))
+    box = gum_handler_box_ref (self->subprocess_box);
+  g_mutex_unlock (&self->handler_mutex);
+
+  if (box != NULL)
+  {
+    ok = box->fn.subprocess (self, launcher, argv, box->data, error);
+    gum_handler_box_unref (box);
+    if (!ok && error != NULL && *error == NULL)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+          "Subprocess spawn denied by host policy");
+    }
+  }
+
+  return ok;
+}
+
 void
 gum_quick_vm_close (GumQuickVm * self)
 {
@@ -1475,8 +1597,8 @@ gum_quick_vm_set_external_signal (GumQuickVm * self,
                                   GDestroyNotify destroy)
 {
   gint idx;
-  GumSignalHandlerBox * next = NULL;
-  GumSignalHandlerBox * prev = NULL;
+  GumHandlerBox * next = NULL;
+  GumHandlerBox * prev = NULL;
   gboolean ok = FALSE;
 
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
@@ -1493,11 +1615,8 @@ gum_quick_vm_set_external_signal (GumQuickVm * self,
 
   if (unhandled_handler != NULL)
   {
-    next = g_slice_new (GumSignalHandlerBox);
-    next->ref_count = 1;
-    next->handler = unhandled_handler;
-    next->data = user_data;
-    next->destroy = destroy;
+    next = gum_handler_box_new (user_data, destroy);
+    next->fn.signal = unhandled_handler;
   }
   else if (destroy != NULL)
   {
@@ -1521,7 +1640,7 @@ gum_quick_vm_set_external_signal (GumQuickVm * self,
   }
   g_mutex_unlock (&self->state_mutex);
 
-  gum_signal_handler_box_unref (prev);
+  gum_handler_box_unref (prev);
 
   /* Detach or reattach internal GUnixSignalSource outside state_mutex. */
   if (ok)
@@ -1665,26 +1784,50 @@ gum_quick_vm_quit (GumQuickVm * self)
   }
 }
 
+gboolean
+gum_quick_vm_interrupt_if_seq (GumQuickVm * self,
+                               guint64 expected_seq)
+{
+  gboolean armed = FALSE;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
+  if (g_atomic_int_get (&self->unloading) ||
+      g_atomic_int_get (&self->unloaded) ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
+    return FALSE;
+
+  g_mutex_lock (&self->exec_mutex);
+  if (self->exec_active &&
+      (expected_seq == 0 || self->exec_seq == expected_seq))
+  {
+    gint old_val, new_val;
+
+    do
+    {
+      old_val = g_atomic_int_get (&self->interrupt_state);
+      if ((old_val & GUM_INTERRUPT_EXECUTING) == 0 ||
+          (old_val & GUM_INTERRUPT_STATE_MASK) != GUM_INTERRUPT_NONE)
+        break;
+      new_val = (old_val & ~GUM_INTERRUPT_STATE_MASK) | GUM_INTERRUPT_ONCE;
+      if (g_atomic_int_compare_and_exchange (&self->interrupt_state,
+          old_val, new_val))
+      {
+        armed = TRUE;
+        break;
+      }
+    }
+    while (TRUE);
+  }
+  g_mutex_unlock (&self->exec_mutex);
+
+  return armed;
+}
+
 void
 gum_quick_vm_interrupt (GumQuickVm * self)
 {
-  gint old_val, new_val;
-
-  g_return_if_fail (GUM_IS_QUICK_VM (self));
-  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
-    return;
-
-  /* Single-word atomic CAS: sets ONCE only while executing bit is held. */
-  do
-  {
-    old_val = g_atomic_int_get (&self->interrupt_state);
-    if ((old_val & GUM_INTERRUPT_EXECUTING) == 0 ||
-        (old_val & GUM_INTERRUPT_STATE_MASK) != GUM_INTERRUPT_NONE)
-      return;
-    new_val = (old_val & ~GUM_INTERRUPT_STATE_MASK) | GUM_INTERRUPT_ONCE;
-  }
-  while (!g_atomic_int_compare_and_exchange (&self->interrupt_state,
-      old_val, new_val));
+  (void) gum_quick_vm_interrupt_if_seq (self, 0);
 }
 
 void
@@ -1700,49 +1843,74 @@ gum_quick_vm_terminate (GumQuickVm * self)
   gum_quick_vm_quit (self);
 }
 
+gboolean
+gum_quick_vm_is_executing (GumQuickVm * self,
+                           gint64 * out_enter_mono_us,
+                           guint64 * out_exec_seq)
+{
+  gboolean active = FALSE;
+  gint64 enter_us = 0;
+  guint64 seq = 0;
+
+  if (out_enter_mono_us != NULL)
+    *out_enter_mono_us = 0;
+  if (out_exec_seq != NULL)
+    *out_exec_seq = 0;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
+  if (g_atomic_int_get (&self->unloading) ||
+      g_atomic_int_get (&self->unloaded) ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
+    return FALSE;
+
+  g_mutex_lock (&self->exec_mutex);
+  if (self->exec_active &&
+      !g_atomic_int_get (&self->unloading) &&
+      !g_atomic_int_get (&self->unloaded) &&
+      !g_atomic_int_get (&self->closing) &&
+      !g_atomic_int_get (&self->closed))
+  {
+    active = TRUE;
+    enter_us = self->exec_enter_mono_us;
+    seq = self->exec_seq;
+  }
+  g_mutex_unlock (&self->exec_mutex);
+
+  if (active)
+  {
+    if (out_enter_mono_us != NULL)
+      *out_enter_mono_us = enter_us;
+    if (out_exec_seq != NULL)
+      *out_exec_seq = seq;
+  }
+  return active;
+}
+
 void
 gum_quick_vm_set_log_handler (GumQuickVm * self,
                             GumQuickLogHandler handler,
                             gpointer user_data,
                             GDestroyNotify destroy)
 {
-  GumLogHandlerBox * next = NULL;
-  GumLogHandlerBox * prev = NULL;
+  GumHandlerBox * next = NULL;
 
   g_return_if_fail (GUM_IS_QUICK_VM (self));
-  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+  if (handler == NULL ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
   {
     if (destroy != NULL)
       destroy (user_data);
+    if (handler == NULL && !g_atomic_int_get (&self->closing) &&
+        !g_atomic_int_get (&self->closed))
+      gum_quick_vm_replace_handler_box (self, &self->log_box, NULL);
     return;
   }
 
-  if (handler != NULL)
-  {
-    next = g_slice_new (GumLogHandlerBox);
-    next->ref_count = 1;
-    next->handler = handler;
-    next->data = user_data;
-    next->destroy = destroy;
-  }
-  else if (destroy != NULL)
-  {
-    destroy (user_data);
-  }
-
-  g_mutex_lock (&self->handler_mutex);
-  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
-  {
-    prev = next;
-  }
-  else
-  {
-    prev = self->log_box;
-    self->log_box = next;
-  }
-  g_mutex_unlock (&self->handler_mutex);
-
-  gum_log_handler_box_unref (prev);
+  next = gum_handler_box_new (user_data, destroy);
+  next->fn.log = handler;
+  gum_quick_vm_replace_handler_box (self, &self->log_box, next);
 }
 
 void
@@ -1751,43 +1919,76 @@ gum_quick_vm_set_error_handler (GumQuickVm * self,
                               gpointer user_data,
                               GDestroyNotify destroy)
 {
-  GumErrorHandlerBox * next = NULL;
-  GumErrorHandlerBox * prev = NULL;
+  GumHandlerBox * next = NULL;
 
   g_return_if_fail (GUM_IS_QUICK_VM (self));
-  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+  if (handler == NULL ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
   {
     if (destroy != NULL)
       destroy (user_data);
+    if (handler == NULL && !g_atomic_int_get (&self->closing) &&
+        !g_atomic_int_get (&self->closed))
+      gum_quick_vm_replace_handler_box (self, &self->error_box, NULL);
     return;
   }
 
-  if (handler != NULL)
+  next = gum_handler_box_new (user_data, destroy);
+  next->fn.error = handler;
+  gum_quick_vm_replace_handler_box (self, &self->error_box, next);
+}
+
+void
+gum_quick_vm_set_exit_handler (GumQuickVm * self,
+                               GumQuickExitHandler handler,
+                               gpointer user_data,
+                               GDestroyNotify destroy)
+{
+  GumHandlerBox * next = NULL;
+
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
+  if (handler == NULL ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
   {
-    next = g_slice_new (GumErrorHandlerBox);
-    next->ref_count = 1;
-    next->handler = handler;
-    next->data = user_data;
-    next->destroy = destroy;
-  }
-  else if (destroy != NULL)
-  {
-    destroy (user_data);
+    if (destroy != NULL)
+      destroy (user_data);
+    if (handler == NULL && !g_atomic_int_get (&self->closing) &&
+        !g_atomic_int_get (&self->closed))
+      gum_quick_vm_replace_handler_box (self, &self->exit_box, NULL);
+    return;
   }
 
-  g_mutex_lock (&self->handler_mutex);
-  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
-  {
-    prev = next;
-  }
-  else
-  {
-    prev = self->error_box;
-    self->error_box = next;
-  }
-  g_mutex_unlock (&self->handler_mutex);
+  next = gum_handler_box_new (user_data, destroy);
+  next->fn.exit = handler;
+  gum_quick_vm_replace_handler_box (self, &self->exit_box, next);
+}
 
-  gum_error_handler_box_unref (prev);
+void
+gum_quick_vm_set_subprocess_hook (GumQuickVm * self,
+                                  GumQuickSubprocessHook hook,
+                                  gpointer user_data,
+                                  GDestroyNotify destroy)
+{
+  GumHandlerBox * next = NULL;
+
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
+  if (hook == NULL ||
+      g_atomic_int_get (&self->closing) ||
+      g_atomic_int_get (&self->closed))
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    if (hook == NULL && !g_atomic_int_get (&self->closing) &&
+        !g_atomic_int_get (&self->closed))
+      gum_quick_vm_replace_handler_box (self, &self->subprocess_box, NULL);
+    return;
+  }
+
+  next = gum_handler_box_new (user_data, destroy);
+  next->fn.subprocess = hook;
+  gum_quick_vm_replace_handler_box (self, &self->subprocess_box, next);
 }
 
 void
@@ -1864,17 +2065,43 @@ void
 _gum_quick_vm_set_exit_code (GumQuickVm * self,
                            gint code)
 {
-  g_atomic_int_set (&self->exit_code, code);
+  g_mutex_lock (&self->process_mutex);
+  if (!g_atomic_int_get (&self->exit_requested))
+    g_atomic_int_set (&self->exit_code, code);
+  g_mutex_unlock (&self->process_mutex);
 }
 
 void
 _gum_quick_vm_request_exit (GumQuickVm * self,
                           gint code)
 {
-  g_atomic_int_set (&self->exit_code, code);
-  g_atomic_int_set (&self->exit_requested, TRUE);
+  g_mutex_lock (&self->process_mutex);
+  if (!g_atomic_int_get (&self->exit_requested))
+  {
+    g_atomic_int_set (&self->exit_code, code);
+    g_atomic_int_set (&self->exit_requested, TRUE);
+    g_atomic_int_set (&self->exit_notify_pending, TRUE);
+  }
+  g_mutex_unlock (&self->process_mutex);
   gum_quick_vm_set_interrupt_forever (self);
   gum_quick_vm_quit (self);
+}
+
+gboolean
+_gum_quick_vm_take_pending_exit (GumQuickVm * self,
+                                 gint * out_code)
+{
+  if (!g_atomic_int_compare_and_exchange (&self->exit_notify_pending,
+      TRUE, FALSE))
+    return FALSE;
+
+  if (out_code != NULL)
+  {
+    g_mutex_lock (&self->process_mutex);
+    *out_code = g_atomic_int_get (&self->exit_code);
+    g_mutex_unlock (&self->process_mutex);
+  }
+  return TRUE;
 }
 
 gboolean
@@ -1887,10 +2114,17 @@ gint
 gum_quick_vm_get_exit_code (GumQuickVm * self,
                           gboolean * out_has_exited)
 {
+  gint code;
+  gboolean exited;
+
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), 0);
+  g_mutex_lock (&self->process_mutex);
+  exited = g_atomic_int_get (&self->exit_requested);
+  code = g_atomic_int_get (&self->exit_code);
+  g_mutex_unlock (&self->process_mutex);
   if (out_has_exited != NULL)
-    *out_has_exited = g_atomic_int_get (&self->exit_requested);
-  return g_atomic_int_get (&self->exit_code);
+    *out_has_exited = exited;
+  return code;
 }
 
 /* ── Direct QuickJS Context & Scope Access ───────────────────────────────── */

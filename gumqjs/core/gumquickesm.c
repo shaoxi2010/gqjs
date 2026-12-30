@@ -1147,6 +1147,38 @@ gum_normalize_module_name (JSContext * ctx,
 
     if (vm != NULL)
     {
+      gchar * alias_dir = NULL;
+      const gchar * subpath = NULL;
+      if (_gum_quick_host_lookup_module_dir_alias (vm, name, &alias_dir,
+          &subpath))
+      {
+        gchar * resolved = NULL;
+        if (_gum_quick_is_safe_module_subpath (subpath))
+        {
+          gchar * cand = g_build_filename (alias_dir, subpath, NULL);
+          resolved = gum_resolve_disk_module_path (cand, FALSE, FALSE);
+          g_free (cand);
+          if (resolved != NULL &&
+              (!_gum_quick_path_is_within_dir (resolved, alias_dir) ||
+               _gum_quick_is_native_module_path (resolved)))
+          {
+            g_clear_pointer (&resolved, g_free);
+          }
+        }
+        g_free (alias_dir);
+        if (resolved != NULL)
+        {
+          result = js_strdup (ctx, resolved);
+          g_free (resolved);
+          return result;
+        }
+        JS_ThrowReferenceError (ctx, "could not resolve module '%s'", name);
+        return NULL;
+      }
+    }
+
+    if (vm != NULL)
+    {
       gchar * native_path = _gum_quick_host_resolve_native_specifier (vm,
           base_name, name);
       if (native_path != NULL)

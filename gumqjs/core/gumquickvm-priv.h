@@ -13,9 +13,8 @@
 G_BEGIN_DECLS
 
 typedef struct _GumQuickVmBuiltins GumQuickVmBuiltins;
-typedef struct _GumLogHandlerBox GumLogHandlerBox;
-typedef struct _GumErrorHandlerBox GumErrorHandlerBox;
-typedef struct _GumSignalHandlerBox GumSignalHandlerBox;
+typedef struct _GumHandlerBox GumHandlerBox;
+typedef struct _GumQuickModuleDirAlias GumQuickModuleDirAlias;
 typedef struct _GumQuickUserDataBox GumQuickUserDataBox;
 
 #define GUM_QUICK_VM_SIGNAL_SLOTS 6
@@ -73,28 +72,39 @@ struct _GumQuickVm
   gint unloaded;                  /* atomic: JS context destroyed */
   gint closing;                   /* atomic: teardown started */
   gint closed;                    /* atomic: teardown complete */
+  gint deferred_close;            /* atomic: re-entrant close awaiting unload */
+  gint close_finished;            /* atomic: finish_close executed once */
   gint quit_requested;            /* atomic flag for gum_quick_vm_run / quit */
   gint interrupt_state;           /* atomic: low 2 bits = kind, bit 2 = executing */
+  gint exit_notify_pending;       /* atomic: post-unwind exit_handler pending */
+
+  GMutex exec_mutex;              /* leaf lock for execution snapshot & seq interrupt */
+  gboolean exec_active;
+  gint64 exec_enter_mono_us;
+  guint64 exec_seq;
+  guint64 exec_seq_counter;
 
   GMutex unload_mutex;
   GCond unload_cond;
 
   GMutex handler_mutex;
-  GumLogHandlerBox * log_box;
-  GumErrorHandlerBox * error_box;
+  GumHandlerBox * log_box;
+  GumHandlerBox * error_box;
+  GumHandlerBox * exit_box;
+  GumHandlerBox * subprocess_box;
 
   GMutex process_mutex;
   gchar ** script_args;
   gchar * script_path;
   GHashTable * env_overrides;     /* gchar* name -> gchar* val (NULL = unset) */
-  gint exit_code;                 /* atomic */
-  gint exit_requested;            /* atomic boolean */
+  gint exit_code;                 /* protected by process_mutex; atomic read/write */
+  gint exit_requested;            /* protected by process_mutex; atomic boolean */
 
   GMutex state_mutex;
   GCond activity_cond;
   guint active_activity_queries;
   gboolean flushed;               /* protected by state_mutex */
-  GumSignalHandlerBox * signal_unhandled[GUM_QUICK_VM_SIGNAL_SLOTS];
+  GumHandlerBox * signal_unhandled[GUM_QUICK_VM_SIGNAL_SLOTS];
   guint signal_pending_deliveries[GUM_QUICK_VM_SIGNAL_SLOTS];
   GPtrArray * user_data_boxes;
   GPtrArray * bindings;
@@ -108,6 +118,7 @@ struct _GumQuickVm
 
   GumQuickNativeModulePolicy native_module_policy; /* protected by state_mutex */
   GPtrArray * native_module_dirs;                  /* canonical dir paths */
+  GPtrArray * module_dir_aliases;                  /* GumQuickModuleDirAlias* */
   GHashTable * native_module_defs;                 /* JSModuleDef* -> GumQuickNativeReg* */
   GHashTable * native_module_exports;              /* gchar* realpath -> JSValue* */
   GHashTable * native_module_aliases;              /* gchar* name -> gchar* realpath */
@@ -128,6 +139,9 @@ G_GNUC_INTERNAL gboolean _gum_quick_vm_run_sync (GumQuickVm * self,
 
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_entered (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_vm_on_scope_left (GumQuickVm * self);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_take_pending_exit (GumQuickVm * self,
+    gint * out_code);
+G_GNUC_INTERNAL void _gum_quick_vm_emit_exit (GumQuickVm * self, gint code);
 
 G_GNUC_INTERNAL gchar * _gum_quick_vm_getenv (GumQuickVm * self,
     const gchar * name);
@@ -138,6 +152,9 @@ G_GNUC_INTERNAL void _gum_quick_vm_unsetenv (GumQuickVm * self,
 G_GNUC_INTERNAL gchar ** _gum_quick_vm_listenv (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_vm_apply_env_overrides (GumQuickVm * self,
     GSubprocessLauncher * launcher);
+G_GNUC_INTERNAL gboolean _gum_quick_vm_invoke_subprocess_hook (
+    GumQuickVm * self, GSubprocessLauncher * launcher,
+    const gchar * const * argv, GError ** error);
 
 /* ── Internal hooks provided by gumquickeval.c ───────────────────────────── */
 
@@ -168,6 +185,12 @@ G_GNUC_INTERNAL void _gum_quick_user_data_box_free (GumQuickUserDataBox * box);
 G_GNUC_INTERNAL void _gum_quick_binding_entry_free (
     GumQuickBindingEntry * entry);
 G_GNUC_INTERNAL void _gum_quick_native_reg_free (gpointer data);
+G_GNUC_INTERNAL void _gum_quick_module_dir_alias_free (gpointer data);
+G_GNUC_INTERNAL gboolean _gum_quick_path_is_within_dir (
+    const gchar * canon_path, const gchar * canon_dir);
+G_GNUC_INTERNAL gboolean _gum_quick_host_lookup_module_dir_alias (
+    GumQuickVm * self, const gchar * specifier, gchar ** out_dir,
+    const gchar ** out_subpath);
 G_GNUC_INTERNAL gboolean _gum_quick_is_safe_module_subpath (
     const gchar * subpath);
 G_GNUC_INTERNAL gboolean _gum_quick_is_native_module_path (

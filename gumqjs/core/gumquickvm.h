@@ -97,8 +97,17 @@ typedef void (* GumQuickLogHandler) (GumQuickLogLevel level, const gchar * text,
     gpointer user_data);
 typedef void (* GumQuickErrorHandler) (const GumQuickErrorInfo * info,
     gpointer user_data);
+typedef void (* GumQuickExitHandler) (GumQuickVm * vm, gint exit_code,
+    gpointer user_data);
 typedef void (* GumQuickUnhandledSignalHandler) (GumQuickVm * vm,
     gint signum, gpointer user_data);
+/* Invoked on the VM thread right before g_subprocess_launcher_spawnv().
+ * Hosts may inspect @argv, adjust env/cwd/fds, or attach child_setup on
+ * @launcher (do not override stdio flags via g_subprocess_launcher_set_flags()).
+ * Return FALSE and set @error to block spawning. */
+typedef gboolean (* GumQuickSubprocessHook) (GumQuickVm * vm,
+    GSubprocessLauncher * launcher, const gchar * const * argv,
+    gpointer user_data, GError ** error);
 
 /*
  * Unified GumJS-style call context passed to every registered host function.
@@ -216,13 +225,37 @@ GUM_API void gum_quick_vm_run (GumQuickVm * self, gboolean exit_when_idle);
 GUM_API void gum_quick_vm_quit (GumQuickVm * self);
 
 GUM_API void gum_quick_vm_interrupt (GumQuickVm * self);
+/* Arm a one-shot JS interrupt only if @self is currently executing @expected_seq
+ * (pass 0 to interrupt any active execution unconditionally). */
+GUM_API gboolean gum_quick_vm_interrupt_if_seq (GumQuickVm * self,
+    guint64 expected_seq);
 GUM_API void gum_quick_vm_terminate (GumQuickVm * self);
+/* Thread-safe snapshot of whether @self is inside an active JS execution scope
+ * (excludes teardown/dispose scopes). Optional @out_enter_mono_us receives
+ * g_get_monotonic_time() at outermost scope entry; optional @out_exec_seq
+ * receives a monotonically increasing slice ID (> 0). */
+GUM_API gboolean gum_quick_vm_is_executing (GumQuickVm * self,
+    gint64 * out_enter_mono_us, guint64 * out_exec_seq);
 
-/* Direct typed callbacks for console.* output and async/unhandled JS errors. */
+/* Direct typed callbacks for console.* output, async/unhandled JS errors, and Process.exit(). */
 GUM_API void gum_quick_vm_set_log_handler (GumQuickVm * self,
     GumQuickLogHandler handler, gpointer user_data, GDestroyNotify destroy);
 GUM_API void gum_quick_vm_set_error_handler (GumQuickVm * self,
     GumQuickErrorHandler handler, gpointer user_data, GDestroyNotify destroy);
+/* Invoked synchronously on the VM thread right after the outermost JS scope
+ * unwinds from the first Process.exit(code) call. Do not call gum_quick_vm_close()
+ * synchronously inside @handler. */
+GUM_API void gum_quick_vm_set_exit_handler (GumQuickVm * self,
+    GumQuickExitHandler handler, gpointer user_data, GDestroyNotify destroy);
+
+/* Configure or gate Subprocess.spawn() / Subprocess.exec() via GSubprocessLauncher. */
+GUM_API void gum_quick_vm_set_subprocess_hook (GumQuickVm * self,
+    GumQuickSubprocessHook hook, gpointer user_data, GDestroyNotify destroy);
+
+/* Map bare ESM prefix (e.g. "app/" or "@app/") lazily to JS modules strictly
+ * confined within canonical @dir_path (rejects symlink escapes and native .so). */
+GUM_API gboolean gum_quick_vm_add_module_dir_alias (GumQuickVm * self,
+    const gchar * prefix, const gchar * dir_path);
 
 /* ── Script Arguments, Script Path & Host-Safe Exit Code ─────────────────── */
 

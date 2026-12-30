@@ -1087,11 +1087,19 @@ _gum_quick_scope_leave (GumQuickScope * self)
   GumQuickFlushNotify flush_notify = NULL;
   gpointer flush_data = NULL;
   GDestroyNotify flush_data_destroy = NULL;
+  GumQuickVm * exit_vm = NULL;
+  gint exit_code = 0;
 
   if (core->scope_depth == 1)
   {
     _gum_quick_scope_perform_pending_io (self);
     _gum_quick_vm_on_scope_left (core->vm);
+
+    if (core->vm != NULL &&
+        _gum_quick_vm_take_pending_exit (core->vm, &exit_code))
+    {
+      exit_vm = g_object_ref (core->vm);
+    }
 
     if (core->js_context != NULL)
       g_main_context_pop_thread_default (core->js_context);
@@ -1120,6 +1128,12 @@ _gum_quick_scope_leave (GumQuickScope * self)
   }
 
   g_rec_mutex_unlock (core->mutex);
+
+  if (exit_vm != NULL)
+  {
+    _gum_quick_vm_emit_exit (exit_vm, exit_code);
+    g_object_unref (exit_vm);
+  }
 
   if (flush_notify != NULL)
   {

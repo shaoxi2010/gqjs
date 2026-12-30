@@ -1088,9 +1088,9 @@ gum_quick_canonicalize_existing_path (const gchar * path)
   return _gum_quick_canonicalize_path (path, TRUE);
 }
 
-static gboolean
-gum_quick_path_is_within_dir (const gchar * canon_path,
-                              const gchar * canon_dir)
+gboolean
+_gum_quick_path_is_within_dir (const gchar * canon_path,
+                               const gchar * canon_dir)
 {
   gsize dir_len;
 
@@ -1128,7 +1128,7 @@ gum_quick_is_path_allowed_by_policy (GumQuickVm * self,
     for (guint i = 0; i < self->native_module_dirs->len; i++)
     {
       const gchar * dir = g_ptr_array_index (self->native_module_dirs, i);
-      if (gum_quick_path_is_within_dir (canon_path, dir))
+      if (_gum_quick_path_is_within_dir (canon_path, dir))
       {
         allowed = TRUE;
         break;
@@ -1160,7 +1160,8 @@ _gum_quick_is_safe_module_subpath (const gchar * subpath)
 {
   const gchar * seg;
 
-  if (subpath == NULL || subpath[0] == '\0' || subpath[0] == '/')
+  if (subpath == NULL || subpath[0] == '\0' || subpath[0] == '/' ||
+      strchr (subpath, '\\') != NULL)
     return FALSE;
 
   seg = subpath;
@@ -1263,7 +1264,7 @@ gum_quick_try_native_candidate (const gchar * candidate,
   if (canon == NULL)
     return NULL;
 
-  if (confine_dir != NULL && !gum_quick_path_is_within_dir (canon, confine_dir))
+  if (confine_dir != NULL && !_gum_quick_path_is_within_dir (canon, confine_dir))
   {
     g_free (canon);
     return NULL;
@@ -1941,6 +1942,176 @@ gum_quick_vm_add_native_module_dir (GumQuickVm * self,
   else
     g_free (canon);
   g_mutex_unlock (&self->state_mutex);
+}
+
+struct _GumQuickModuleDirAlias
+{
+  gchar * prefix;
+  gsize prefix_len;
+  gchar * dir_path;
+};
+
+void
+_gum_quick_module_dir_alias_free (gpointer data)
+{
+  GumQuickModuleDirAlias * alias = data;
+  if (alias == NULL)
+    return;
+  g_free (alias->prefix);
+  g_free (alias->dir_path);
+  g_free (alias);
+}
+
+static gchar *
+gum_quick_normalize_module_alias_prefix (const gchar * prefix)
+{
+  gsize trim_len;
+  const gchar * seg;
+  const gchar * end;
+
+  if (prefix == NULL || prefix[0] == '\0')
+    return NULL;
+
+  trim_len = strlen (prefix);
+  while (trim_len > 0 && prefix[trim_len - 1] == '/')
+    trim_len--;
+  if (trim_len == 0)
+    return NULL;
+
+  if (prefix[0] == '/' || prefix[0] == '.')
+    return NULL;
+
+  for (gsize i = 0; i < trim_len; i++)
+  {
+    guchar c = (guchar) prefix[i];
+    if (c <= 0x20 || c == 0x7f || c == '\\' || c == ':')
+      return NULL;
+    if (c == '/' && i + 1 < trim_len && prefix[i + 1] == '/')
+      return NULL;
+  }
+
+  seg = prefix;
+  end = prefix + trim_len;
+  while (seg < end)
+  {
+    const gchar * slash = memchr (seg, '/', (gsize) (end - seg));
+    gsize slen = (slash != NULL) ? (gsize) (slash - seg) : (gsize) (end - seg);
+    if (slen == 0 ||
+        (slen == 1 && seg[0] == '.') ||
+        (slen == 2 && seg[0] == '.' && seg[1] == '.'))
+      return NULL;
+    if (slash == NULL)
+      break;
+    seg = slash + 1;
+  }
+
+  /* Reject reserved built-in "gumqjs/" namespace so aliases are never silently shadowed. */
+  if ((trim_len == 6 && strncmp (prefix, "gumqjs", 6) == 0) ||
+      (trim_len > 6 && strncmp (prefix, "gumqjs/", 7) == 0))
+    return NULL;
+
+  return g_strdup_printf ("%.*s/", (int) trim_len, prefix);
+}
+
+gboolean
+gum_quick_vm_add_module_dir_alias (GumQuickVm * self,
+                                   const gchar * prefix,
+                                   const gchar * dir_path)
+{
+  gchar * norm_prefix;
+  gsize norm_len;
+  gchar * canon_dir;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), FALSE);
+  if (dir_path == NULL || dir_path[0] == '\0')
+    return FALSE;
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+    return FALSE;
+
+  norm_prefix = gum_quick_normalize_module_alias_prefix (prefix);
+  if (norm_prefix == NULL)
+    return FALSE;
+  norm_len = strlen (norm_prefix);
+
+  canon_dir = gum_quick_canonicalize_dir_with_parents (dir_path);
+  if (canon_dir == NULL)
+  {
+    g_free (norm_prefix);
+    return FALSE;
+  }
+
+  g_mutex_lock (&self->state_mutex);
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
+  {
+    g_mutex_unlock (&self->state_mutex);
+    g_free (norm_prefix);
+    g_free (canon_dir);
+    return FALSE;
+  }
+
+  for (guint i = 0; i < self->module_dir_aliases->len; i++)
+  {
+    GumQuickModuleDirAlias * existing = g_ptr_array_index (
+        self->module_dir_aliases, i);
+    if (strcmp (existing->prefix, norm_prefix) == 0)
+    {
+      g_free (existing->dir_path);
+      existing->dir_path = canon_dir;
+      g_free (norm_prefix);
+      g_mutex_unlock (&self->state_mutex);
+      return TRUE;
+    }
+  }
+
+  /* Keep descending prefix_len order so linear scan performs longest-prefix match. */
+  {
+    GumQuickModuleDirAlias * entry = g_new0 (GumQuickModuleDirAlias, 1);
+    guint insert_pos = self->module_dir_aliases->len;
+
+    entry->prefix = norm_prefix;
+    entry->prefix_len = norm_len;
+    entry->dir_path = canon_dir;
+
+    for (guint i = 0; i < self->module_dir_aliases->len; i++)
+    {
+      GumQuickModuleDirAlias * existing = g_ptr_array_index (
+          self->module_dir_aliases, i);
+      if (existing->prefix_len < norm_len)
+      {
+        insert_pos = i;
+        break;
+      }
+    }
+    g_ptr_array_insert (self->module_dir_aliases, (gint) insert_pos, entry);
+  }
+  g_mutex_unlock (&self->state_mutex);
+  return TRUE;
+}
+
+gboolean
+_gum_quick_host_lookup_module_dir_alias (GumQuickVm * self,
+                                         const gchar * specifier,
+                                         gchar ** out_dir,
+                                         const gchar ** out_subpath)
+{
+  if (self == NULL || specifier == NULL || out_dir == NULL || out_subpath == NULL)
+    return FALSE;
+
+  g_mutex_lock (&self->state_mutex);
+  for (guint i = 0; i < self->module_dir_aliases->len; i++)
+  {
+    GumQuickModuleDirAlias * alias = g_ptr_array_index (
+        self->module_dir_aliases, i);
+    if (g_str_has_prefix (specifier, alias->prefix))
+    {
+      *out_dir = g_strdup (alias->dir_path);
+      *out_subpath = specifier + alias->prefix_len;
+      g_mutex_unlock (&self->state_mutex);
+      return TRUE;
+    }
+  }
+  g_mutex_unlock (&self->state_mutex);
+  return FALSE;
 }
 
 typedef struct
