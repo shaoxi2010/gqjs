@@ -642,8 +642,21 @@ gum_es_compile_bytecode (const gchar * name,
   GBytes * bytes = NULL;
 
   rt = JS_NewRuntime ();
+  if (rt == NULL)
+  {
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Failed to allocate QuickJS runtime");
+    return NULL;
+  }
   _gum_quick_runtime_apply_debug_flags (rt);
   ctx = _gum_quick_context_new (rt);
+  if (ctx == NULL)
+  {
+    JS_FreeRuntime (rt);
+    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
+        "Failed to allocate QuickJS context");
+    return NULL;
+  }
 
   /* Strip any build-host directory prefix to a portable basename so AOT .qjs
    * bytecode resolves relative imports against runtime script_path. */

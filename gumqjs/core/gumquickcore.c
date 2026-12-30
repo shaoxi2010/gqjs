@@ -171,7 +171,12 @@ static const JSCFunctionListEntry gumjs_script_entries[] =
 JSContext *
 _gum_quick_context_new (JSRuntime * rt)
 {
-  JSContext * ctx = JS_NewContextRaw (rt);
+  JSContext * ctx;
+
+  if (rt == NULL)
+    return NULL;
+
+  ctx = JS_NewContextRaw (rt);
   if (ctx == NULL)
     return NULL;
 
