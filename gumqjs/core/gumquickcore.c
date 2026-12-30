@@ -168,6 +168,33 @@ static const JSCFunctionListEntry gumjs_script_entries[] =
   JS_CFUNC_DEF ("unpin", 0, gumjs_script_unpin),
 };
 
+JSContext *
+_gum_quick_context_new (JSRuntime * rt)
+{
+  JSContext * ctx = JS_NewContextRaw (rt);
+  if (ctx == NULL)
+    return NULL;
+
+  /* Omit AToB/DOMException to keep globalThis free of browser DOM globals. */
+  if (JS_AddIntrinsicBaseObjects (ctx) ||
+      JS_AddIntrinsicDate (ctx) ||
+      JS_AddIntrinsicEval (ctx) ||
+      JS_AddIntrinsicRegExp (ctx) ||
+      JS_AddIntrinsicJSON (ctx) ||
+      JS_AddIntrinsicProxy (ctx) ||
+      JS_AddIntrinsicMapSet (ctx) ||
+      JS_AddIntrinsicTypedArrays (ctx) ||
+      JS_AddIntrinsicPromise (ctx) ||
+      JS_AddIntrinsicWeakRef (ctx) ||
+      JS_AddPerformance (ctx))
+  {
+    JS_FreeContext (ctx);
+    return NULL;
+  }
+
+  return ctx;
+}
+
 void
 _gum_quick_core_init (GumQuickCore * self,
                       GumQuickVm * vm,
@@ -209,7 +236,6 @@ _gum_quick_core_init (GumQuickCore * self,
 
   self->unhandled_exception_sink = NULL;
   self->unhandled_rejections = g_hash_table_new (NULL, NULL);
-  self->last_unhandled_rejection_key = NULL;
   JS_SetHostPromiseRejectionTracker (rt,
       gum_quick_core_on_promise_rejection, self);
 
@@ -560,7 +586,6 @@ _gum_quick_core_dispose (GumQuickCore * self)
       g_slice_free (GumQuickUnhandledRejection, entry);
     }
     g_hash_table_remove_all (self->unhandled_rejections);
-    self->last_unhandled_rejection_key = NULL;
   }
 
   g_clear_pointer (&self->unhandled_exception_sink,
@@ -776,7 +801,7 @@ gum_quick_exception_is_interrupt (JSContext * ctx,
   gboolean is_interrupt;
   const char * message;
 
-  if (!JS_IsUncatchableError (ctx, exception))
+  if (!JS_IsUncatchableError (exception))
     return FALSE;
 
   message = JS_ToCString (ctx, exception);
@@ -813,8 +838,6 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
     if (entry != NULL)
     {
       g_hash_table_remove (self->unhandled_rejections, key);
-      if (self->last_unhandled_rejection_key == key)
-        self->last_unhandled_rejection_key = NULL;
       JS_FreeValue (ctx, entry->promise);
       JS_FreeValue (ctx, entry->reason);
       g_slice_free (GumQuickUnhandledRejection, entry);
@@ -822,64 +845,6 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
   }
   else
   {
-    /*
-     * QuickJS-NG js_execute_sync_module() discards its internal async-function
-     * promise without handling it right before js_evaluate_module() rejects
-     * m->promise with the exact same exception at native top level. Only
-     * deduplicate when the previous rejection is ALSO an internal unnamed
-     * rejection and not a user/AbortSignal cancellation (Error with ABORT_ERR/TIMEOUT_ERR).
-     */
-    if (self->last_unhandled_rejection_key != NULL &&
-        self->last_unhandled_rejection_key != key)
-    {
-      JSAtom f0 = JS_GetScriptOrModuleName (ctx, 0);
-      JSAtom f1 = JS_GetScriptOrModuleName (ctx, 1);
-      gboolean from_native_top = (f0 == JS_ATOM_NULL && f1 == JS_ATOM_NULL);
-      if (f0 != JS_ATOM_NULL)
-        JS_FreeAtom (ctx, f0);
-      if (f1 != JS_ATOM_NULL)
-        JS_FreeAtom (ctx, f1);
-
-      if (from_native_top)
-      {
-        gboolean is_abort_reason = FALSE;
-        if (JS_IsObject (reason))
-        {
-          JSValue code_val = JS_GetPropertyStr (ctx, reason, "code");
-          if (!JS_IsException (code_val) && JS_IsString (code_val))
-          {
-            const char * cs = JS_ToCString (ctx, code_val);
-            if (cs != NULL)
-            {
-              is_abort_reason = (strcmp (cs, "ABORT_ERR") == 0 ||
-                  strcmp (cs, "TIMEOUT_ERR") == 0);
-              JS_FreeCString (ctx, cs);
-            }
-          }
-          else if (JS_IsException (code_val))
-          {
-            JS_FreeValue (ctx, JS_GetException (ctx));
-          }
-          JS_FreeValue (ctx, code_val);
-        }
-
-        if (!is_abort_reason)
-        {
-          GumQuickUnhandledRejection * prev = g_hash_table_lookup (
-              self->unhandled_rejections, self->last_unhandled_rejection_key);
-          if (prev != NULL && JS_IsSameValue (ctx, prev->reason, reason))
-          {
-            g_hash_table_remove (self->unhandled_rejections,
-                self->last_unhandled_rejection_key);
-            JS_FreeValue (ctx, prev->promise);
-            JS_FreeValue (ctx, prev->reason);
-            g_slice_free (GumQuickUnhandledRejection, prev);
-            self->last_unhandled_rejection_key = NULL;
-          }
-        }
-      }
-    }
-
     if (entry != NULL)
     {
       JS_FreeValue (ctx, entry->reason);
@@ -892,7 +857,6 @@ gum_quick_core_on_promise_rejection (JSContext * ctx,
       entry->reason = JS_DupValue (ctx, reason);
       g_hash_table_insert (self->unhandled_rejections, key, entry);
     }
-    self->last_unhandled_rejection_key = key;
   }
 }
 
@@ -911,8 +875,6 @@ _gum_quick_core_clear_unhandled_rejection (GumQuickCore * self,
   if (entry != NULL)
   {
     g_hash_table_remove (self->unhandled_rejections, key);
-    if (self->last_unhandled_rejection_key == key)
-      self->last_unhandled_rejection_key = NULL;
     JS_FreeValue (self->ctx, entry->promise);
     JS_FreeValue (self->ctx, entry->reason);
     g_slice_free (GumQuickUnhandledRejection, entry);
@@ -1030,7 +992,6 @@ _gum_quick_scope_perform_pending_io (GumQuickScope * self)
         g_ptr_array_add (entries, value);
         g_hash_table_iter_steal (&iter);
       }
-      core->last_unhandled_rejection_key = NULL;
 
       for (i = 0; i != entries->len; i++)
       {
@@ -1619,7 +1580,7 @@ _gum_quick_promise_reject_current_exception (JSContext * ctx)
     exc = JS_UNDEFINED;
 
   /* Never swallow uncatchable VM termination (e.g. Process.exit()). */
-  if (JS_IsUncatchableError (ctx, exc))
+  if (JS_IsUncatchableError (exc))
     return JS_Throw (ctx, exc);
 
   promise = JS_NewPromiseCapability (ctx, funcs);
@@ -1706,7 +1667,7 @@ _gum_quick_signal_get_abort_reason (JSContext * ctx,
   if (JS_IsException (aborted_val))
   {
     JSValue exc = JS_GetException (ctx);
-    if (JS_IsUncatchableError (ctx, exc))
+    if (JS_IsUncatchableError (exc))
       JS_Throw (ctx, exc);
     else
       JS_FreeValue (ctx, exc);
@@ -2333,7 +2294,7 @@ gum_quick_core_rethrow_parse_error (JSContext * ctx,
   uint32_t line = 0;
 
   exception_val = JS_GetException (ctx);
-  if (JS_IsUncatchableError (ctx, exception_val))
+  if (JS_IsUncatchableError (exception_val))
     return JS_Throw (ctx, exception_val);
 
   /* Reading .stack first triggers Error.prepareStackTrace which populates lineNumber. */

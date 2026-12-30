@@ -1,6 +1,6 @@
 # GumQJS (`gqjs`) 技术文档
 
-`gqjs`（库名 `libgumqjs`，命令行 `gqjs`）是一个基于 **未修改上游 `quickjs-ng v0.9.0`** 与 **GLib / GIO** 的轻量级嵌入式 JavaScript 运行时。它既可以作为独立的 Linux 系统脚本引擎（`gqjs` CLI）直接操作文件系统、进程/信号、D-Bus、Socket/TLS 与 SQLite，也可以作为嵌入式 C 库（`libgumqjs`）以显式事件循环/多线程模型集成到守护进程、HMI 或桌面应用中。
+`gqjs`（库名 `libgumqjs`，命令行 `gqjs`）是一个基于 **未修改上游 `quickjs-ng v0.19.0`** 与 **GLib / GIO** 的轻量级嵌入式 JavaScript 运行时。它既可以作为独立的 Linux 系统脚本引擎（`gqjs` CLI）直接操作文件系统、进程/信号、D-Bus、Socket/TLS 与 SQLite，也可以作为嵌入式 C 库（`libgumqjs`）以显式事件循环/多线程模型集成到守护进程、HMI 或桌面应用中。
 
 ## 文档导航
 
@@ -20,7 +20,7 @@ flowchart TD
     PublicAPI --> VMBridge["GumQuickCall / GumQuickFuncDef / GumQuickResource / GumQuickPromise (+GSource/GTask) / BindingDef / ModuleDef (.so)"]
     PublicAPI --> ESM["GumQuickESM (磁盘 ESM / 顶层 await / Shebang / gumqjs/* / 字节码)"]
     PublicAPI --> Core["GumQuickCore + GumQuickValue + GumQuickVariant + GumQuickResource + GumQuickAsync"]
-    Core --> QJS["gumqjs/quickjs (上游 quickjs-ng v0.9.0, 零补丁)"]
+    Core --> QJS["gumqjs/quickjs (上游 quickjs-ng v0.19.0, 零补丁)"]
     Core --> RuntimeJS["gumqjs/runtime/*.js (GLib GResource 压缩内嵌)"]
     PublicAPI --> Bindings["原生功能绑定 bindings/"]
 
@@ -35,7 +35,7 @@ flowchart TD
 
 | 目录 / 文件 | 职责 |
 | :--- | :--- |
-| `gumqjs/quickjs/` | 未修改的上游 `quickjs-ng v0.9.0`（见 `UPSTREAM.md`） |
+| `gumqjs/quickjs/` | 未修改的上游 `quickjs-ng v0.19.0`（见 `UPSTREAM.md`） |
 | `gumqjs/core/` | 引擎核心：`GumQuickVm` 公开 API 与四阶段生命周期、`gumquickeval`、`gumquickhost`（宿主桥与原生 `.so` 模块）、`gumquickesm`（磁盘 ESM/TLA/`#!`/`gumqjs/*`/字节码）、共享 `gumquickcore`/`gumquickvalue`/`gumquickvariant`/`gumquickresource`（公开三轴正交资源生命周期管理器）/`gumquickasync`（统一 `GumQuickPromise`、`GSource` 托管、GLib `GTask` 线程池与 `FLAG_SERIALIZED` 串行队列） |
 | `gumqjs/runtime/` | 极简内建 JS 运行时层（`AbortController`/`AbortSignal` 1:1 `GCancellable` 桥接、定时器延迟规范化、`console`、错误堆栈格式化） |
 | `js/` | 独立可选纯 JS ES 模块（`js/cli.js`、`js/dbus.js`、`js/systemd.js`，安装至 `<prefix>/share/gumqjs/`，不注入 `globalThis`，支持 `gumqjs/*.js` 裸导入） |

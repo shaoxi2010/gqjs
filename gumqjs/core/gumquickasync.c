@@ -835,7 +835,7 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
       if (JS_IsException (arg))
       {
         JSValue exc = JS_GetException (ctx);
-        if (JS_IsUncatchableError (ctx, exc))
+        if (JS_IsUncatchableError (exc))
         {
           JS_FreeValue (ctx, exc);
         }
@@ -886,7 +886,7 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
       if (JS_IsException (err))
       {
         JSValue exc = JS_GetException (ctx);
-        if (JS_IsUncatchableError (ctx, exc))
+        if (JS_IsUncatchableError (exc))
         {
           JS_FreeValue (ctx, exc);
           if (job->prop_atom != JS_ATOM_NULL)
@@ -912,7 +912,7 @@ gum_quick_promise_do_settle (GumQuickVm * vm,
         else if (JS_HasException (ctx))
         {
           JSValue exc = JS_GetException (ctx);
-          if (JS_IsUncatchableError (ctx, exc))
+          if (JS_IsUncatchableError (exc))
           {
             JS_FreeValue (ctx, exc);
             JS_FreeValue (ctx, err);
@@ -1449,7 +1449,7 @@ gum_quick_thread_job_on_ready (GObject * source_object,
         else if (JS_IsException (val))
         {
           JSValue raw_exc = JS_GetException (core->ctx);
-          if (JS_IsUncatchableError (core->ctx, raw_exc))
+          if (JS_IsUncatchableError (raw_exc))
           {
             JS_FreeValue (core->ctx, raw_exc);
             gum_quick_thread_job_destroy_data (job);

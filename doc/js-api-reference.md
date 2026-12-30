@@ -2,7 +2,7 @@
 
 本手册完整描述当前 `gqjs` / `libgumqjs` 运行时向 JavaScript 暴露的全部全局函数、对象、类、属性、行为约定与实战样例。你**无需查阅 C 源码**即可编写 Linux 系统脚本、网络服务、D-Bus 守护程序与嵌入式脚本插件。
 
-> **引擎基础**：内置上游 `quickjs-ng v0.9.0`（支持 ES2023+、ES Modules、Top-Level `await`、`async`/`await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`、`TypedArray`、`Promise.allSettled` 等）。脚本默认运行在严格模式（`'use strict'`）下；64 位大整数与弱引用析构请直接使用原生 ES2020 `BigInt` 与 ES2021 `WeakRef` / `FinalizationRegistry`。
+> **引擎基础**：内置上游 `quickjs-ng v0.19.0`（支持 ES2023+、ES Modules、Top-Level `await`、`async`/`await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`、`TypedArray`、`Promise.allSettled` 等）。脚本默认运行在严格模式（`'use strict'`）下；64 位大整数与弱引用析构请直接使用原生 ES2020 `BigInt` 与 ES2021 `WeakRef` / `FinalizationRegistry`。
 
 ---
 

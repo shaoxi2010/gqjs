@@ -56,7 +56,7 @@ file for the full license text and binary distribution exception.
     GObject wrapper layers directly into `GumQuickVm` and `gumquickesm`.
   - Removed the `libfrida-gum` dependency completely (retaining only a minimal
     `gumdefs.h` for `GUM_API` and `GUM_ERROR`).
-  - Adapted QuickJS integration to unmodified upstream `quickjs-ng` v0.9.0.
+  - Adapted QuickJS integration to unmodified upstream `quickjs-ng` v0.19.0.
   - Added Linux/GLib/GIO/D-Bus system scripting bindings, standalone `gqjs` CLI,
     bug fixes, and hardened memory/concurrency handling.
 
@@ -67,7 +67,7 @@ file for the full license text and binary distribution exception.
 - Location: `gumqjs/quickjs/` (unmodified upstream snapshot; see
   `gumqjs/quickjs/UPSTREAM.md` for SHA-256 checksums)
 - Upstream project: https://github.com/quickjs-ng/quickjs
-- Version: `v0.9.0` (`670492dd342dace0bb7bd6fbfbde8f0bc5651224`)
+- Version: `v0.19.0` (`1be9d97be830a174ac53ff64fa3d819d264c62df`)
 - License: MIT License (full text in `gumqjs/quickjs/LICENSE`)
 - Copyright holders:
   - Copyright (c) 2017-2024 Fabrice Bellard

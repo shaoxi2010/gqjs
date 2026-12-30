@@ -75,7 +75,7 @@ gum_quick_ensure_runtime_cache (void)
     gchar ** children = g_resource_enumerate_children (resource,
         GUM_QUICK_RUNTIME_PREFIX, G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
     JSRuntime * rt = JS_NewRuntime ();
-    JSContext * ctx = (rt != NULL) ? JS_NewContext (rt) : NULL;
+    JSContext * ctx = (rt != NULL) ? _gum_quick_context_new (rt) : NULL;
 
     g_array_set_clear_func (cache, gum_runtime_bytecode_clear);
 
@@ -640,7 +640,7 @@ gum_es_compile_bytecode (const gchar * name,
   GBytes * bytes = NULL;
 
   rt = JS_NewRuntime ();
-  ctx = JS_NewContext (rt);
+  ctx = _gum_quick_context_new (rt);
 
   /* Strip any build-host directory prefix to a portable basename so AOT .qjs
    * bytecode resolves relative imports against runtime script_path. */
@@ -883,7 +883,7 @@ gum_compile_module (JSContext * ctx,
   JSModuleDef * mod;
 
   if (asset->data == NULL)
-    return JS_ThrowInternalError (ctx, "module '%s' has no source", asset->name);
+    return JS_ThrowPlainError (ctx, "module '%s' has no source", asset->name);
 
   if (asset->data_size > 0 &&
       ((const guint8 *) asset->data)[0] == GUM_QUICKJS_BYTECODE_MAGIC)

@@ -1035,6 +1035,7 @@ gum_quick_callback_call_async (GumQuickCallback * self,
 _Static_assert (GQJS_MODULE_ABI_BUILD_VERSION == GUM_QUICK_MODULE_ABI_VERSION,
     "Meson gqjs_module_abi_version must match GUM_QUICK_MODULE_ABI_VERSION");
 #endif
+G_STATIC_ASSERT (QJS_VERSION_MAJOR == 0 && QJS_VERSION_MINOR == 19);
 
 #ifndef GQJS_SOABI
 # error "GQJS_SOABI must be defined by the build system"
@@ -1679,14 +1680,14 @@ gum_quick_native_module_js_init (JSContext * ctx,
 
   if (vm == NULL)
   {
-    JS_ThrowInternalError (ctx, "VM unavailable for native module init");
+    JS_ThrowPlainError (ctx, "VM unavailable for native module init");
     return -1;
   }
 
   reg = g_hash_table_lookup (vm->native_module_defs, m);
   if (reg == NULL)
   {
-    JS_ThrowInternalError (ctx, "Native module descriptor missing");
+    JS_ThrowPlainError (ctx, "Native module descriptor missing");
     return -1;
   }
 

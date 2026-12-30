@@ -5,7 +5,8 @@
     JS_*;
     js_malloc*;
     js_calloc*;
-    js_realloc*;
+    js_realloc;
+    js_realloc_rt;
     js_free*;
     js_strdup;
     js_strndup;

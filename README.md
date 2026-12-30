@@ -2,7 +2,7 @@
 
 轻量级 **QuickJS-NG + GLib / GIO** 嵌入式 JavaScript 运行时与 Linux 系统脚本引擎。
 
-`gqjs`（动态库 `libgumqjs`，命令行工具 `gqjs`）基于 **100% 未修改上游 `quickjs-ng v0.9.0`**，融合 GLib/GIO 异步事件循环与类型安全的 C 宿主绑定原语：既可作为独立 CLI 直接编写系统自动化、D-Bus 服务与网络/运维脚本，也可作为嵌入式 C 库无缝接入守护进程、HMI、GTK/Qt 应用或多线程工作池。
+`gqjs`（动态库 `libgumqjs`，命令行工具 `gqjs`）基于 **100% 未修改上游 `quickjs-ng v0.19.0`**，融合 GLib/GIO 异步事件循环与类型安全的 C 宿主绑定原语：既可作为独立 CLI 直接编写系统自动化、D-Bus 服务与网络/运维脚本，也可作为嵌入式 C 库无缝接入守护进程、HMI、GTK/Qt 应用或多线程工作池。
 
 ---
 
@@ -27,7 +27,7 @@
 
 ## 核心特性
 
-- **零补丁上游引擎**：内置未修改的 `quickjs-ng v0.9.0`（ES2023+、ES Modules、Top-Level `await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`），所有适配收口在 `gumqjs/core/` 与 `gumqjs/runtime/`（见 [`gumqjs/quickjs/UPSTREAM.md`](gumqjs/quickjs/UPSTREAM.md)）。
+- **零补丁上游引擎**：内置未修改的 `quickjs-ng v0.19.0`（ES2023+、ES Modules、Top-Level `await`、`BigInt`、`Proxy`、`WeakRef`、`FinalizationRegistry`），所有适配收口在 `gumqjs/core/` 与 `gumqjs/runtime/`（见 [`gumqjs/quickjs/UPSTREAM.md`](gumqjs/quickjs/UPSTREAM.md)）。
 - **纯净安全的运行时边界与原生 `.so` 插件拓展**：不依赖 `libffi`，不向 JS 暴露裸内存指针读写；支持 Node N-API 风格的 **4 阶段 Context-Aware 原生 `.so` 模块（`GumQuickModuleDef`）** 与 **Python PEP 3149 风格 SOABI 多架构包**（`foo.gqjs-abi1-<multiarch>.so` 同目录多架构共存，向下兼容普通 `.so`），可直接 `import mod, { fn, Cls } from './mod'` / `'./mod.so'` 或由 C 宿主显式装配（`gum_quick_vm_load_native_module`），嵌入式 VM 默认关闭 JS 侧 `.so` 导入并支持目录白名单策略，多 VM 隔离且自动走四阶段卸载。
 - **完整的 Linux 脚本化体验（零第三方依赖）**：
   - **直接可执行 Shebang（`#!/usr/bin/env gqjs`）**：内核直跑 `./tool.js --flag`，依托 `quickjs-ng` 原生 ES2023 Hashbang 支持完整保留 1-based 行号与堆栈偏移，`<script.js>` 之后的参数原样透传给脚本
@@ -182,7 +182,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 ```text
 .
 ├── gumqjs/
-│   ├── quickjs/          # 引擎底座：未修改上游 quickjs-ng v0.9.0（MIT，严禁打补丁）
+│   ├── quickjs/          # 引擎底座：未修改上游 quickjs-ng v0.19.0（MIT，严禁打补丁）
 │   ├── core/             # 核心运行时：GumQuickVm 生命周期与跨线程路由、求值/调用、宿主扩展桥与原生 .so 模块加载、ESM/Shebang/字节码、共享 Core/Value/Variant/Resource/Async
 │   └── runtime/          # 内建 JS 运行时胶水：AbortController/AbortSignal、定时器与迭代器薄封装、console、error-handler
 ├── js/                   # 独立可选纯 JS ES 模块（cli.js、dbus.js、systemd.js，不注入 globalThis，由脚本按需 import）
@@ -253,4 +253,4 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 
 - 本项目整体采用 **wxWindows Library Licence, Version 3.1**（SPDX: `LGPL-2.0-or-later WITH WxWindows-exception-3.1`），详见根目录 [`LICENSE`](LICENSE)。该协议允许在遵守源码修改开源义务的前提下，以自有条款静态或动态链接并分发编译后的二进制作品。
 - 本项目衍生自 [**Frida (`frida-gum`)**](https://github.com/frida/frida-gum) 的 QuickJS 后端（已剥离动态插桩子系统并扩展为独立 Linux/GLib 系统脚本运行时），完整保留全部原始版权声明，详见 [`NOTICE`](NOTICE)。
-- 内置的 [`gumqjs/quickjs/`](gumqjs/quickjs/) 为未修改的上游 [**quickjs-ng v0.9.0**](https://github.com/quickjs-ng/quickjs)（**MIT License**，详见 [`gumqjs/quickjs/LICENSE`](gumqjs/quickjs/LICENSE)）。
+- 内置的 [`gumqjs/quickjs/`](gumqjs/quickjs/) 为未修改的上游 [**quickjs-ng v0.19.0**](https://github.com/quickjs-ng/quickjs)（**MIT License**，详见 [`gumqjs/quickjs/LICENSE`](gumqjs/quickjs/LICENSE)）。

@@ -16,7 +16,7 @@
 | SQLite3 | `sqlite3` | 否 | 可选启用 `SqliteDatabase` 与内存 VFS（`-DHAVE_SQLITE`） |
 | Meson | `meson >= 1.0.0` | 构建期 | 构建与编译内嵌运行时 `GResource`（`python3` 仅测试期 `cli_e2e` 可选） |
 
-> `gumqjs/quickjs/` 内置 100% 未修改的上游 `quickjs-ng v0.9.0` 源码（静态链接进 `libgumqjs`），无需额外安装 QuickJS。
+> `gumqjs/quickjs/` 内置 100% 未修改的上游 `quickjs-ng v0.19.0` 源码（静态链接进 `libgumqjs`），无需额外安装 QuickJS。
 
 ### 1.2 编译与测试
 

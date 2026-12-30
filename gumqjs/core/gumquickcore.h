@@ -58,7 +58,6 @@ struct _GumQuickCore
 
   GumQuickExceptionSink * unhandled_exception_sink;
   GHashTable * unhandled_rejections;
-  gpointer last_unhandled_rejection_key;
 
   GHashTable * scheduled_callbacks;
   guint next_callback_id;
@@ -138,6 +137,8 @@ struct _GumQuickScope
   GQueue tick_callbacks;
   GQueue scheduled_sources;
 };
+
+G_GNUC_INTERNAL JSContext * _gum_quick_context_new (JSRuntime * rt);
 
 G_GNUC_INTERNAL void _gum_quick_core_init (GumQuickCore * self,
     GumQuickVm * vm, JSContext * ctx, JSValue ns, GRecMutex * mutex,

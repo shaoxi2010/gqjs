@@ -92,7 +92,7 @@ static void gum_quick_vm_emit_log (GumQuickLogLevel level, const gchar * text,
     gpointer user_data);
 static void gum_quick_vm_emit_error (const GumQuickErrorInfo * info,
     gpointer user_data);
-static int gum_quick_vm_interrupt_handler (JSRuntime * runtime, void * opaque);
+static int gum_quick_vm_interrupt_handler (JSContext * ctx, void * opaque);
 
 /* ── Thread-affinity & cross-thread dispatch onto VM's bound GMainContext ── */
 
@@ -575,13 +575,13 @@ gum_quick_vm_set_interrupt_forever (GumQuickVm * self)
 }
 
 static int
-gum_quick_vm_interrupt_handler (JSRuntime * runtime,
-                              void * opaque)
+gum_quick_vm_interrupt_handler (JSContext * ctx,
+                                void * opaque)
 {
   GumQuickVm * self = opaque;
   gint old_val;
 
-  (void) runtime;
+  (void) ctx;
 
   do
   {
@@ -1131,7 +1131,7 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
       JS_SetGCThreshold (rt, opts->gc_threshold_bytes);
   }
 
-  ctx = JS_NewContext (rt);
+  ctx = _gum_quick_context_new (rt);
   if (ctx == NULL)
   {
     JS_FreeRuntime (rt);

@@ -617,7 +617,7 @@ variant_set_js_exception_error (JSContext * ctx,
   if (JS_HasException (ctx))
   {
     JSValue exc = JS_GetException (ctx);
-    if (JS_IsUncatchableError (ctx, exc))
+    if (JS_IsUncatchableError (exc))
     {
       /* Never swallow uncatchable termination exceptions (Process.exit/terminate). */
       JS_Throw (ctx, exc);
@@ -641,7 +641,7 @@ variant_is_rejected_non_plain_object (JSContext * ctx,
 {
   JSClassID cid;
 
-  if (JS_IsError (ctx, val) || (int) JS_PromiseState (ctx, val) != -1)
+  if (JS_IsError (val) || JS_PromiseState (ctx, val) != JS_PROMISE_NOT_A_PROMISE)
     return TRUE;
 
   if (core == NULL)
@@ -951,7 +951,7 @@ js_to_variant_auto_depth (JSContext * ctx,
   if (JS_IsNumber (value))
     return js_number_to_auto_variant (ctx, value, error);
 
-  if (JS_IsBigInt (ctx, value))
+  if (JS_IsBigInt (value))
     return js_bigint_to_variant (ctx, value, error);
 
   if (JS_IsString (value))

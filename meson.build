@@ -107,7 +107,9 @@ endif
 gqjs_ext_suffix = '.' + gqjs_soabi + '.so'
 gqjs_module_name_suffix = gqjs_soabi + '.so'
 
-# ── Embedded QuickJS-NG v0.9.0 (unmodified upstream, see UPSTREAM.md) ─────────
+# ── Embedded QuickJS-NG v0.19.0 (unmodified upstream, see UPSTREAM.md) ────────
+
+is_static_build = get_option('default_library') == 'static'
 
 quickjs_c_args = common_gc_args + [
   '-D_GNU_SOURCE',
@@ -120,10 +122,13 @@ quickjs_c_args = common_gc_args + [
   '-Wno-unused-but-set-variable',
   '-Wno-unused-result',
 ]
+if host_machine.system() != 'windows' or not is_static_build
+  # Required for libgumqjs.so and non-Windows export_dynamic static hosts loading .so addons.
+  quickjs_c_args += '-DBUILDING_QJS_SHARED'
+endif
 
 quickjs_sources = files(
-  'gumqjs/quickjs/cutils.c',
-  'gumqjs/quickjs/libbf.c',
+  'gumqjs/quickjs/dtoa.c',
   'gumqjs/quickjs/libregexp.c',
   'gumqjs/quickjs/libunicode.c',
   'gumqjs/quickjs/quickjs.c',
@@ -275,7 +280,6 @@ gumqjs_dep = declare_dependency(
   dependencies: [glib_dep, gobject_dep, gio_dep],
 )
 
-is_static_build = get_option('default_library') == 'static'
 if is_static_build
   # Native .so addons resolve gum_quick_* / JS_* from the host binary when
   # libgumqjs is statically linked, avoiding duplicate runtime / GType copies.
