@@ -1481,6 +1481,7 @@ typedef struct
   void * real_opaque;
   gboolean * freed_flag;
   gboolean accounted;
+  gboolean allow_transfer;
 } GumExternalBufMeta;
 
 static inline void
@@ -1508,14 +1509,57 @@ gum_external_ab_realloc (JSRuntime * rt,
   GumExternalBufMeta * meta = opaque;
   GumQuickCore * core;
 
-  /* Only size == 0 (free/detach) is supported; resize/transfer copies in wrapper. */
-  if (size != 0)
-    return NULL;
-
   if (meta == NULL)
     return NULL;
 
   core = meta->core;
+
+  if (size > 0)
+  {
+    void * new_ptr;
+
+    if (!meta->allow_transfer)
+      return NULL;
+
+    if (meta->accounted && core != NULL && core->memory_limit > 0 &&
+        size > meta->size)
+    {
+      gsize delta = size - meta->size;
+      if (core->external_bytes > core->memory_limit ||
+          delta > core->memory_limit - core->external_bytes)
+        return NULL;
+    }
+
+    if (meta->real_free == _gum_quick_array_buffer_free)
+    {
+      new_ptr = g_try_realloc (ptr, size);
+      if (new_ptr == NULL)
+        return NULL;
+      meta->real_opaque = new_ptr;
+    }
+    else
+    {
+      new_ptr = g_try_malloc (size);
+      if (new_ptr == NULL)
+        return NULL;
+      if (meta->size > 0 && ptr != NULL)
+        memcpy (new_ptr, ptr, MIN (meta->size, size));
+      if (meta->real_free != NULL && ptr != NULL)
+        meta->real_free (rt, meta->real_opaque, ptr);
+      meta->real_free = _gum_quick_array_buffer_free;
+      meta->real_opaque = new_ptr;
+    }
+
+    if (meta->accounted && core != NULL)
+    {
+      core->external_bytes = (core->external_bytes >= meta->size)
+          ? (core->external_bytes - meta->size + size)
+          : size;
+      gum_quick_sync_qjs_memory_limit (core);
+    }
+    meta->size = size;
+    return new_ptr;
+  }
 
   if (meta->freed_flag != NULL)
     *meta->freed_flag = TRUE;
@@ -1610,6 +1654,7 @@ _gum_quick_array_buffer_new_external (JSContext * ctx,
   meta->real_opaque = opaque;
   meta->freed_flag = &freed;
   meta->accounted = (accounted && core != NULL);
+  meta->allow_transfer = allow_transfer;
 
   if (meta->accounted)
   {
@@ -1644,10 +1689,10 @@ _gum_quick_array_buffer_new_external (JSContext * ctx,
     return JS_EXCEPTION;
   }
 
-  if (core != NULL && core->external_ab_atom != JS_ATOM_NULL)
+  /* Only tag mmap-backed ABs so normal external ABs keep the native Shape. */
+  if (!allow_transfer && core != NULL && core->mmap_ab_atom != JS_ATOM_NULL)
   {
-    if (JS_DefinePropertyValue (ctx, ab, core->external_ab_atom,
-        JS_NewInt32 (ctx, allow_transfer ? 1 : 2), 0) < 0)
+    if (JS_DefinePropertyValue (ctx, ab, core->mmap_ab_atom, JS_TRUE, 0) < 0)
     {
       JS_FreeValue (ctx, ab);
       return JS_EXCEPTION;
@@ -1691,78 +1736,20 @@ gum_quick_array_buffer_transfer_wrapper (JSContext * ctx,
                                          JSValue * func_data)
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
-  int32_t tag = 0;
 
   (void) magic;
 
-  if (core != NULL && core->external_ab_atom != JS_ATOM_NULL &&
+  if (core != NULL && core->mmap_ab_atom != JS_ATOM_NULL &&
       JS_IsArrayBuffer (this_val))
   {
-    JSValue tag_val = JS_GetProperty (ctx, this_val, core->external_ab_atom);
-    if (JS_IsException (tag_val))
+    int is_mmap = JS_HasProperty (ctx, this_val, core->mmap_ab_atom);
+    if (is_mmap < 0)
       return JS_EXCEPTION;
-    if (JS_IsNumber (tag_val))
-      JS_ToInt32 (ctx, &tag, tag_val);
-    JS_FreeValue (ctx, tag_val);
+    if (is_mmap > 0)
+      return JS_ThrowTypeError (ctx, "cannot transfer an mmap-backed ArrayBuffer");
   }
 
-  if (tag == 0)
-    return JS_Call (ctx, func_data[0], this_val, argc, argv);
-
-  if (tag == 2)
-    return JS_ThrowTypeError (ctx, "cannot transfer an mmap-backed ArrayBuffer");
-
-  /* External g_malloc/GBytes-backed ArrayBuffer: copy to a QuickJS-owned buffer and
-   * detach cleanly since gum_external_ab_realloc() only handles size == 0. */
-  {
-    size_t old_len = 0;
-    uint8_t * old_data;
-    uint64_t new_len;
-    JSValue new_ab;
-
-    old_data = JS_GetArrayBuffer (ctx, &old_len, this_val);
-    if (old_data == NULL && JS_HasException (ctx))
-      return JS_EXCEPTION;
-
-    if (argc < 1 || JS_IsUndefined (argv[0]))
-    {
-      new_len = old_len;
-    }
-    else
-    {
-      double d = 0.0;
-      if (JS_ToFloat64 (ctx, &d, argv[0]) != 0)
-        return JS_EXCEPTION;
-      if (isnan (d) || d == 0.0)
-        d = 0.0;
-      else
-        d = trunc (d);
-      if (!isfinite (d) || d < 0.0 || d > (double) G_MAXINT32)
-        return JS_ThrowRangeError (ctx, "invalid array buffer length");
-      new_len = (uint64_t) d;
-    }
-
-    /* Re-read in case argv[0] valueOf() detached this_val. */
-    old_data = JS_GetArrayBuffer (ctx, &old_len, this_val);
-    if (old_data == NULL && JS_HasException (ctx))
-      return JS_EXCEPTION;
-
-    new_ab = JS_NewArrayBufferCopy (ctx, NULL, (size_t) new_len);
-    if (JS_IsException (new_ab))
-      return JS_EXCEPTION;
-
-    if (new_len > 0 && old_len > 0 && old_data != NULL)
-    {
-      size_t dst_len = 0;
-      uint8_t * dst = JS_GetArrayBuffer (ctx, &dst_len, new_ab);
-      size_t copy_len = MIN ((size_t) new_len, MIN (old_len, dst_len));
-      if (dst != NULL && copy_len > 0)
-        memcpy (dst, old_data, copy_len);
-    }
-
-    JS_DetachArrayBuffer (ctx, this_val);
-    return new_ab;
-  }
+  return JS_Call (ctx, func_data[0], this_val, argc, argv);
 }
 
 void
@@ -1773,12 +1760,12 @@ _gum_quick_value_init_transfer_wrapper (JSContext * ctx,
   static const char * const methods[2] = { "transfer", "transferToFixedLength" };
   JSValue ab_ctor, ab_proto;
 
-  if (core->external_ab_atom == JS_ATOM_NULL)
+  if (core->mmap_ab_atom == JS_ATOM_NULL)
   {
-    JSValue sym = JS_NewSymbol (ctx, "gum.externalArrayBuffer", FALSE);
+    JSValue sym = JS_NewPrivateSymbol (ctx, "gum.mmapArrayBuffer");
     if (!JS_IsException (sym))
     {
-      core->external_ab_atom = JS_ValueToAtom (ctx, sym);
+      core->mmap_ab_atom = JS_ValueToAtom (ctx, sym);
       JS_FreeValue (ctx, sym);
     }
     else

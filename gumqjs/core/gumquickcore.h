@@ -95,7 +95,7 @@ struct _GumQuickCore
   JSValue dv_buffer_getter;
   JSValue dv_byte_offset_getter;
   JSValue dv_byte_length_getter;
-  JSAtom external_ab_atom;
+  JSAtom mmap_ab_atom;
 
   JSValue abort_signal_ctor;
   JSAtom abort_get_cancellable_atom;

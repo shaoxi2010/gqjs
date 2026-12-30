@@ -194,8 +194,8 @@ _gum_quick_stream_init (GumQuickStream * self,
       JS_PROP_C_W_E);
 
   {
-    JSValue sym_in = JS_NewSymbol (ctx, "gumqjs.cachedInput", false);
-    JSValue sym_out = JS_NewSymbol (ctx, "gumqjs.cachedOutput", false);
+    JSValue sym_in = JS_NewPrivateSymbol (ctx, "gumqjs.cachedInput");
+    JSValue sym_out = JS_NewPrivateSymbol (ctx, "gumqjs.cachedOutput");
     self->cached_input_atom = !JS_IsException (sym_in)
         ? JS_ValueToAtom (ctx, sym_in) : JS_ATOM_NULL;
     self->cached_output_atom = !JS_IsException (sym_out)

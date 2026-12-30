@@ -378,6 +378,8 @@
         T.eq(roBuf.byteLength, 4);
 
         const extBuf = File.readAllBytes(roPath);
+        T.eq(Reflect.ownKeys(extBuf).length, 0);
+        T.eq(Object.getOwnPropertySymbols(roBuf).length, 0);
         const grown = extBuf.transfer(8);
         T.eq(extBuf.byteLength, 0);
         T.eq(grown.byteLength, 8);

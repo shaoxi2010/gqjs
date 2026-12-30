@@ -116,7 +116,7 @@ gum_subprocess_make_sym_atom (JSContext * ctx,
                               const gchar * desc)
 {
   JSAtom atom = JS_ATOM_NULL;
-  JSValue sym = JS_NewSymbol (ctx, desc, false);
+  JSValue sym = JS_NewPrivateSymbol (ctx, desc);
   if (!JS_IsException (sym))
     atom = JS_ValueToAtom (ctx, sym);
   else

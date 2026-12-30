@@ -270,7 +270,7 @@ _gum_quick_core_init (GumQuickCore * self,
   self->dv_buffer_getter = JS_UNDEFINED;
   self->dv_byte_offset_getter = JS_UNDEFINED;
   self->dv_byte_length_getter = JS_UNDEFINED;
-  self->external_ab_atom = JS_ATOM_NULL;
+  self->mmap_ab_atom = JS_ATOM_NULL;
   self->abort_signal_ctor = JS_UNDEFINED;
   self->abort_get_cancellable_atom = JS_ATOM_NULL;
   self->abort_dispose_atom = JS_ATOM_NULL;
@@ -585,10 +585,10 @@ _gum_quick_core_dispose (GumQuickCore * self)
   self->dv_byte_offset_getter = JS_UNDEFINED;
   JS_FreeValue (ctx, self->dv_byte_length_getter);
   self->dv_byte_length_getter = JS_UNDEFINED;
-  if (self->external_ab_atom != JS_ATOM_NULL)
+  if (self->mmap_ab_atom != JS_ATOM_NULL)
   {
-    JS_FreeAtom (ctx, self->external_ab_atom);
-    self->external_ab_atom = JS_ATOM_NULL;
+    JS_FreeAtom (ctx, self->mmap_ab_atom);
+    self->mmap_ab_atom = JS_ATOM_NULL;
   }
 
   if (self->flush_data_destroy != NULL && self->flush_data != NULL)
