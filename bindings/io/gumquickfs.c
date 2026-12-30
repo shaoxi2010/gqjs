@@ -96,6 +96,7 @@ static const JSCFunctionListEntry gumjs_dir_entries[] =
   JS_CFUNC_DEF ("readName", 0, gumjs_dir_read_name),
   JS_CFUNC_DEF ("rewind", 0, gumjs_dir_rewind),
   JS_CFUNC_DEF ("close", 0, gumjs_dir_close),
+  JS_ALIAS_DEF ("[Symbol.dispose]", "close"),
 };
 
 void

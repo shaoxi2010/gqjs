@@ -108,6 +108,7 @@ static const JSCFunctionListEntry gumjs_subprocess_entries[] =
   JS_CGETSET_DEF ("stderr", gumjs_subprocess_get_stderr, NULL),
   JS_CFUNC_DEF ("forceExit", 0, gumjs_subprocess_force_exit),
   JS_CFUNC_DEF ("close", 0, gumjs_subprocess_close),
+  JS_ALIAS_DEF ("[Symbol.dispose]", "close"),
   JS_CFUNC_DEF ("wait", 0, gumjs_subprocess_wait),
 };
 

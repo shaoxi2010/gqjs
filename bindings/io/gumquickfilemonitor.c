@@ -51,6 +51,7 @@ static const JSCFunctionListEntry gumjs_file_monitor_entries[] =
 {
   JS_CGETSET_DEF ("isCancelled", gumjs_file_monitor_get_is_cancelled, NULL),
   JS_CFUNC_DEF ("cancel", 0, gumjs_file_monitor_cancel),
+  JS_ALIAS_DEF ("[Symbol.dispose]", "cancel"),
   JS_CFUNC_DEF ("setRateLimit", 1, gumjs_file_monitor_set_rate_limit),
 };
 

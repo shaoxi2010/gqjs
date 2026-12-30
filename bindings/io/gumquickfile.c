@@ -60,6 +60,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_file_read_line)
 GUMJS_DECLARE_FUNCTION (gumjs_file_write)
 GUMJS_DECLARE_FUNCTION (gumjs_file_flush)
 GUMJS_DECLARE_FUNCTION (gumjs_file_close)
+GUMJS_DECLARE_FUNCTION (gumjs_file_dispose)
 
 static gboolean gum_file_close_sync (gpointer handle, GError ** error);
 static void gum_file_destroy (gpointer handle);
@@ -103,6 +104,8 @@ static const JSCFunctionListEntry gumjs_file_entries[] =
   JS_CFUNC_DEF ("write", 1, gumjs_file_write),
   JS_CFUNC_DEF ("flush", 0, gumjs_file_flush),
   JS_CFUNC_DEF ("close", 0, gumjs_file_close),
+  /* Separate idempotent dispose so manual double close() still throws. */
+  JS_CFUNC_DEF ("[Symbol.dispose]", 0, gumjs_file_dispose),
 };
 
 void
@@ -735,6 +738,21 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_close)
   GError * error = NULL;
 
   if (!gum_file_get (ctx, this_val, core, &res, NULL))
+    return JS_EXCEPTION;
+
+  if (!gum_quick_resource_close_sync (res, &error))
+    return _gum_quick_throw_error (ctx, &error);
+
+  return JS_UNDEFINED;
+}
+
+GUMJS_DEFINE_FUNCTION (gumjs_file_dispose)
+{
+  GumQuickResource * res = NULL;
+  GError * error = NULL;
+
+  if (!_gum_quick_resource_unwrap (ctx, this_val,
+      gumjs_get_parent_module (core)->file_class, core, FALSE, &res, NULL))
     return JS_EXCEPTION;
 
   if (!gum_quick_resource_close_sync (res, &error))

@@ -440,5 +440,113 @@ import { Cli } from '../../js/cli.js';
     T.deepEq(p4.namedPositionals.files, ['a.txt', 'b.txt']);
   });
 
+  T.test('Explicit Resource Management: using, await using, DisposableStack, SuppressedError', async () => {
+    const tmpDir = Fs.mkdtemp('gqjs-using-XXXXXX');
+    const tmpFile = Path.join(tmpDir, 'sample.txt');
+    try {
+      T.eq(typeof File.prototype[Symbol.dispose], 'function');
+      T.eq(Fs.Dir.prototype[Symbol.dispose], Fs.Dir.prototype.close);
+      T.eq(Subprocess.prototype[Symbol.dispose], Subprocess.prototype.close);
+      T.eq(SocketListener.prototype[Symbol.asyncDispose], SocketListener.prototype.close);
+      T.eq(DatagramSocket.prototype[Symbol.asyncDispose], DatagramSocket.prototype.close);
+      T.eq(IOStream.prototype[Symbol.asyncDispose], IOStream.prototype.close);
+      T.eq(InputStream.prototype[Symbol.asyncDispose], InputStream.prototype.close);
+      T.eq(OutputStream.prototype[Symbol.asyncDispose], OutputStream.prototype.close);
+      T.eq(SocketListener.prototype[Symbol.dispose], undefined);
+
+      /* Sync using + manual close idempotency */
+      let escapedFile;
+      {
+        using f = new File(tmpFile, 'w');
+        escapedFile = f;
+        f.write('hello');
+        f.close();
+      }
+      T.throws(() => escapedFile.tell(), /closed/i);
+
+      /* await using falls back to Symbol.dispose on sync resources */
+      {
+        await using f = new File(tmpFile, 'r');
+        T.eq(f.readText(), 'hello');
+      }
+
+      /* Fs.Dir using + early break from for..of */
+      {
+        using dir = Fs.openDir(tmpDir);
+        for (const entry of dir) {
+          T.ok(typeof entry === 'string');
+          break;
+        }
+      }
+
+      /* FileMonitor & SignalWatcher cancel automatically on scope exit */
+      let monRef, sigRef;
+      {
+        using mon = Fs.watch(tmpDir, () => {});
+        using sig = Os.Unix.onSignal('SIGUSR2', () => {});
+        monRef = mon;
+        sigRef = sig;
+        T.eq(monRef.isCancelled, false);
+        T.eq(sigRef.isCancelled, false);
+      }
+      T.eq(monRef.isCancelled, true);
+      T.eq(sigRef.isCancelled, true);
+
+      /* Subprocess using closes cleanly */
+      {
+        using proc = Subprocess.spawn(['/bin/true']);
+        T.ok(proc.pid > 0);
+      }
+
+      /* Async resources work with await using and throw TypeError under sync using */
+      const listener = await Socket.listen({ host: '127.0.0.1', port: 0 });
+      T.ok(T.throws(() => { using _bad = listener; }) instanceof TypeError);
+      await listener.close();
+
+      {
+        await using srv = await Socket.listen({ host: '127.0.0.1', port: 0 });
+        await using dgram = await Socket.bind({ host: '127.0.0.1', port: 0 });
+        T.ok(srv.port > 0);
+        T.ok(dgram.port > 0);
+        const acceptTask = srv.accept();
+        await using cli = await Socket.connect({ host: '127.0.0.1', port: srv.port });
+        await using peer = await acceptTask;
+        T.ok(cli.fd >= 0 && peer.fd >= 0);
+      }
+
+      /* DisposableStack / AsyncDisposableStack / SuppressedError */
+      const order = [];
+      {
+        using stack = new DisposableStack();
+        stack.defer(() => order.push('first'));
+        stack.use(new File(tmpFile, 'r'));
+        stack.defer(() => order.push('last'));
+      }
+      T.deepEq(order, ['last', 'first']);
+
+      let asyncDone = false;
+      {
+        await using astack = new AsyncDisposableStack();
+        astack.use(await Socket.listen({ host: '127.0.0.1', port: 0 }));
+        astack.defer(async () => { asyncDone = true; });
+      }
+      T.eq(asyncDone, true);
+
+      let caught = null;
+      try {
+        using _r = { [Symbol.dispose]() { throw new Error('dispose_err'); } };
+        throw new Error('body_err');
+      } catch (e) {
+        caught = e;
+      }
+      T.ok(caught instanceof SuppressedError);
+      T.eq(caught.error.message, 'dispose_err');
+      T.eq(caught.suppressed.message, 'body_err');
+    } finally {
+      try { Fs.unlink(tmpFile); } catch (_) {}
+      try { Fs.rmdir(tmpDir); } catch (_) {}
+    }
+  });
+
   await T.run('test_scripting');
 })();

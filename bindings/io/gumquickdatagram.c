@@ -82,6 +82,7 @@ static const JSCFunctionListEntry gumjs_datagram_socket_entries[] =
   JS_CGETSET_DEF ("path", gumjs_datagram_socket_get_path, NULL),
   JS_CGETSET_DEF ("fd", gumjs_datagram_socket_get_fd, NULL),
   JS_CFUNC_DEF ("close", 0, gumjs_datagram_socket_close),
+  JS_ALIAS_DEF ("[Symbol.asyncDispose]", "close"),
   JS_CFUNC_DEF ("send", 2, gumjs_datagram_socket_send),
   JS_CFUNC_DEF ("receive", 0, gumjs_datagram_socket_receive),
   JS_CFUNC_DEF ("setBroadcast", 1, gumjs_datagram_socket_set_broadcast),

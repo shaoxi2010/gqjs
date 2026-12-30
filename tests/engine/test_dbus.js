@@ -815,16 +815,18 @@
         const thenErr = await T.rejects(() => conn.call(regBus, '/com/gqjs/Sec', 'com.gqjs.Sec', 'BadThenThrow'));
         T.ok(String(thenErr.message).includes('then getter boom'));
 
-        /* DBusProxy.set with 'v' property uses nested v-in-v boxing cleanly */
+        /* DBusProxy.set with 'v' property uses nested v-in-v boxing cleanly; using auto-disposes */
         const { DBusProxy } = await import('gumqjs/dbus.js');
-        const secProxy = new DBusProxy(conn, regBus, '/com/gqjs/Sec', 'com.gqjs.Sec');
-        try {
+        let subHandle;
+        {
+          using secProxy = new DBusProxy(conn, regBus, '/com/gqjs/Sec', 'com.gqjs.Sec');
+          subHandle = secProxy.onSignal('NoSuchSig', () => {});
+          T.eq(subHandle.isCancelled, false);
           T.eq(await secProxy.get('AnyProp'), 7);
           await secProxy.set('AnyProp', 123, 'v');
           T.eq(await secProxy.get('AnyProp'), 123);
-        } finally {
-          secProxy.dispose();
         }
+        T.eq(subHandle.isCancelled, true);
 
         /* Unexport inside get then() must not crash, double-reply, or leak */
         tmpUnexpId = secId;

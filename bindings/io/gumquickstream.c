@@ -120,6 +120,7 @@ static const JSCFunctionListEntry gumjs_io_stream_entries[] =
   JS_CGETSET_DEF ("input", gumjs_io_stream_get_input, NULL),
   JS_CGETSET_DEF ("output", gumjs_io_stream_get_output, NULL),
   JS_CFUNC_DEF ("close", 0, gumjs_io_stream_close),
+  JS_ALIAS_DEF ("[Symbol.asyncDispose]", "close"),
 };
 
 static const JSClassDef gumjs_input_stream_def =
@@ -131,6 +132,7 @@ static const JSClassDef gumjs_input_stream_def =
 static const JSCFunctionListEntry gumjs_input_stream_entries[] =
 {
   JS_CFUNC_DEF ("close", 0, gumjs_input_stream_close),
+  JS_ALIAS_DEF ("[Symbol.asyncDispose]", "close"),
   JS_CFUNC_DEF ("read", 1, gumjs_input_stream_read),
   JS_CFUNC_DEF ("readAll", 1, gumjs_input_stream_read_all),
 };
@@ -144,6 +146,7 @@ static const JSClassDef gumjs_output_stream_def =
 static const JSCFunctionListEntry gumjs_output_stream_entries[] =
 {
   JS_CFUNC_DEF ("close", 0, gumjs_output_stream_close),
+  JS_ALIAS_DEF ("[Symbol.asyncDispose]", "close"),
   JS_CFUNC_DEF ("write", 1, gumjs_output_stream_write),
   JS_CFUNC_DEF ("writeAll", 1, gumjs_output_stream_write_all),
 };

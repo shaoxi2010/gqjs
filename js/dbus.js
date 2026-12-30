@@ -149,6 +149,9 @@ export class DBusProxy {
         handles.delete(handle);
         return unsubscribeFn(id);
       },
+      [Symbol.dispose]() {
+        this.cancel();
+      },
     };
     handles.add(handle);
     return handle;
@@ -196,6 +199,10 @@ export class DBusProxy {
   dispose() {
     for (const handle of Array.from(this._handles))
       handle.cancel();
+  }
+
+  [Symbol.dispose]() {
+    this.dispose();
   }
 }
 

@@ -86,6 +86,7 @@ static const JSClassDef gumjs_socket_listener_def =
 static const JSCFunctionListEntry gumjs_socket_listener_entries[] =
 {
   JS_CFUNC_DEF ("close", 0, gumjs_socket_listener_close),
+  JS_ALIAS_DEF ("[Symbol.asyncDispose]", "close"),
   JS_CFUNC_DEF ("accept", 0, gumjs_socket_listener_accept),
 };
 

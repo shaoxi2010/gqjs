@@ -107,6 +107,7 @@ static const JSCFunctionListEntry gumjs_database_module_entries[] =
 static const JSCFunctionListEntry gumjs_database_entries[] =
 {
   JS_CFUNC_DEF ("close", 0, gumjs_database_close),
+  JS_ALIAS_DEF ("[Symbol.dispose]", "close"),
   JS_CFUNC_DEF ("busyTimeout", 1, gumjs_database_busy_timeout),
   JS_CFUNC_DEF ("exec", 1, gumjs_database_exec),
   JS_CFUNC_DEF ("prepare", 1, gumjs_database_prepare),
@@ -133,6 +134,7 @@ static const JSCFunctionListEntry gumjs_statement_entries[] =
   JS_CFUNC_DEF ("step", 0, gumjs_statement_step),
   JS_CFUNC_DEF ("reset", 0, gumjs_statement_reset),
   JS_CFUNC_DEF ("close", 0, gumjs_statement_close),
+  JS_ALIAS_DEF ("[Symbol.dispose]", "close"),
 };
 
 void

@@ -56,6 +56,7 @@ static const JSCFunctionListEntry gumjs_signal_watcher_entries[] =
 {
   JS_CGETSET_DEF ("isCancelled", gumjs_signal_watcher_get_is_cancelled, NULL),
   JS_CFUNC_DEF ("cancel", 0, gumjs_signal_watcher_cancel),
+  JS_ALIAS_DEF ("[Symbol.dispose]", "cancel"),
 };
 
 static gint
