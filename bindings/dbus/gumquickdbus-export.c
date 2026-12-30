@@ -652,10 +652,11 @@ on_dbus_method_call (GDBusConnection * conn,
     goto out;
   }
 
-  if (JS_IsObject (ret))
+  if (JS_IsObject (ret) && JS_GetClassID (ret) != core->variant_class)
   {
     GumQuickDBusAsyncInv * ai = g_new0 (GumQuickDBusAsyncInv, 1);
     GumQuickAwaitResult await_res;
+    gboolean was_done;
 
     ai->module = parent;
     ai->invocation = g_object_ref (inv);
@@ -667,10 +668,19 @@ on_dbus_method_call (GDBusConnection * conn,
     if (await_res == GUM_QUICK_AWAIT_ATTACHED)
       goto out;
 
+    /* get then() or .then() may have flushed/unexported this invocation synchronously. */
+    was_done = ai->done;
     if (parent->pending_invocations != NULL)
       g_hash_table_remove (parent->pending_invocations, ai);
     g_clear_object (&ai->invocation);
     g_free (ai);
+
+    if (was_done)
+    {
+      if (await_res == GUM_QUICK_AWAIT_ERROR)
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      goto out;
+    }
 
     if (await_res == GUM_QUICK_AWAIT_ERROR)
     {

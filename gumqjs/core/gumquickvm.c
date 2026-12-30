@@ -1113,8 +1113,7 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
     return;
   }
   JS_SetRuntimeOpaque (rt, core);
-  if (g_strcmp0 (g_getenv ("GUM_QUICK_DEBUG_LEAKS"), "1") == 0)
-    JS_SetDumpFlags (rt, JS_ABORT_ON_LEAKS);
+  _gum_quick_runtime_apply_debug_flags (rt);
   core->memory_limit = (opts != NULL) ? opts->memory_limit_bytes : 0;
   core->base_gc_threshold = (opts != NULL && opts->gc_threshold_bytes > 0)
       ? opts->gc_threshold_bytes

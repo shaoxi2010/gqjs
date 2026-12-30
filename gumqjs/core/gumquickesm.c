@@ -77,6 +77,8 @@ gum_quick_ensure_runtime_cache (void)
     JSRuntime * rt = JS_NewRuntime ();
     JSContext * ctx = (rt != NULL) ? _gum_quick_context_new (rt) : NULL;
 
+    _gum_quick_runtime_apply_debug_flags (rt);
+
     g_array_set_clear_func (cache, gum_runtime_bytecode_clear);
 
     if (rt != NULL)
@@ -640,6 +642,7 @@ gum_es_compile_bytecode (const gchar * name,
   GBytes * bytes = NULL;
 
   rt = JS_NewRuntime ();
+  _gum_quick_runtime_apply_debug_flags (rt);
   ctx = _gum_quick_context_new (rt);
 
   /* Strip any build-host directory prefix to a portable basename so AOT .qjs

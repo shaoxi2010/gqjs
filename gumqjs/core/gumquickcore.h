@@ -136,6 +136,13 @@ struct _GumQuickScope
   GQueue scheduled_sources;
 };
 
+static inline void
+_gum_quick_runtime_apply_debug_flags (JSRuntime * rt)
+{
+  if (rt != NULL && g_strcmp0 (g_getenv ("GUM_QUICK_DEBUG_LEAKS"), "1") == 0)
+    JS_SetDumpFlags (rt, JS_ABORT_ON_LEAKS);
+}
+
 G_GNUC_INTERNAL JSContext * _gum_quick_context_new (JSRuntime * rt);
 
 G_GNUC_INTERNAL void _gum_quick_core_init (GumQuickCore * self,

@@ -1053,6 +1053,12 @@ gum_quick_async_call_on_settled (JSContext * ctx,
     if (!is_reject)
     {
       GVariant * res = gum_quick_js_to_variant (ctx, value, &err);
+      if (res == NULL && err == NULL && JS_HasException (ctx))
+      {
+        JSValue exc = JS_GetException (ctx);
+        _gum_quick_set_error_from_exception (ctx, exc, &err);
+        JS_FreeValue (ctx, exc);
+      }
       gum_quick_deliver_async_call (box, res, err);
     }
     else

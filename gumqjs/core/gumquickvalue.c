@@ -1530,7 +1530,8 @@ gum_external_ab_realloc (JSRuntime * rt,
         return NULL;
     }
 
-    if (meta->real_free == _gum_quick_array_buffer_free)
+    if (meta->real_free == _gum_quick_array_buffer_free &&
+        (meta->real_opaque == NULL || meta->real_opaque == ptr))
     {
       new_ptr = g_try_realloc (ptr, size);
       if (new_ptr == NULL)
@@ -1549,6 +1550,8 @@ gum_external_ab_realloc (JSRuntime * rt,
       meta->real_free = _gum_quick_array_buffer_free;
       meta->real_opaque = new_ptr;
     }
+    if (size > meta->size)
+      memset ((guint8 *) new_ptr + meta->size, 0, size - meta->size);
 
     if (meta->accounted && core != NULL)
     {
@@ -1690,12 +1693,14 @@ _gum_quick_array_buffer_new_external (JSContext * ctx,
   }
 
   /* Only tag mmap-backed ABs so normal external ABs keep the native Shape. */
-  if (!allow_transfer && core != NULL && core->mmap_ab_atom != JS_ATOM_NULL)
+  if (!allow_transfer)
   {
-    if (JS_DefinePropertyValue (ctx, ab, core->mmap_ab_atom, JS_TRUE, 0) < 0)
+    if (core == NULL || core->mmap_ab_atom == JS_ATOM_NULL ||
+        JS_DefinePropertyValue (ctx, ab, core->mmap_ab_atom, JS_TRUE, 0) < 0)
     {
+      gboolean has_exc = JS_HasException (ctx);
       JS_FreeValue (ctx, ab);
-      return JS_EXCEPTION;
+      return has_exc ? JS_EXCEPTION : JS_ThrowOutOfMemory (ctx);
     }
   }
 

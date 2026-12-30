@@ -763,9 +763,13 @@
         <method name="toString"><arg type="s" direction="out"/></method>
         <method name="WhoCalled"><arg type="s" direction="out"/></method>
         <method name="ThrowPlain"><arg type="s" direction="out"/></method>
+        <method name="BadThenThrow"><arg type="s" direction="out"/></method>
+        <method name="BadThenUnexportThrow"><arg type="s" direction="out"/></method>
+        <method name="BadThenUnexportPlain"><arg type="s" direction="out"/></method>
         <property name="AnyProp" type="v" access="readwrite"/>
       </interface></node>`;
       let anyPropVal = new Variant('i', 7);
+      let tmpUnexpId = 0;
       const secId = conn.exportObject('/com/gqjs/Sec', secXml, {
         'com.gqjs.Sec': {
           methods: {
@@ -775,6 +779,15 @@
             },
             ThrowPlain() {
               throw { dbusName: 'org.gumqjs.Error.PlainObj', message: 'plain obj reason' };
+            },
+            BadThenThrow() {
+              return { get then() { throw new Error('then getter boom'); } };
+            },
+            BadThenUnexportThrow() {
+              return { get then() { conn.unexportObject(tmpUnexpId); throw new Error('after unexport'); } };
+            },
+            BadThenUnexportPlain() {
+              return { get then() { conn.unexportObject(tmpUnexpId); return undefined; } };
             },
           },
           properties: {
@@ -798,6 +811,10 @@
         T.eq(plainErr.dbusName, 'org.gumqjs.Error.PlainObj');
         T.eq(plainErr.message, 'plain obj reason');
 
+        /* Custom thenable getter throwing must fail cleanly without UAF */
+        const thenErr = await T.rejects(() => conn.call(regBus, '/com/gqjs/Sec', 'com.gqjs.Sec', 'BadThenThrow'));
+        T.ok(String(thenErr.message).includes('then getter boom'));
+
         /* DBusProxy.set with 'v' property uses nested v-in-v boxing cleanly */
         const { DBusProxy } = await import('gumqjs/dbus.js');
         const secProxy = new DBusProxy(conn, regBus, '/com/gqjs/Sec', 'com.gqjs.Sec');
@@ -808,6 +825,24 @@
         } finally {
           secProxy.dispose();
         }
+
+        /* Unexport inside get then() must not crash, double-reply, or leak */
+        tmpUnexpId = secId;
+        const unexpErr1 = await T.rejects(() => conn.call(regBus, '/com/gqjs/Sec', 'com.gqjs.Sec', 'BadThenUnexportThrow'));
+        T.eq(unexpErr1.dbusName, 'org.gumqjs.Error.Failed');
+        T.ok(String(unexpErr1.message).includes('after unexport'));
+
+        const secId2 = conn.exportObject('/com/gqjs/Sec', secXml, {
+          'com.gqjs.Sec': {
+            methods: {
+              BadThenUnexportPlain() {
+                return { get then() { conn.unexportObject(secId2); return undefined; } };
+              },
+            },
+          },
+        });
+        const unexpErr2 = await T.rejects(() => conn.call(regBus, '/com/gqjs/Sec', 'com.gqjs.Sec', 'BadThenUnexportPlain'));
+        T.eq(unexpErr2.dbusName, 'org.gumqjs.Error.Marshal');
       } finally {
         conn.unexportObject(secId);
       }

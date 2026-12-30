@@ -19,10 +19,6 @@ static JSValue gum_quick_vm_host_ctor_call (JSContext * ctx,
     JSValueConst func_obj, JSValueConst this_val, int argc,
     JSValueConst * argv, int flags);
 
-static JSValue gum_quick_vm_host_ctor_call (JSContext * ctx,
-    JSValueConst func_obj, JSValueConst this_val, int argc,
-    JSValueConst * argv, int flags);
-
 static const JSClassDef gum_quick_host_ctor_def =
 {
   .class_name = "GumQuickHostCtor",
