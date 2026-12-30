@@ -469,7 +469,34 @@ def main():
             r = subprocess.run([GQJS, "run", out_qjs], cwd="/tmp", capture_output=True, text=True, timeout=10)
             assert r.returncode == 0 and r.stdout.strip() == "SOABI_BC true 42", (r.stdout, r.stderr)
 
-    print("PASS [test_cli] 26/26 CLI end-to-end tests")
+    # 27. --disallow-code-generation-from-strings blocks eval()/Function() with EvalError
+    r = run_gqjs(
+        "eval",
+        "--disallow-code-generation-from-strings",
+        "const AsyncFn = (async () => {}).constructor;"
+        "const GenFn = (function* () {}).constructor;"
+        "const AsyncGenFn = (async function* () {}).constructor;"
+        "const cases = ["
+        "  () => eval('1+1'),"
+        "  () => (0, eval)('1+1'),"
+        "  () => new Function('return 1'),"
+        "  () => new AsyncFn('return 1'),"
+        "  () => new GenFn('yield 1'),"
+        "  () => new AsyncGenFn('yield 1'),"
+        "];"
+        "for (const fn of cases) {"
+        "  let caught = null;"
+        "  try { fn(); } catch (e) { caught = e; }"
+        "  if (!(caught instanceof EvalError)) throw new Error('expected EvalError, got ' + caught);"
+        "}"
+        "if (eval(42) !== 42) throw new Error('non-string eval failed');"
+        "console.log('NO_EVAL_OK');",
+    )
+    assert r.returncode == 0 and r.stdout.strip() == "NO_EVAL_OK", (r.returncode, r.stdout, r.stderr)
+    r = run_gqjs("compile", "--disallow-code-generation-from-strings", "a.js", "-o", "/tmp/unused.qjs")
+    assert r.returncode == 2, (r.returncode, r.stderr)
+
+    print("PASS [test_cli] 27/27 CLI end-to-end tests")
 
 
 if __name__ == "__main__":

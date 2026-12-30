@@ -115,8 +115,8 @@ static void on_error(const GumQuickErrorInfo *info, gpointer ud) {
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
-            "  gqjs [run] <script.js|script.qjs> [args...]\n"
-            "  gqjs eval \"<code>\" [--] [args...]\n"
+            "  gqjs [run] [--disallow-code-generation-from-strings] <script.js|script.qjs> [args...]\n"
+            "  gqjs eval [--disallow-code-generation-from-strings] \"<code>\" [--] [args...]\n"
             "  gqjs compile <input.js> -o <output.qjs>\n"
             "  gqjs --version | --soabi | --ext-suffix | --help\n");
 }
@@ -132,6 +132,7 @@ int main(int argc, char **argv) {
     const char *out_path = NULL;
     gboolean is_eval = FALSE;
     gboolean is_compile = FALSE;
+    gboolean disallow_code_gen = FALSE;
     gboolean end_of_opts = FALSE;
     int script_argc = 0;
     const char * const *script_argv = NULL;
@@ -159,6 +160,9 @@ int main(int argc, char **argv) {
                    g_strcmp0(argv[i], "--ext-suffix") == 0) {
             fprintf(stdout, "%s\n", gum_quick_get_ext_suffix());
             return 0;
+        } else if (!end_of_opts && target == NULL &&
+                   g_strcmp0(argv[i], "--disallow-code-generation-from-strings") == 0) {
+            disallow_code_gen = TRUE;
         } else if (!end_of_opts && target == NULL &&
                    g_strcmp0(argv[i], "--") == 0) {
             end_of_opts = TRUE;
@@ -199,6 +203,10 @@ int main(int argc, char **argv) {
     }
 
     if (is_compile) {
+        if (disallow_code_gen) {
+            fprintf(stderr, "gqjs compile: option '--disallow-code-generation-from-strings' is not supported\n");
+            return 2;
+        }
         GError *err = NULL;
         char *src = NULL;
         int rc = 0;
@@ -228,7 +236,11 @@ int main(int argc, char **argv) {
     }
 
     GError *err = NULL;
-    GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
+    GumQuickVmOptions vm_opts = {
+        .disallow_code_generation = disallow_code_gen,
+    };
+    GumQuickVm *vm = gum_quick_vm_new_with_options(NULL,
+        disallow_code_gen ? &vm_opts : NULL, &err);
     int rc = 0;
 
     if (vm == NULL) {

@@ -171,9 +171,10 @@ typedef void (* GumQuickAsyncCallReady) (GVariant * result, const GError * error
  */
 typedef struct
 {
-  gsize memory_limit_bytes;   /* 0 = unlimited; includes accounted external ArrayBuffers */
-  gsize max_stack_size_bytes; /* 0 = QuickJS default (256 KiB) */
-  gsize gc_threshold_bytes;   /* 0 = QuickJS default */
+  gsize memory_limit_bytes;          /* 0 = unlimited; includes accounted external ArrayBuffers */
+  gsize max_stack_size_bytes;        /* 0 = QuickJS default (256 KiB) */
+  gsize gc_threshold_bytes;          /* 0 = QuickJS default */
+  gboolean disallow_code_generation; /* Block eval()/Function() strings (Node.js semantics) */
 } GumQuickVmOptions;
 
 GUM_API GumQuickVm * gum_quick_vm_new (GMainContext * context, GError ** error);

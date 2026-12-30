@@ -1089,6 +1089,18 @@ typedef struct
   GError * error;
 } GumInitContextOp;
 
+static int
+gum_quick_vm_ensure_can_compile (JSContext * ctx,
+                                 const JSCompileInfo * info,
+                                 void * opaque)
+{
+  (void) ctx;
+  (void) info;
+  (void) opaque;
+  /* Returning -1 lets QuickJS throw tamper-proof EvalError("code generation from strings disallowed"). */
+  return -1;
+}
+
 static void
 gum_quick_vm_do_init_context (GumQuickVm * self,
                             gpointer data)
@@ -1130,6 +1142,13 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
       JS_SetMaxStackSize (rt, opts->max_stack_size_bytes);
     if (opts->gc_threshold_bytes > 0)
       JS_SetGCThreshold (rt, opts->gc_threshold_bytes);
+    if (opts->disallow_code_generation)
+    {
+      const JSDynamicCodeHooks hooks = {
+        .ensure_can_compile = gum_quick_vm_ensure_can_compile,
+      };
+      JS_SetDynamicCodeHooks (rt, &hooks, NULL);
+    }
   }
 
   ctx = _gum_quick_context_new (rt);

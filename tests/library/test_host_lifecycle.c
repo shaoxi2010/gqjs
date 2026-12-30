@@ -3250,6 +3250,32 @@ test_vm_options_ab_accounting_and_runtime_cache(void)
         g_assert_true(gum_quick_vm_has_pending_activity(vm));
         gum_quick_vm_close(vm);
     }
+
+    /* 5. disallow_code_generation blocks eval()/Function() strings while C eval keeps working */
+    {
+        GumQuickVmOptions opts = { .disallow_code_generation = TRUE };
+        GMainContext *ctx = g_main_context_new();
+        GumQuickVm *vm = gum_quick_vm_new_with_options(ctx, &opts, &err);
+        g_main_context_unref(ctx);
+        g_assert_no_error(err);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "let ok = eval(42) === 42;\n"
+            "for (const fn of [() => eval('1'), () => (0, eval)('1'), () => new Function('return 1')]) {\n"
+            "  try { fn(); ok = false; } catch (e) { if (!(e instanceof EvalError)) ok = false; }\n"
+            "}\n"
+            "if (!ok) throw new Error('disallow_code_generation check failed');\n",
+            "no_eval.js", &err));
+        g_assert_no_error(err);
+
+        GVariant *v = gum_quick_vm_eval(vm, "20 + 22", "c_eval.js", &err);
+        g_assert_no_error(err);
+        g_assert_nonnull(v);
+        g_assert_cmpint(g_variant_get_int32(v), ==, 42);
+        g_variant_unref(v);
+
+        gum_quick_vm_close(vm);
+    }
 }
 
 typedef struct {
