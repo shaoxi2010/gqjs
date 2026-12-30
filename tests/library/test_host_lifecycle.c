@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef G_OS_UNIX
+# include <sys/stat.h>
+#endif
 #ifdef __linux__
 # include <sys/syscall.h>
 #endif
@@ -3249,6 +3252,929 @@ test_vm_options_ab_accounting_and_runtime_cache(void)
     }
 }
 
+typedef struct {
+    int count;
+    int last_code;
+    int destroys;
+    gboolean was_executing_in_cb;
+    gboolean saw_exited_flag;
+    gint seen_exit_code;
+} ExitHandlerTestState;
+
+static void on_exit_handler_test(GumQuickVm *vm, gint code, gpointer ud) {
+    ExitHandlerTestState *st = ud;
+    gboolean exited = FALSE;
+    st->count++;
+    st->last_code = code;
+    st->was_executing_in_cb = gum_quick_vm_is_executing(vm, NULL, NULL);
+    st->seen_exit_code = gum_quick_vm_get_exit_code(vm, &exited);
+    st->saw_exited_flag = exited;
+}
+
+static void on_exit_handler_destroy(gpointer ud) {
+    ((ExitHandlerTestState *)ud)->destroys++;
+}
+
+typedef struct {
+    GumQuickVm *vm;
+    gint ready;
+    gint release_c;
+    gboolean saw_executing;
+    gboolean wrong_seq_rejected;
+    gboolean right_seq_armed;
+    gboolean second_arm_rejected;
+    gint64 enter_us;
+    guint64 seq;
+} ExecProbeCtx;
+
+static JSValue host_signal_ready_and_wait(GumQuickCall *call, gpointer ud) {
+    ExecProbeCtx *ctx = ud;
+    (void)call;
+    g_atomic_int_set(&ctx->ready, 1);
+    for (int i = 0; i < 1000 && !g_atomic_int_get(&ctx->release_c); i++)
+        g_usleep(1000);
+    return JS_UNDEFINED;
+}
+
+static gpointer exec_probe_watchdog_thread(gpointer ud) {
+    ExecProbeCtx *ctx = ud;
+    for (int i = 0; i < 1000; i++) {
+        if (g_atomic_int_get(&ctx->ready)) {
+            gint64 ts = 0;
+            guint64 seq = 0;
+            if (gum_quick_vm_is_executing(ctx->vm, &ts, &seq) && ts > 0 && seq > 0) {
+                ctx->saw_executing = TRUE;
+                ctx->enter_us = ts;
+                ctx->seq = seq;
+                ctx->wrong_seq_rejected = !gum_quick_vm_interrupt_if_seq(
+                    ctx->vm, seq + 999);
+                /* Deterministic double-arm check while JS is paused in host C func */
+                ctx->right_seq_armed = gum_quick_vm_interrupt_if_seq(
+                    ctx->vm, seq);
+                ctx->second_arm_rejected = !gum_quick_vm_interrupt_if_seq(
+                    ctx->vm, seq);
+                g_atomic_int_set(&ctx->release_c, 1);
+                return NULL;
+            }
+        }
+        g_usleep(5000);
+    }
+    g_atomic_int_set(&ctx->release_c, 1);
+    return NULL;
+}
+
+typedef struct {
+    GumQuickVm *vm;
+    gint tick;
+    gboolean soft_armed;
+    gboolean escalated_terminate;
+    guint64 seq1;
+    guint64 seq2;
+} TwoStageWatchdogCtx;
+
+static JSValue host_signal_two_stage_ready(GumQuickCall *call, gpointer ud) {
+    TwoStageWatchdogCtx *ctx = ud;
+    (void)call;
+    g_atomic_int_inc(&ctx->tick);
+    return JS_UNDEFINED;
+}
+
+static gpointer two_stage_watchdog_thread(gpointer ud) {
+    TwoStageWatchdogCtx *ctx = ud;
+    /* Stage 1: soft-interrupt the first runaway interval slice by exact seq */
+    for (int i = 0; i < 1000 && !ctx->soft_armed; i++) {
+        if (g_atomic_int_get(&ctx->tick) >= 1) {
+            gint64 ts = 0;
+            guint64 seq = 0;
+            if (gum_quick_vm_is_executing(ctx->vm, &ts, &seq) && ts > 0 && seq > 0) {
+                ctx->seq1 = seq;
+                ctx->soft_armed = gum_quick_vm_interrupt_if_seq(ctx->vm, seq);
+            }
+        }
+        if (!ctx->soft_armed)
+            g_usleep(2000);
+    }
+    /* Stage 2: when the next interval slice hangs again (seq2 > seq1), escalate to terminate() */
+    for (int i = 0; i < 1000 && !ctx->escalated_terminate; i++) {
+        if (g_atomic_int_get(&ctx->tick) >= 2) {
+            guint64 seq = 0;
+            if (gum_quick_vm_is_executing(ctx->vm, NULL, &seq) && seq > ctx->seq1) {
+                ctx->seq2 = seq;
+                gum_quick_vm_terminate(ctx->vm);
+                ctx->escalated_terminate = TRUE;
+                return NULL;
+            }
+        }
+        g_usleep(2000);
+    }
+    return NULL;
+}
+
+typedef struct {
+    gint dispose_calls;
+    gint saw_executing_in_dispose;
+    gint check_flushing_subproc;
+    gchar *flush_subproc_err;
+} DisposeCheckState;
+
+static gboolean on_dispose_check_init(GumQuickVm *vm, JSContext *ctx,
+                                      JSValue global_obj, gpointer ud,
+                                      GError **error) {
+    (void)vm;
+    (void)ctx;
+    (void)global_obj;
+    (void)ud;
+    (void)error;
+    return TRUE;
+}
+
+static void on_dispose_check_dispose(GumQuickVm *vm, JSContext *ctx,
+                                     gpointer ud) {
+    DisposeCheckState *st = ud;
+    gint64 ts = 777;
+    guint64 seq = 888;
+    g_atomic_int_inc(&st->dispose_calls);
+    if (gum_quick_vm_is_executing(vm, &ts, &seq) || ts != 0 || seq != 0)
+        g_atomic_int_set(&st->saw_executing_in_dispose, 1);
+
+    if (st->check_flushing_subproc && ctx != NULL) {
+        const char *js =
+            "(() => { try { Subprocess.spawn(['/bin/true']); return 'spawned'; } "
+            "catch (e) { return e.message || String(e); } })()";
+        JSValue r = JS_Eval(ctx, js, strlen(js), "dispose_subproc.js",
+            JS_EVAL_TYPE_GLOBAL);
+        if (!JS_IsException(r)) {
+            const char *s = JS_ToCString(ctx, r);
+            if (s != NULL) {
+                g_free(st->flush_subproc_err);
+                st->flush_subproc_err = g_strdup(s);
+                JS_FreeCString(ctx, s);
+            }
+            JS_FreeValue(ctx, r);
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
+}
+
+typedef struct {
+    GumQuickVm *vm;
+    gint started;
+    gint stop;
+    gint log_hits;
+    gint log_destroys;
+    gint swaps_installed;
+    gboolean saw_bad_snapshot;
+    guint samples;
+    guint64 max_seq;
+} RapidExecPollCtx;
+
+static void on_concurrent_swap_log(GumQuickLogLevel level, const gchar *text,
+                                   gpointer ud) {
+    RapidExecPollCtx *ctx = ud;
+    (void)level;
+    (void)text;
+    g_atomic_int_inc(&ctx->log_hits);
+}
+
+static void on_concurrent_swap_log_destroy(gpointer ud) {
+    RapidExecPollCtx *ctx = ud;
+    g_atomic_int_inc(&ctx->log_destroys);
+}
+
+static gpointer rapid_exec_poll_thread(gpointer ud) {
+    RapidExecPollCtx *ctx = ud;
+    guint64 last_seq = 0;
+    guint iter = 0;
+    g_atomic_int_set(&ctx->started, 1);
+    while (!g_atomic_int_get(&ctx->stop)) {
+        gint64 ts = 0;
+        guint64 seq = 0;
+        if (gum_quick_vm_is_executing(ctx->vm, &ts, &seq)) {
+            gint64 now = g_get_monotonic_time();
+            ctx->samples++;
+            if (ts <= 0 || seq == 0 || seq < last_seq || ts > now + 1000000 ||
+                (now - ts) > 5 * G_USEC_PER_SEC) {
+                ctx->saw_bad_snapshot = TRUE;
+            }
+            last_seq = seq;
+        }
+        if ((++iter % 32) == 0) {
+            g_atomic_int_inc(&ctx->swaps_installed);
+            gum_quick_vm_set_log_handler(ctx->vm, on_concurrent_swap_log, ctx,
+                on_concurrent_swap_log_destroy);
+        }
+    }
+    ctx->max_seq = last_seq;
+    return NULL;
+}
+
+typedef struct {
+    ExitHandlerTestState *exit_state;
+    gboolean fired_prematurely_in_outer_scope;
+    gboolean inner_call_ok;
+} NestedExitHostCtx;
+
+static JSValue host_invoke_inner_exit(GumQuickCall *call, gpointer ud) {
+    NestedExitHostCtx *ctx = ud;
+    GError *inner_err = NULL;
+    GVariant *res = gum_quick_vm_call(call->vm, "__innerExit", NULL, &inner_err);
+    g_clear_pointer(&res, g_variant_unref);
+    ctx->inner_call_ok = (inner_err == NULL);
+    g_clear_error(&inner_err);
+    /* Still inside outer scope_depth == 1: exit_handler must NOT have fired yet */
+    if (ctx->exit_state->count != 0)
+        ctx->fired_prematurely_in_outer_scope = TRUE;
+    return JS_UNDEFINED;
+}
+
+typedef struct {
+    gint work_started;
+    gint work_finished;
+    gint reentrant_calls;
+    gboolean also_terminate;
+} AsyncReentrantCloseCtx;
+
+static gboolean slow_drain_work_fn(gpointer handle, gpointer task_data,
+                                   GCancellable *cancellable, GError **error) {
+    AsyncReentrantCloseCtx *ctx = task_data;
+    (void)handle;
+    (void)cancellable;
+    (void)error;
+    g_atomic_int_set(&ctx->work_started, 1);
+    g_usleep(35000);
+    g_atomic_int_set(&ctx->work_finished, 1);
+    return TRUE;
+}
+
+static JSValue slow_drain_finish_fn(JSContext *js_ctx, gpointer handle,
+                                    gpointer task_data, GError **error) {
+    (void)js_ctx;
+    (void)handle;
+    (void)task_data;
+    (void)error;
+    return JS_TRUE;
+}
+
+static JSValue host_start_slow_work(GumQuickCall *call, gpointer ud) {
+    return gum_quick_call_run_in_thread(call, NULL, JS_UNDEFINED, ud, NULL,
+        slow_drain_work_fn, slow_drain_finish_fn);
+}
+
+static JSValue host_reentrant_close_vm(GumQuickCall *call, gpointer ud) {
+    AsyncReentrantCloseCtx *ctx = ud;
+    g_atomic_int_inc(&ctx->reentrant_calls);
+    if (ctx->also_terminate)
+        gum_quick_vm_terminate(call->vm);
+    gum_quick_vm_close(call->vm);
+    return JS_UNDEFINED;
+}
+
+static void silent_expected_warning_handler(const gchar *domain,
+                                            GLogLevelFlags level,
+                                            const gchar *message,
+                                            gpointer ud) {
+    gint *hits = ud;
+    (void)domain;
+    (void)level;
+    if (message != NULL && strstr(message, "re-entrantly") != NULL)
+        (*hits)++;
+}
+
+typedef struct {
+    int calls;
+    int denied;
+    int destroys;
+    int child_setup_attached;
+} SubprocessHookTestState;
+
+#ifdef G_OS_UNIX
+static void test_subprocess_child_setup_umask(gpointer ud) {
+    mode_t mask = (mode_t)GPOINTER_TO_UINT(ud);
+    umask(mask);
+}
+#endif
+
+static gboolean on_test_subprocess_hook(GumQuickVm *vm,
+                                        GSubprocessLauncher *launcher,
+                                        const gchar * const *argv,
+                                        gpointer ud,
+                                        GError **error) {
+    SubprocessHookTestState *st = ud;
+    (void)vm;
+    st->calls++;
+    if (argv != NULL && argv[0] != NULL) {
+        if (strcmp(argv[0], "__denied_cmd__") == 0) {
+            st->denied++;
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                "blocked by host hook");
+            return FALSE;
+        }
+        if (strcmp(argv[0], "__denied_default__") == 0) {
+            st->denied++;
+            /* Deliberately leave *error NULL to test default EACCES fallback */
+            return FALSE;
+        }
+    }
+    g_subprocess_launcher_setenv(launcher, "GQJS_HOOK_TAG", "from-host", TRUE);
+    g_subprocess_launcher_unsetenv(launcher, "GQJS_DANGEROUS");
+#ifdef G_OS_UNIX
+    g_subprocess_launcher_set_child_setup(launcher,
+        test_subprocess_child_setup_umask, GUINT_TO_POINTER(0077), NULL);
+    st->child_setup_attached++;
+#endif
+    return TRUE;
+}
+
+static void on_test_subprocess_hook_destroy(gpointer ud) {
+    ((SubprocessHookTestState *)ud)->destroys++;
+}
+
+static void test_micro_container_host_primitives(void) {
+    GError *err = NULL;
+
+    /* 1. Module dir alias: lazy load, longest-prefix, dedup, symlink & .so confinement */
+    {
+        gchar *tmpdir = g_dir_make_tmp("gqjs-alias-XXXXXX", &err);
+        g_assert_no_error(err);
+        gchar *v2dir = g_dir_make_tmp("gqjs-alias-v2-XXXXXX", &err);
+        g_assert_no_error(err);
+        gchar *outsidedir = g_dir_make_tmp("gqjs-alias-out-XXXXXX", &err);
+        g_assert_no_error(err);
+        gchar *nativedir = g_dir_make_tmp("gqjs-alias-native-XXXXXX", &err);
+        g_assert_no_error(err);
+
+        gchar *shared_js = g_build_filename(tmpdir, "shared.js", NULL);
+        gchar *used_js = g_build_filename(tmpdir, "used.js", NULL);
+        gchar *unused_js = g_build_filename(tmpdir, "unused.js", NULL);
+        gchar *marker = g_build_filename(tmpdir, "unused.loaded", NULL);
+        gchar *pkg_dir = g_build_filename(tmpdir, "pkg", NULL);
+        gchar *pkg_index = g_build_filename(pkg_dir, "index.js", NULL);
+        gchar *v1_shadow_dir = g_build_filename(tmpdir, "v2", NULL);
+        gchar *v1_shadow_mod = g_build_filename(v1_shadow_dir, "mod.js", NULL);
+        gchar *v2_mod = g_build_filename(v2dir, "mod.js", NULL);
+        gchar *outside_js = g_build_filename(outsidedir, "secret.js", NULL);
+        gchar *fake_so = g_build_filename(tmpdir, "fake.so", NULL);
+        gchar *native_app_dir = g_build_filename(nativedir, "app", NULL);
+        gchar *native_conflict_so = g_build_filename(native_app_dir, "conflict.so", NULL);
+#ifdef G_OS_UNIX
+        gchar *alias_link_dir = g_build_filename(outsidedir, "app_link", NULL);
+        gchar *escape_link = g_build_filename(tmpdir, "escape.js", NULL);
+        gchar *so_link = g_build_filename(tmpdir, "sneaky.js", NULL);
+#endif
+
+        g_assert_cmpint(g_mkdir_with_parents(pkg_dir, 0700), ==, 0);
+        g_assert_cmpint(g_mkdir_with_parents(v1_shadow_dir, 0700), ==, 0);
+        g_assert_cmpint(g_mkdir_with_parents(native_app_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(shared_js,
+            "export const counter = { n: 0 };\n", -1, &err));
+        g_assert_true(g_file_set_contents(used_js,
+            "import { counter } from './shared.js';\n"
+            "counter.n += 1;\n"
+            "export const value = 42;\n"
+            "export default function() { return value; }\n", -1, &err));
+        g_assert_true(g_file_set_contents(pkg_index,
+            "export const pkgName = 'pkg-idx';\n", -1, &err));
+        g_assert_true(g_file_set_contents(unused_js,
+            "File.writeAllText(globalThis.__markerPath, 'loaded'); export const x = 1;\n",
+            -1, &err));
+        g_assert_true(g_file_set_contents(v1_shadow_mod,
+            "export const tag = 'v1-shadow';\n", -1, &err));
+        g_assert_true(g_file_set_contents(v2_mod,
+            "export const tag = 'v2-longest';\n", -1, &err));
+        g_assert_true(g_file_set_contents(outside_js,
+            "export const secret = 999;\n", -1, &err));
+        g_assert_true(g_file_set_contents(fake_so, "not-an-elf", -1, &err));
+        g_assert_true(g_file_set_contents(native_conflict_so, "not-an-elf", -1, &err));
+#ifdef G_OS_UNIX
+        g_assert_cmpint(symlink(tmpdir, alias_link_dir), ==, 0);
+        g_assert_cmpint(symlink(outside_js, escape_link), ==, 0);
+        g_assert_cmpint(symlink(fake_so, so_link), ==, 0);
+#endif
+
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        /* Prefix validation */
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, ".", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "./foo", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "../bad", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "/abs", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "///", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "gumqjs", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "gumqjs/", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "gumqjs/ext", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "file:", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "a//b", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "a/../b", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "a\\b", tmpdir));
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "app ", tmpdir));
+
+        /* Register short prefix BEFORE longer prefix (via symlinked dir on Unix) */
+#ifdef G_OS_UNIX
+        g_assert_true(gum_quick_vm_add_module_dir_alias(vm, "app///", alias_link_dir));
+#else
+        g_assert_true(gum_quick_vm_add_module_dir_alias(vm, "app///", tmpdir));
+#endif
+        g_assert_true(gum_quick_vm_add_module_dir_alias(vm, "app/v2", v2dir));
+        g_assert_true(gum_quick_vm_add_module_dir_alias(vm, "@app/core/", tmpdir));
+        g_assert_true(gum_quick_vm_add_module_dir_alias(vm, "hot/", v1_shadow_dir));
+        g_assert_true(gum_quick_vm_set_global(vm, "__markerPath",
+            g_variant_new_string(marker), &err));
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "import fn, { value } from 'app/used';\n"
+            "import { counter } from 'app/shared.js';\n"
+            "import { pkgName } from 'app/pkg';\n"
+            "import { tag } from 'app/v2/mod.js';\n"
+            "import { value as scopedVal } from '@app/core/used.js';\n"
+            "import { tag as hotV1 } from 'hot/mod.js';\n"
+            "globalThis.__res = fn() + value;\n"
+            "globalThis.__counter = counter.n;\n"
+            "globalThis.__pkg = pkgName;\n"
+            "globalThis.__tag = tag;\n"
+            "globalThis.__scoped = scopedVal;\n"
+            "globalThis.__hotV1 = hotV1;\n",
+            "alias_ok.js", &err));
+        g_assert_no_error(err);
+
+        GVariant *res = gum_quick_vm_get_global(vm, "__res", &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(g_variant_get_int32(res), ==, 84);
+        g_variant_unref(res);
+
+        GVariant *cnt = gum_quick_vm_get_global(vm, "__counter", &err);
+        g_assert_no_error(err);
+        /* Relative './shared.js' and bare 'app/shared.js' must share singleton module */
+        g_assert_cmpint(g_variant_get_int32(cnt), ==, 1);
+        g_variant_unref(cnt);
+
+        GVariant *pkg = gum_quick_vm_get_global(vm, "__pkg", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(pkg, NULL), ==, "pkg-idx");
+        g_variant_unref(pkg);
+
+        GVariant *tag = gum_quick_vm_get_global(vm, "__tag", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(tag, NULL), ==, "v2-longest");
+        g_variant_unref(tag);
+
+        GVariant *scoped = gum_quick_vm_get_global(vm, "__scoped", &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(g_variant_get_int32(scoped), ==, 42);
+        g_variant_unref(scoped);
+
+        GVariant *hot1 = gum_quick_vm_get_global(vm, "__hotV1", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(hot1, NULL), ==, "v1-shadow");
+        g_variant_unref(hot1);
+
+        /* Same-prefix hot overwrite updates target directory cleanly */
+        g_assert_true(gum_quick_vm_add_module_dir_alias(vm, "hot", v2dir));
+        g_assert_true(gum_quick_vm_exec(vm,
+            "import { tag as hotV2 } from 'hot/mod.js';\n"
+            "globalThis.__hotV2 = hotV2;\n",
+            "alias_hot_update.js", &err));
+        g_assert_no_error(err);
+        GVariant *hot2 = gum_quick_vm_get_global(vm, "__hotV2", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(hot2, NULL), ==, "v2-longest");
+        g_variant_unref(hot2);
+
+        /* unused.js must never have been eagerly evaluated */
+        g_assert_false(g_file_test(marker, G_FILE_TEST_EXISTS));
+
+        /* Traversal, empty subpath, and missing file must fail closed */
+        g_assert_false(gum_quick_vm_exec(vm,
+            "import x from 'app/../etc/passwd';\n",
+            "alias_escape.js", &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+        g_assert_false(gum_quick_vm_exec(vm,
+            "import x from 'app/';\n",
+            "alias_empty.js", &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+        /* Real Fail-Closed proof: conflicting app/conflict.so in native_module_dirs
+         * under ALLOW_ALL must NOT be reached via fallthrough */
+        gum_quick_vm_add_native_module_dir(vm, nativedir);
+        gum_quick_vm_set_native_module_policy(vm,
+            GUM_QUICK_NATIVE_MODULES_ALLOW_ALL);
+        g_assert_false(gum_quick_vm_exec(vm,
+            "import x from 'app/conflict';\n",
+            "alias_no_fallthrough.js", &err));
+        g_assert_nonnull(err);
+        g_assert_nonnull(strstr(err->message, "could not resolve module"));
+        g_clear_error(&err);
+
+        /* Native .so files must be rejected through JS alias even under ALLOW_ALL */
+        g_assert_false(gum_quick_vm_exec(vm,
+            "import x from 'app/fake.so';\n",
+            "alias_so.js", &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+#ifdef G_OS_UNIX
+        /* Symlink escaping alias dir must be rejected */
+        g_assert_false(gum_quick_vm_exec(vm,
+            "import x from 'app/escape.js';\n",
+            "alias_symlink_escape.js", &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+
+        /* Symlink to .so inside alias dir must be rejected */
+        g_assert_false(gum_quick_vm_exec(vm,
+            "import x from 'app/sneaky.js';\n",
+            "alias_symlink_so.js", &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+#endif
+
+        /* Retain an extra ref briefly to verify closed-VM add_module_dir_alias returns FALSE */
+        g_object_ref(vm);
+        gum_quick_vm_close(vm);
+        g_assert_false(gum_quick_vm_add_module_dir_alias(vm, "after/", tmpdir));
+        g_object_unref(vm);
+
+#ifdef G_OS_UNIX
+        g_unlink(alias_link_dir);
+        g_unlink(escape_link);
+        g_unlink(so_link);
+        g_free(alias_link_dir);
+        g_free(escape_link);
+        g_free(so_link);
+#endif
+        g_unlink(shared_js);
+        g_unlink(used_js);
+        g_unlink(pkg_index);
+        g_rmdir(pkg_dir);
+        g_unlink(unused_js);
+        g_unlink(marker);
+        g_unlink(v1_shadow_mod);
+        g_rmdir(v1_shadow_dir);
+        g_unlink(v2_mod);
+        g_unlink(outside_js);
+        g_unlink(fake_so);
+        g_unlink(native_conflict_so);
+        g_rmdir(native_app_dir);
+        g_rmdir(tmpdir);
+        g_rmdir(v2dir);
+        g_rmdir(outsidedir);
+        g_rmdir(nativedir);
+        g_free(shared_js);
+        g_free(used_js);
+        g_free(pkg_dir);
+        g_free(pkg_index);
+        g_free(unused_js);
+        g_free(marker);
+        g_free(v1_shadow_dir);
+        g_free(v1_shadow_mod);
+        g_free(v2_mod);
+        g_free(outside_js);
+        g_free(fake_so);
+        g_free(native_app_dir);
+        g_free(native_conflict_so);
+        g_free(tmpdir);
+        g_free(v2dir);
+        g_free(outsidedir);
+        g_free(nativedir);
+    }
+
+    /* 2. gum_quick_vm_is_executing() + interrupt_if_seq + two-stage terminate + ABA + HandlerBox race */
+    {
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gint64 idle_ts = 123;
+        guint64 idle_seq = 456;
+        g_assert_false(gum_quick_vm_is_executing(vm, &idle_ts, &idle_seq));
+        g_assert_cmpint(idle_ts, ==, 0);
+        g_assert_cmpuint(idle_seq, ==, 0);
+        g_assert_false(gum_quick_vm_interrupt_if_seq(vm, 0));
+
+        /* 2a. Soft seq-interrupt + wrong-seq & double-arm rejection */
+        ExecProbeCtx probe = { .vm = vm };
+        gum_quick_vm_register_func(vm, "__signalReady", host_signal_ready_and_wait, 0,
+            &probe, NULL);
+        GThread *wd = g_thread_new("wd-probe", exec_probe_watchdog_thread, &probe);
+        g_assert_false(gum_quick_vm_exec(vm,
+            "__signalReady(); while (true) {}\n",
+            "spin_once.js", &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+        g_thread_join(wd);
+        g_assert_true(probe.saw_executing);
+        g_assert_true(probe.wrong_seq_rejected);
+        g_assert_true(probe.right_seq_armed);
+        g_assert_true(probe.second_arm_rejected);
+        g_assert_cmpint(probe.enter_us, >, 0);
+        g_assert_cmpuint(probe.seq, >, 0);
+        g_assert_false(gum_quick_vm_is_executing(vm, &idle_ts, &idle_seq));
+        g_assert_cmpint(idle_ts, ==, 0);
+        g_assert_cmpuint(idle_seq, ==, 0);
+
+        /* Soft seq-interrupt keeps VM healthy for subsequent evaluations */
+        GVariant *alive = gum_quick_vm_eval(vm, "21 * 2", "alive.js", &err);
+        g_assert_no_error(err);
+        g_assert_cmpint(g_variant_get_int32(alive), ==, 42);
+        g_variant_unref(alive);
+
+        /* 2b. Real ABA stress + concurrent GumHandlerBox hot-swap with startup handshake */
+        RapidExecPollCtx poll = { .vm = vm };
+        GThread *poller = g_thread_new("wd-aba", rapid_exec_poll_thread, &poll);
+        while (!g_atomic_int_get(&poll.started))
+            g_usleep(500);
+        for (int i = 0; i < 300; i++) {
+            GVariant *r = gum_quick_vm_eval(vm,
+                "(() => { let s = 0; for (let i = 0; i < 1500; i++) s += i; console.log(s); return s; })()",
+                "short.js", &err);
+            g_assert_no_error(err);
+            g_variant_unref(r);
+        }
+        g_atomic_int_set(&poll.stop, 1);
+        g_thread_join(poller);
+        gum_quick_vm_set_log_handler(vm, NULL, NULL, NULL);
+        g_assert_cmpuint(poll.samples, >, 0);
+        g_assert_cmpuint(poll.max_seq, >, 1);
+        g_assert_false(poll.saw_bad_snapshot);
+        g_assert_cmpint(g_atomic_int_get(&poll.log_destroys), ==,
+            g_atomic_int_get(&poll.swaps_installed));
+        g_assert_false(gum_quick_vm_is_executing(vm, NULL, NULL));
+
+        /* 2c. Two-stage watchdog: tick 1 soft-interrupt by seq -> tick 2 repeat hang escalates
+         * to terminate(), and dispose scope under unloading==TRUE reports is_executing()==FALSE */
+        DisposeCheckState disp = { 0 };
+        const GumQuickBindingDef disp_binding = {
+            .name = "dispose_exec_check",
+            .init = on_dispose_check_init,
+            .dispose = on_dispose_check_dispose,
+        };
+        g_assert_true(gum_quick_vm_register_binding(vm, &disp_binding, &disp, &err));
+        g_assert_no_error(err);
+
+        TwoStageWatchdogCtx two_stage = { .vm = vm };
+        gum_quick_vm_register_func(vm, "__signalReady2", host_signal_two_stage_ready,
+            0, &two_stage, NULL);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "setInterval(() => { __signalReady2(); while (true) {} }, 2);\n",
+            "spin_interval.js", &err));
+        g_assert_no_error(err);
+
+        GThread *wd2 = g_thread_new("wd-two-stage", two_stage_watchdog_thread,
+            &two_stage);
+        gum_quick_vm_run(vm, TRUE);
+        g_thread_join(wd2);
+        g_assert_true(two_stage.soft_armed);
+        g_assert_true(two_stage.escalated_terminate);
+        g_assert_cmpuint(two_stage.seq2, >, two_stage.seq1);
+
+        /* Pump posted do_start_unload while closing==FALSE so dispose runs under unloading==TRUE */
+        while (gum_quick_vm_pump(vm, FALSE)) {}
+        g_assert_cmpint(g_atomic_int_get(&disp.dispose_calls), ==, 1);
+        g_assert_cmpint(g_atomic_int_get(&disp.saw_executing_in_dispose), ==, 0);
+        g_assert_false(gum_quick_vm_is_executing(vm, NULL, NULL));
+        gum_quick_vm_close(vm);
+    }
+
+    /* 3. gum_quick_vm_set_exit_handler() post-unwind, microtask, nested scope, and deferred_close */
+    {
+        ExitHandlerTestState st = { 0 };
+        gboolean exited = FALSE;
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_exit_handler(vm, on_exit_handler_test, &st,
+            on_exit_handler_destroy);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "Process.setExitCode(9);\n"
+            "try { Process.exit(42); } finally { Process.exit(99); }\n",
+            "ex.js", &err));
+        g_assert_no_error(err);
+        g_assert_cmpint(st.count, ==, 1);
+        g_assert_cmpint(st.last_code, ==, 42);
+        g_assert_false(st.was_executing_in_cb);
+        g_assert_true(st.saw_exited_flag);
+        g_assert_cmpint(st.seen_exit_code, ==, 42);
+        g_assert_cmpint(gum_quick_vm_get_exit_code(vm, &exited), ==, 42);
+        g_assert_true(exited);
+
+        /* Verify closed-VM handler registration immediately destroys user_data */
+        ExitHandlerTestState closed_st = { 0 };
+        g_object_ref(vm);
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(st.destroys, ==, 1);
+        gum_quick_vm_set_exit_handler(vm, on_exit_handler_test, &closed_st,
+            on_exit_handler_destroy);
+        g_assert_cmpint(closed_st.destroys, ==, 1);
+        g_object_unref(vm);
+    }
+
+    /* 3b. Microtask no-arg Process.exit() inherits setExitCode() & locks against post-exit setExitCode */
+    {
+        ExitHandlerTestState st = { 0 };
+        gboolean exited = FALSE;
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_exit_handler(vm, on_exit_handler_test, &st,
+            on_exit_handler_destroy);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "Process.setExitCode(11);\n"
+            "Promise.resolve().then(() => { Process.exit(); });\n"
+            "Promise.resolve().then(() => { Process.setExitCode(88); });\n",
+            "ex_microtask.js", &err));
+        g_assert_no_error(err);
+        g_assert_cmpint(st.count, ==, 1);
+        g_assert_cmpint(st.last_code, ==, 11);
+        g_assert_false(st.was_executing_in_cb);
+        g_assert_cmpint(gum_quick_vm_get_exit_code(vm, &exited), ==, 11);
+        g_assert_true(exited);
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(st.destroys, ==, 1);
+    }
+
+    /* 3c. Nested JS scope (scope_depth >= 2): exit_handler waits for outermost unwind */
+    {
+        ExitHandlerTestState st = { 0 };
+        NestedExitHostCtx nested = { .exit_state = &st };
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_exit_handler(vm, on_exit_handler_test, &st,
+            on_exit_handler_destroy);
+        gum_quick_vm_register_func(vm, "__invokeInnerExit",
+            host_invoke_inner_exit, 0, &nested, NULL);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.__innerExit = () => { Process.exit(55); };\n"
+            "__invokeInnerExit();\n"
+            "Process.setExitCode(99);\n",
+            "ex_nested.js", &err));
+        g_assert_no_error(err);
+        g_assert_true(nested.inner_call_ok);
+        g_assert_false(nested.fired_prematurely_in_outer_scope);
+        g_assert_cmpint(st.count, ==, 1);
+        g_assert_cmpint(st.last_code, ==, 55);
+        g_assert_false(st.was_executing_in_cb);
+        g_assert_cmpint(gum_quick_vm_get_exit_code(vm, NULL), ==, 55);
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(st.destroys, ==, 1);
+    }
+
+    /* 3d. Async timer Process.exit() also invokes exit handler post-unwind once */
+    {
+        ExitHandlerTestState st = { 0 };
+        gboolean exited = FALSE;
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_exit_handler(vm, on_exit_handler_test, &st,
+            on_exit_handler_destroy);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "setTimeout(() => Process.exit(7), 5);\n"
+            "setTimeout(() => Process.exit(99), 5);\n",
+            "ex_async.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+        g_assert_cmpint(st.count, ==, 1);
+        g_assert_cmpint(st.last_code, ==, 7);
+        g_assert_false(st.was_executing_in_cb);
+        g_assert_true(st.saw_exited_flag);
+        g_assert_cmpint(st.seen_exit_code, ==, 7);
+        g_assert_cmpint(gum_quick_vm_get_exit_code(vm, &exited), ==, 7);
+        g_assert_true(exited);
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(st.destroys, ==, 1);
+    }
+
+    /* 3e. Re-entrant gum_quick_vm_close() with in-flight run_in_thread (usage_count > 0)
+     * and overlapping terminate(): verifies flush_data ref handoff & zero deadlock/leak */
+    for (int mode = 0; mode < 2; mode++) {
+        AsyncReentrantCloseCtx rc = { .also_terminate = (mode == 1) };
+        gint warn_hits = 0;
+        GWeakRef weak;
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        g_weak_ref_init(&weak, vm);
+        gum_quick_vm_register_func(vm, "__startSlowWork",
+            host_start_slow_work, 0, &rc, NULL);
+        gum_quick_vm_register_func(vm, "__reentrantClose",
+            host_reentrant_close_vm, 0, &rc, NULL);
+        g_assert_true(gum_quick_vm_exec(vm,
+            "__startSlowWork();\n"
+            "setTimeout(() => __reentrantClose(), 5);\n",
+            "reentrant_close_inflight.js", &err));
+        g_assert_no_error(err);
+
+        guint hid = g_log_set_handler(NULL, G_LOG_LEVEL_WARNING,
+            silent_expected_warning_handler, &warn_hits);
+        gum_quick_vm_run(vm, TRUE);
+        g_log_remove_handler(NULL, hid);
+
+        g_assert_cmpint(g_atomic_int_get(&rc.reentrant_calls), ==, 1);
+        g_assert_cmpint(g_atomic_int_get(&rc.work_started), ==, 1);
+        g_assert_cmpint(g_atomic_int_get(&rc.work_finished), ==, 1);
+        g_assert_cmpint(warn_hits, ==, 1);
+        g_assert_null(g_weak_ref_get(&weak));
+        g_weak_ref_clear(&weak);
+    }
+
+    /* 4. gum_quick_vm_set_subprocess_hook(): exec/spawn, no-opts, default deny, input fail, flushing gate */
+#ifdef G_OS_UNIX
+    {
+        SubprocessHookTestState st = { 0 };
+        DisposeCheckState flush_disp = { .check_flushing_subproc = 1 };
+        const GumQuickBindingDef flush_binding = {
+            .name = "flush_subproc_check",
+            .init = on_dispose_check_init,
+            .dispose = on_dispose_check_dispose,
+        };
+        GumQuickVm *vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        g_assert_true(gum_quick_vm_register_binding(vm, &flush_binding,
+            &flush_disp, &err));
+        g_assert_no_error(err);
+        gum_quick_vm_set_subprocess_hook(vm, on_test_subprocess_hook, &st,
+            on_test_subprocess_hook_destroy);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "const r = await Subprocess.exec(\n"
+            "  ['/bin/sh', '-c', 'printf \"%s|%s|%s\" \"$GQJS_HOOK_TAG\" \"${GQJS_DANGEROUS:-unset}\" \"$(umask)\"'],\n"
+            "  { env: { GQJS_HOOK_TAG: 'from-js', GQJS_DANGEROUS: 'bad' } }\n"
+            ");\n"
+            "globalThis.__hookOut = r.stdout;\n"
+            "const rNoOpts = await Subprocess.exec(\n"
+            "  ['/bin/sh', '-c', 'printf \"%s\" \"$GQJS_HOOK_TAG\"']\n"
+            ");\n"
+            "globalThis.__noOptsOut = rNoOpts.stdout;\n"
+            "const sp = Subprocess.spawn(\n"
+            "  ['/bin/sh', '-c', 'printf \"%s|%s\" \"$GQJS_HOOK_TAG\" \"$(umask)\"'],\n"
+            "  { stdout: 'pipe' }\n"
+            ");\n"
+            "const dec = new TextDecoder();\n"
+            "let spText = '';\n"
+            "while (true) { const c = await sp.stdout.read(256); if (c.byteLength === 0) break; spText += dec.decode(c, { stream: true }); }\n"
+            "spText += dec.decode();\n"
+            "await sp.wait();\n"
+            "sp.close();\n"
+            "globalThis.__spawnOut = spText;\n"
+            "let execCode = '', execMsg = '';\n"
+            "try { await Subprocess.exec(['__denied_cmd__']); } catch (e) { execCode = e.code || ''; execMsg = e.message || ''; }\n"
+            "globalThis.__execDeny = execCode + '|' + execMsg;\n"
+            "let defCode = '', defMsg = '';\n"
+            "try { await Subprocess.exec(['__denied_default__'], { input: 'hello-stdin' }); } catch (e) { defCode = e.code || ''; defMsg = e.message || ''; }\n"
+            "globalThis.__defDeny = defCode + '|' + defMsg;\n"
+            "let spawnCode = '', spawnMsg = '';\n"
+            "try { Subprocess.spawn(['__denied_cmd__']); } catch (e) { spawnCode = e.code || ''; spawnMsg = e.message || ''; }\n"
+            "globalThis.__spawnDeny = spawnCode + '|' + spawnMsg;\n",
+            "subproc_hook.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+
+        GVariant *out = gum_quick_vm_get_global(vm, "__hookOut", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(out, NULL), ==, "from-host|unset|0077");
+        g_variant_unref(out);
+
+        GVariant *no_opts = gum_quick_vm_get_global(vm, "__noOptsOut", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(no_opts, NULL), ==, "from-host");
+        g_variant_unref(no_opts);
+
+        GVariant *spawn_out = gum_quick_vm_get_global(vm, "__spawnOut", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(spawn_out, NULL), ==, "from-host|0077");
+        g_variant_unref(spawn_out);
+
+        GVariant *exec_deny = gum_quick_vm_get_global(vm, "__execDeny", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(exec_deny, NULL), ==,
+            "EACCES|blocked by host hook");
+        g_variant_unref(exec_deny);
+
+        GVariant *def_deny = gum_quick_vm_get_global(vm, "__defDeny", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(def_deny, NULL), ==,
+            "EACCES|subprocess spawn denied by host policy");
+        g_variant_unref(def_deny);
+
+        GVariant *spawn_deny = gum_quick_vm_get_global(vm, "__spawnDeny", &err);
+        g_assert_no_error(err);
+        g_assert_cmpstr(g_variant_get_string(spawn_deny, NULL), ==,
+            "EACCES|blocked by host hook");
+        g_variant_unref(spawn_deny);
+
+        g_assert_cmpint(st.calls, ==, 6);
+        g_assert_cmpint(st.denied, ==, 3);
+        g_assert_cmpint(st.child_setup_attached, ==, 3);
+
+        /* Close while hook is still registered: dispose runs with core->flushing==TRUE,
+         * Subprocess.spawn must fail with "VM is unloading" and MUST NOT invoke hook */
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(st.calls, ==, 6);
+        g_assert_cmpint(st.destroys, ==, 1);
+        g_assert_cmpstr(flush_disp.flush_subproc_err, ==, "VM is unloading");
+        g_free(flush_disp.flush_subproc_err);
+    }
+#endif
+}
+
 int main(void) {
     test_explicit_constructors_and_dual_loops();
     test_eval_dofile_bytecode_and_globals();
@@ -3268,6 +4194,7 @@ int main(void) {
     test_resource_lifecycle_and_async_foundation();
     test_audit_p0_regressions();
     test_vm_options_ab_accounting_and_runtime_cache();
-    printf("PASS [test_host_lifecycle] 18/18 unified GumQuickVm embedding, multi-thread, exit, resource & async foundation suites\n");
+    test_micro_container_host_primitives();
+    printf("PASS [test_host_lifecycle] 19/19 unified GumQuickVm embedding, multi-thread, exit, resource & micro-container suites\n");
     return 0;
 }
