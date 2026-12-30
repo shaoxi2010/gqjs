@@ -124,7 +124,7 @@
     T.throws(() => SqliteDatabase.open(':memory:', { flags: ['bogus'] }));
     T.throws(() => SqliteDatabase.openInline('not-a-valid-sqlite-image'));
     T.throws(() => SqliteDatabase.openInline('$$$非法$$$'));
-    T.throws(() => SqliteDatabase.openInline(Base64.encode('not-a-sqlite-header')));
+    T.throws(() => SqliteDatabase.openInline(new TextEncoder().encode('not-a-sqlite-header').toBase64()));
     /* P0-10: direct _open rejects SQLITE_OPEN_URI (0x40) and SQLITE_OPEN_MEMORY (0x80) */
     T.throws(() => SqliteDatabase._open(':memory:', 0x40 | 6));
     T.throws(() => SqliteDatabase._open(':memory:', 0x80 | 6));

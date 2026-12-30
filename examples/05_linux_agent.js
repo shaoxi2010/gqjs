@@ -10,7 +10,7 @@
  *  - SqliteDatabase          : local persistent SQLite telemetry store & SQL aggregation
  *  - Os.Unix.Socket          : async local RPC server & client over GIO streams
  *  - Subprocess              : async command execution + shellQuote / parseArgv
- *  - Crypto / Base64 / Fs.Dir: UUIDv4, SHA-256 integrity hash, Base64, directory iteration
+ *  - Crypto / Uint8Array Base64 / Fs.Dir: UUIDv4, SHA-256 integrity hash, Base64, directory iteration
  *
  * Run:
  *   gqjs run examples/05_linux_agent.js
@@ -192,8 +192,8 @@ function removeTree(dirPath) {
     const snapText = JSON.stringify(rpcReply, null, 2);
     await File.replaceContents(snapPath, snapText);
     const snapHash = Crypto.hash('sha256', File.readAllBytes(snapPath));
-    const token = Base64.encode(snapHash.slice(0, 16));
-    if (utf8Decoder.decode(Base64.decode(token)) !== snapHash.slice(0, 16))
+    const token = utf8Encoder.encode(snapHash.slice(0, 16)).toBase64();
+    if (utf8Decoder.decode(Uint8Array.fromBase64(token)) !== snapHash.slice(0, 16))
       throw new Error('Base64 round-trip mismatch');
 
     /* Demonstrate clean signal subscription + self-delivered SIGUSR1 */

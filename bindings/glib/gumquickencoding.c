@@ -36,15 +36,6 @@ GUMJS_DECLARE_GETTER (gumjs_text_decoder_get_fatal)
 GUMJS_DECLARE_GETTER (gumjs_text_decoder_get_ignore_bom)
 GUMJS_DECLARE_FUNCTION (gumjs_text_decoder_decode)
 
-GUMJS_DECLARE_FUNCTION (gumjs_base64_encode)
-GUMJS_DECLARE_FUNCTION (gumjs_base64_decode)
-
-static const JSCFunctionListEntry gumjs_base64_entries[] =
-{
-  JS_CFUNC_DEF ("encode", 1, gumjs_base64_encode),
-  JS_CFUNC_DEF ("decode", 1, gumjs_base64_decode),
-};
-
 static const JSClassDef gumjs_text_encoder_def =
 {
   .class_name = "TextEncoder",
@@ -98,10 +89,6 @@ _gum_quick_encoding_init (GumQuickGlib * self,
       G_N_ELEMENTS (gumjs_text_decoder_entries));
   JS_DefinePropertyValueStr (ctx, ns, gumjs_text_decoder_def.class_name, ctor,
       JS_PROP_C_W_E);
-
-  JSValue b64 = _gum_quick_define_namespace (ctx, ns, "Base64",
-      gumjs_base64_entries, G_N_ELEMENTS (gumjs_base64_entries));
-  JS_FreeValue (ctx, b64);
 }
 
 static GumQuickGlib *
@@ -753,95 +740,4 @@ GUMJS_DEFINE_FUNCTION (gumjs_text_decoder_decode)
   g_free (heap_buf);
   _gum_quick_buffer_span_release (ctx, &span);
   return res;
-}
-
-/* ── Base64 ──────────────────────────────────────────────────────────────── */
-
-static gboolean
-gum_base64_validate_strict (const gchar * text,
-                            gsize * out_missing_pad)
-{
-  gsize chars = 0;
-  gsize pad = 0;
-
-  *out_missing_pad = 0;
-  for (const guchar * p = (const guchar *) text; *p != '\0'; p++)
-  {
-    guchar c = *p;
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')
-      continue;
-    if (c == '=')
-    {
-      pad++;
-      if (pad > 2)
-        return FALSE;
-      chars++;
-      continue;
-    }
-    if (pad > 0)
-      return FALSE;
-    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-        (c >= '0' && c <= '9') || c == '+' || c == '/'))
-      return FALSE;
-    chars++;
-  }
-
-  if (pad > 0)
-    return (chars % 4) == 0;
-  if ((chars % 4) == 1)
-    return FALSE;
-  if ((chars % 4) != 0)
-    *out_missing_pad = 4 - (chars % 4);
-  return TRUE;
-}
-
-GUMJS_DEFINE_FUNCTION (gumjs_base64_encode)
-{
-  GBytes * bytes;
-  gconstpointer data;
-  gsize size, enc_len;
-  gchar * encoded;
-  JSValue res;
-
-  if (!_gum_quick_args_parse (args, "B~", &bytes))
-    return JS_EXCEPTION;
-
-  data = g_bytes_get_data (bytes, &size);
-  if (size == 0)
-    return JS_NewStringLen (ctx, "", 0);
-
-  encoded = g_base64_encode ((const guchar *) data, size);
-  enc_len = ((size + 2) / 3) * 4;
-  res = JS_NewStringLen (ctx, encoded, enc_len);
-  g_free (encoded);
-  return res;
-}
-
-GUMJS_DEFINE_FUNCTION (gumjs_base64_decode)
-{
-  const gchar * text;
-  gsize missing_pad = 0;
-  gsize out_len = 0;
-  guchar * decoded;
-
-  if (!_gum_quick_args_parse (args, "s", &text))
-    return JS_EXCEPTION;
-
-  if (!gum_base64_validate_strict (text, &missing_pad))
-    return _gum_quick_throw_literal (ctx, "invalid Base64 input");
-
-  /* g_base64_decode drops unpadded trailing 2/3-char groups; append '=' padding. */
-  if (missing_pad > 0)
-  {
-    gchar * padded = g_strconcat (text, (missing_pad == 1) ? "=" : "==", NULL);
-    decoded = g_base64_decode (padded, &out_len);
-    g_free (padded);
-  }
-  else
-  {
-    decoded = g_base64_decode (text, &out_len);
-  }
-
-  return _gum_quick_array_buffer_new_external (ctx, core, decoded, out_len,
-      _gum_quick_array_buffer_free, decoded, TRUE, TRUE);
 }

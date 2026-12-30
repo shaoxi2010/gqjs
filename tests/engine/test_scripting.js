@@ -269,12 +269,12 @@ import { Cli } from '../../js/cli.js';
     T.throws(() => Os.Unix.onSignal(NaN, () => {}));
     T.throws(() => Os.Unix.onSignal(-1, () => {}));
 
-    /* P2: Base64.encode preserves embedded NUL & accepts DataView slices */
-    T.eq(Base64.encode('a\0b'), 'YQBi');
-    T.bufEq(Base64.decode('YQBi'), [0x61, 0x00, 0x62]);
+    /* Embedded NUL & DataView slices with Uint8Array Base64 and Crypto.hash */
+    T.eq(new TextEncoder().encode('a\0b').toBase64(), 'YQBi');
+    T.bufEq(Uint8Array.fromBase64('YQBi'), [0x61, 0x00, 0x62]);
     const dvBuf = new Uint8Array([0x99, 0x61, 0x00, 0x62, 0x88]);
     const dv = new DataView(dvBuf.buffer, 1, 3);
-    T.eq(Base64.encode(dv), 'YQBi');
+    T.eq(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength).toBase64(), 'YQBi');
     T.eq(Crypto.hash('sha256', dv), Crypto.hash('sha256', 'a\0b'));
 
     /* clearImmediate returns undefined (Node.js standard) */

@@ -1,4 +1,4 @@
-/* Comprehensive Process, System, Path, Base64, Crypto, Subprocess shell, KeyFile, and Checksum test suite */
+/* Comprehensive Process, System, Path, Crypto, Subprocess shell, KeyFile, and Checksum test suite */
 
 (async () => {
   const testDir = Process.getenv('GQJS_TEST_DIR') || 'tests/engine';
@@ -15,7 +15,7 @@
     T.eq(typeof Path, 'object');
     T.eq(typeof Process, 'object');
     T.eq(typeof System, 'object');
-    T.eq(typeof Base64, 'object');
+    T.eq(typeof globalThis.Base64, 'undefined');
     T.eq(typeof Crypto, 'object');
   });
 
@@ -102,11 +102,13 @@
     T.eq(Path.canonicalize('../b/./c', '/a/x'), '/a/b/c');
   });
 
-  T.test('Base64, Crypto.randomUUID/hash, Subprocess.shellQuote/parseArgv', () => {
-    T.eq(Base64.encode('hello world'), 'aGVsbG8gd29ybGQ=');
+  T.test('Uint8Array Base64, Crypto.randomUUID/hash, Subprocess.shellQuote/parseArgv', () => {
+    const enc = new TextEncoder();
+    T.eq(enc.encode('hello world').toBase64(), 'aGVsbG8gd29ybGQ=');
     const bin = new Uint8Array([0x00, 0xff, 0x10, 0xab]);
-    const b64 = Base64.encode(bin.buffer);
-    T.bufEq(Base64.decode(b64), bin);
+    const b64 = bin.toBase64();
+    T.bufEq(Uint8Array.fromBase64(b64), bin);
+    T.bufEq(Uint8Array.fromBase64(bin.toBase64({ alphabet: 'base64url' }), { alphabet: 'base64url' }), bin);
 
     const u1 = Crypto.randomUUID();
     const u2 = Crypto.randomUUID();
@@ -391,14 +393,16 @@
     T.eq(hm.getString(), Crypto.hmac('sha256', 'Jefe', 'what do ya want for nothing?'));
     T.throws(() => hm.getDigest(), /closed/i);
 
-    /* Base64.decode preserves unpadded 2/3-char tails; TextEncoder.encodeInto(undefined) -> "undefined" */
-    T.eq(new TextDecoder().decode(Base64.decode(' YW Jj \n')), 'abc');
-    T.eq(new TextDecoder().decode(Base64.decode('YQ')), 'a');
-    T.eq(new TextDecoder().decode(Base64.decode('YWJjZA')), 'abcd');
-    T.throws(() => Base64.decode('!!!!'));
-    T.throws(() => Base64.decode('a'));
-    T.throws(() => Base64.decode('A=AA'));
-    T.throws(() => Base64.decode('YWJj==='));
+    /* Uint8Array.fromBase64 supports whitespace & unpadded tails; invalid input throws SyntaxError */
+    const dec = new TextDecoder();
+    T.eq(dec.decode(Uint8Array.fromBase64(' YW Jj \n')), 'abc');
+    T.eq(dec.decode(Uint8Array.fromBase64('YQ')), 'a');
+    T.eq(dec.decode(Uint8Array.fromBase64('YWJjZA')), 'abcd');
+    T.ok(T.throws(() => Uint8Array.fromBase64('!!!!')) instanceof SyntaxError);
+    T.ok(T.throws(() => Uint8Array.fromBase64('a')) instanceof SyntaxError);
+    T.ok(T.throws(() => Uint8Array.fromBase64('YQ=')) instanceof SyntaxError);
+    T.ok(T.throws(() => Uint8Array.fromBase64('A=AA')) instanceof SyntaxError);
+    T.ok(T.throws(() => Uint8Array.fromBase64('YWJj===')) instanceof SyntaxError);
     const encBuf = new Uint8Array(16);
     const encRes = new TextEncoder().encodeInto(undefined, encBuf);
     T.eq(encRes.read, 9);
