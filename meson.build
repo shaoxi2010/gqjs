@@ -358,6 +358,7 @@ if get_option('build_tests')
   engine_test_env = {
     'GQJS_TEST_DIR': meson.current_source_dir() / 'tests/engine',
     'GQJS_JS_DIR': meson.current_source_dir() / 'js',
+    'GUM_QUICK_DEBUG_LEAKS': '1',
   }
   engine_suites = [
     ['es_runtime',           'tests/engine/test_es_runtime.js'],
@@ -400,7 +401,10 @@ if get_option('build_tests')
     c_args: ['-D_GNU_SOURCE', '-Wno-unused-parameter'],
     dependencies: [gumqjs_dep],
   )
-  test('host_lifecycle', test_host_lifecycle, suite: 'library')
+  test('host_lifecycle', test_host_lifecycle,
+    env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
+    suite: 'library',
+  )
 
   test_host_interop = executable('test_host_interop',
     'tests/library/test_host_interop.c',
@@ -408,7 +412,10 @@ if get_option('build_tests')
     dependencies: [gumqjs_dep],
   )
   test('host_interop', test_host_interop,
-    env: {'GQJS_JS_DIR': meson.current_source_dir() / 'js'},
+    env: {
+      'GQJS_JS_DIR': meson.current_source_dir() / 'js',
+      'GUM_QUICK_DEBUG_LEAKS': '1',
+    },
     suite: 'library',
   )
 
@@ -479,6 +486,7 @@ if get_option('build_tests')
       test_addon_fail_init,
       test_addon_soabi,
     ],
+    env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
     suite: 'library',
   )
 
@@ -501,7 +509,10 @@ if get_option('build_tests')
         gqjs_cli.full_path(),
         example_native_addon_mod.full_path(),
       ],
-      env: {'GQJS_JS_DIR': meson.current_source_dir() / 'js'},
+      env: {
+        'GQJS_JS_DIR': meson.current_source_dir() / 'js',
+        'GUM_QUICK_DEBUG_LEAKS': '1',
+      },
       depends: [example_native_addon_mod],
       suite: 'engine',
     )
@@ -530,27 +541,40 @@ if get_option('build_tests')
 
   test('example_native_addon', gqjs_cli,
     args: ['run', meson.current_source_dir() / 'examples/01_native_addon.js'],
-    env: {'GQJS_MODULE_PATH': meson.current_build_dir()},
+    env: {
+      'GQJS_MODULE_PATH': meson.current_build_dir(),
+      'GUM_QUICK_DEBUG_LEAKS': '1',
+    },
     depends: [example_native_addon_mod],
     suite: 'examples',
   )
-  test('example_embed_host_class', example_embed_host_class, suite: 'examples')
-  test('example_embed_multithread', example_embed_multithread, suite: 'examples')
+  test('example_embed_host_class', example_embed_host_class,
+    env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
+    suite: 'examples',
+  )
+  test('example_embed_multithread', example_embed_multithread,
+    env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
+    suite: 'examples',
+  )
   test('example_linux_agent', gqjs_cli,
     args: ['run', meson.current_source_dir() / 'examples/05_linux_agent.js'],
+    env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
     suite: 'examples',
   )
   test('example_cli_tool', gqjs_cli,
     args: [meson.current_source_dir() / 'examples/07_cli_tool.js', 'info', '--delay', '5', '--json'],
+    env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
     suite: 'examples',
   )
   if dbus_run.found()
     test('example_dbus_service', dbus_run,
       args: ['--', gqjs_cli.full_path(), 'run', meson.current_source_dir() / 'examples/06_dbus_service.js'],
+      env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
       suite: 'examples',
     )
     test('example_modular_daemon', dbus_run,
       args: ['--', gqjs_cli.full_path(), 'run', meson.current_source_dir() / 'examples/08_modular_daemon/main.js'],
+      env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
       suite: 'examples',
     )
     test('example_embed_modular_daemon', dbus_run,
@@ -560,6 +584,7 @@ if get_option('build_tests')
         '--services-dir',
         meson.current_source_dir() / 'examples/08_modular_daemon/services',
       ],
+      env: {'GUM_QUICK_DEBUG_LEAKS': '1'},
       suite: 'examples',
     )
   endif
