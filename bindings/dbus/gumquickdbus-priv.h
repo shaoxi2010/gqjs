@@ -17,14 +17,6 @@
 
 G_BEGIN_DECLS
 
-#define GUM_DBUS_WITH_JS_MAIN_CONTEXT(core, stmt) \
-  G_STMT_START { \
-    GMainContext * _gum_dbus_ctx = (core)->js_context; \
-    g_main_context_push_thread_default (_gum_dbus_ctx); \
-    stmt; \
-    g_main_context_pop_thread_default (_gum_dbus_ctx); \
-  } G_STMT_END
-
 typedef struct _GumQuickDBusSlot GumQuickDBusSlot;
 
 typedef void (* GumQuickDBusSlotDetachFunc) (GumQuickDBusSlot * slot,

@@ -99,7 +99,7 @@ gum_quick_signal_slot_name (gint idx)
 static GumQuickOs *
 gumjs_get_os_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "os");
+  return _gum_quick_core_get_module_data (core, "os");
 }
 
 static GumQuickSignalWatcher *
@@ -158,6 +158,7 @@ gum_quick_signal_watcher_cancel_internal (GumQuickSignalWatcher * w)
       {
         g_atomic_int_set (&parent->signal_active_counts[idx],
             (gint) slot->watchers->len);
+        _gum_quick_core_keepalive_dec (parent->core);
         if (slot->watchers->len == 0)
           gum_quick_signal_slot_detach_source (slot);
         gum_quick_signal_watcher_unref (w);
@@ -241,17 +242,6 @@ _gum_quick_unix_signal_finalize (GumQuickOs * self)
     g_clear_pointer (&slot->watchers, g_ptr_array_unref);
   }
   g_clear_pointer (&self->signal_slots, g_free);
-}
-
-gboolean
-_gum_quick_unix_signal_has_pending_activity (GumQuickOs * self)
-{
-  for (gint i = 0; i < GUM_QUICK_SIGNAL_SLOT_COUNT; i++)
-  {
-    if (g_atomic_int_get (&self->signal_active_counts[i]) > 0)
-      return TRUE;
-  }
-  return FALSE;
 }
 
 gboolean
@@ -640,7 +630,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_on_signal)
 
   if (!_gum_quick_args_parse (args, "vF|O?", &sig_val, &callback, &opts_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_opt_bool (ctx, opts_val, "once", &once))
+  if (!gum_quick_opt_bool (ctx, opts_val, "once", &once))
     return JS_EXCEPTION;
 
   if (!parse_unix_signal (ctx, sig_val, &signum))
@@ -671,6 +661,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_on_signal)
   g_ptr_array_add (slot->watchers, w);
   g_atomic_int_set (&parent->signal_active_counts[idx],
       (gint) slot->watchers->len);
+  _gum_quick_core_keepalive_inc (core);
 
   JS_SetOpaque (wrapper, w);
   return wrapper;

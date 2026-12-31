@@ -18,6 +18,8 @@ struct _GumQuickGlib
 {
   GumQuickCore * core;
 
+  gchar * process_name;
+
   JSClassID key_file_class;
   JSClassID text_encoder_class;
   JSClassID text_decoder_class;

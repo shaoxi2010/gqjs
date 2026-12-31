@@ -95,7 +95,7 @@ static const GumQuickResourceOps gum_statement_resource_ops =
 static const JSClassDef gumjs_database_def =
 {
   .class_name = "SqliteDatabase",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_database_module_entries[] =
@@ -117,7 +117,7 @@ static const JSCFunctionListEntry gumjs_database_entries[] =
 static const JSClassDef gumjs_statement_def =
 {
   .class_name = "SqliteStatement",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_statement_entries[] =
@@ -147,7 +147,7 @@ _gum_quick_database_init (GumQuickDatabase * self,
 
   self->core = core;
 
-  _gum_quick_core_store_module_data (core, "database", self);
+  _gum_quick_core_set_module_data (core, "database", self);
 
   _gum_quick_create_class (ctx, &gumjs_database_def, core,
       &self->database_class, &proto);
@@ -190,7 +190,7 @@ _gum_quick_database_finalize (GumQuickDatabase * self)
 static GumQuickDatabase *
 gumjs_get_parent_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "database");
+  return _gum_quick_core_get_module_data (core, "database");
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_database_open)

@@ -339,6 +339,7 @@ _gum_quick_tls_config_parse (JSContext * ctx,
       goto cleanup;
     if (!JS_IsUndefined (alpn) && !JS_IsNull (alpn))
     {
+      int64_t alpn_len64 = 0;
       guint alpn_len = 0;
       GPtrArray * arr;
       if (!JS_IsArray (alpn))
@@ -347,12 +348,18 @@ _gum_quick_tls_config_parse (JSContext * ctx,
         JS_ThrowTypeError (ctx, "tls.alpnProtocols must be an array of strings");
         goto cleanup;
       }
-      if (!_gum_quick_array_get_length (ctx, alpn, JS_GetContextOpaque (ctx),
-          &alpn_len))
+      if (JS_GetLength (ctx, alpn, &alpn_len64) < 0)
       {
         JS_FreeValue (ctx, alpn);
         goto cleanup;
       }
+      if (alpn_len64 > 1024)
+      {
+        JS_FreeValue (ctx, alpn);
+        JS_ThrowRangeError (ctx, "tls.alpnProtocols array too large");
+        goto cleanup;
+      }
+      alpn_len = (guint) alpn_len64;
       arr = g_ptr_array_sized_new (alpn_len + 1);
       for (guint i = 0; i < alpn_len; i++)
       {
@@ -453,7 +460,7 @@ _gum_quick_tls_config_parse (JSContext * ctx,
     if (!gum_tls_load_certificate (cert, cert_file, key, key_file,
         &cfg->certificate, &error))
     {
-      _gum_quick_throw_error (ctx, &error);
+      gum_quick_throw_error (ctx, &error);
       goto cleanup;
     }
   }
@@ -469,7 +476,7 @@ _gum_quick_tls_config_parse (JSContext * ctx,
     cfg->ca_database = g_tls_file_database_new (ca_file, &error);
     if (cfg->ca_database == NULL)
     {
-      _gum_quick_throw_error (ctx, &error);
+      gum_quick_throw_error (ctx, &error);
       goto cleanup;
     }
   }
@@ -478,7 +485,7 @@ _gum_quick_tls_config_parse (JSContext * ctx,
     cfg->ca_database = gum_tls_database_new_from_pem (ca, &error);
     if (cfg->ca_database == NULL)
     {
-      _gum_quick_throw_error (ctx, &error);
+      gum_quick_throw_error (ctx, &error);
       goto cleanup;
     }
   }

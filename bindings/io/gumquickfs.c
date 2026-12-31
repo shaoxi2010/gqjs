@@ -83,7 +83,7 @@ static const JSCFunctionListEntry gumjs_fs_entries[] =
 static const JSClassDef gumjs_dir_def =
 {
   .class_name = "Dir",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_dir_static_entries[] =
@@ -108,7 +108,7 @@ _gum_quick_fs_init (GumQuickFs * self,
   JSValue fs_obj, proto, ctor;
 
   self->core = core;
-  _gum_quick_core_store_module_data (core, "fs", self);
+  _gum_quick_core_set_module_data (core, "fs", self);
 
   fs_obj = JS_NewObject (ctx);
   JS_SetPropertyFunctionList (ctx, fs_obj, gumjs_fs_entries,
@@ -142,7 +142,7 @@ _gum_quick_fs_finalize (GumQuickFs * self)
 static GumQuickFs *
 gumjs_get_parent_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "fs");
+  return _gum_quick_core_get_module_data (core, "fs");
 }
 
 /* ── Directory & filesystem operations ───────────────────────────────────── */
@@ -161,7 +161,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_list_dir)
 
   dir = g_dir_open (path, 0, &error);
   if (dir == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   arr = JS_NewArray (ctx);
   if (JS_IsException (arr))
@@ -231,7 +231,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_mkdtemp)
   {
     created = g_dir_make_tmp (NULL, &error);
     if (created == NULL)
-      return _gum_quick_throw_error (ctx, &error);
+      return gum_quick_throw_error (ctx, &error);
   }
   else if (strchr (tmpl, '/') != NULL)
   {
@@ -255,7 +255,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_mkdtemp)
     created = g_dir_make_tmp (with_x, &error);
     g_free (with_x);
     if (created == NULL)
-      return _gum_quick_throw_error (ctx, &error);
+      return gum_quick_throw_error (ctx, &error);
   }
 
   res = JS_NewString (ctx, created);
@@ -409,7 +409,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_statfs)
       NULL, &error);
   g_object_unref (file);
   if (info == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   if (g_file_info_has_attribute (info, G_FILE_ATTRIBUTE_FILESYSTEM_SIZE))
     total = g_file_info_get_attribute_uint64 (info,
@@ -529,7 +529,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_copy_file)
   g_object_unref (dst);
 
   if (!ok)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_UNDEFINED;
 }
 
@@ -562,7 +562,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_read_link)
 
   target = g_file_read_link (path, &error);
   if (target == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   res = JS_NewString (ctx, target);
   g_free (target);
@@ -583,7 +583,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_fs_symlink)
   ok = g_file_make_symbolic_link (file, target, NULL, &error);
   g_object_unref (file);
   if (!ok)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_UNDEFINED;
 }
 
@@ -619,7 +619,7 @@ gum_quick_dir_create (JSContext * ctx,
   GumQuickDir * dir;
 
   if (handle == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   wrapper = JS_IsUndefined (new_target)
       ? JS_NewObjectClass (ctx, parent->dir_class)

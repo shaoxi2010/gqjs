@@ -29,8 +29,6 @@ G_GNUC_INTERNAL void _gum_quick_file_monitor_dispose (
     GumQuickFileMonitorModule * self);
 G_GNUC_INTERNAL void _gum_quick_file_monitor_finalize (
     GumQuickFileMonitorModule * self);
-G_GNUC_INTERNAL gboolean _gum_quick_file_monitor_has_pending_activity (
-    GumQuickFileMonitorModule * self);
 
 G_END_DECLS
 

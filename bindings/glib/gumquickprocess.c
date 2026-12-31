@@ -112,21 +112,26 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_chdir)
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_get_name)
 {
-  const gchar * name = (core->process_name != NULL)
-      ? core->process_name
+  GumQuickGlib * glib = _gum_quick_core_get_module_data (core, "glib");
+  const gchar * name = (glib != NULL && glib->process_name != NULL)
+      ? glib->process_name
       : g_get_prgname ();
   return (name != NULL) ? JS_NewString (ctx, name) : JS_NULL;
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_process_set_name)
 {
+  GumQuickGlib * glib = _gum_quick_core_get_module_data (core, "glib");
   const gchar * name;
   if (!_gum_quick_args_parse (args, "s", &name))
     return JS_EXCEPTION;
-  /* P0-6: Store per-VM process name rather than mutating unsynchronized
+  /* Store per-VM process name rather than mutating unsynchronized
    * process-global g_prgname (multi-thread UAF safe and cross-platform). */
-  g_free (core->process_name);
-  core->process_name = g_strdup (name);
+  if (glib != NULL)
+  {
+    g_free (glib->process_name);
+    glib->process_name = g_strdup (name);
+  }
   return JS_UNDEFINED;
 }
 
@@ -211,7 +216,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_process_exit)
   /* Host-safe exit: never calls libc exit(); stops only this VM cleanly. */
   _gum_quick_vm_request_exit (core->vm, code);
 
-  err = _gum_quick_error_new (ctx, "process exited", core);
+  err = _gum_quick_error_new (ctx, "process exited");
   if (JS_IsException (err))
     return JS_EXCEPTION;
   JS_SetUncatchableError (ctx, err);

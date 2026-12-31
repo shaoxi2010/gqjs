@@ -19,7 +19,6 @@ struct _GumQuickConnectData
 {
   GumQuickSocket * parent;
   gboolean keep_alive;
-  GSocketConnection * connection;
 };
 
 struct _GumQuickAcceptData
@@ -32,14 +31,14 @@ struct _GumQuickAcceptData
 GUMJS_DECLARE_GETTER (gumjs_socket_get_tls_supported)
 GUMJS_DECLARE_FUNCTION (gumjs_socket_listen)
 GUMJS_DECLARE_FUNCTION (gumjs_socket_connect)
-static void gum_quick_connect_finish (GSocketClient * client,
-    GAsyncResult * result, GumQuickPromise * p);
+static JSValue gum_quick_connect_finish (GumQuickPromise * promise,
+    JSContext * ctx, GObject * source, GAsyncResult * result, gpointer op_data);
 GUMJS_DECLARE_FUNCTION (gumjs_socket_resolve)
-static void gum_quick_resolve_finish (GObject * source,
-    GAsyncResult * result, GumQuickPromise * p);
+static JSValue gum_quick_resolve_finish (GumQuickPromise * promise,
+    JSContext * ctx, GObject * source, GAsyncResult * result, gpointer op_data);
 GUMJS_DECLARE_FUNCTION (gumjs_socket_reverse_resolve)
-static void gum_quick_reverse_resolve_finish (GObject * source,
-    GAsyncResult * result, GumQuickPromise * p);
+static JSValue gum_quick_reverse_resolve_finish (GumQuickPromise * promise,
+    JSContext * ctx, GObject * source, GAsyncResult * result, gpointer op_data);
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_socket_listener_construct)
 GUMJS_DECLARE_FUNCTION (gumjs_socket_listener_close)
@@ -80,7 +79,7 @@ static const JSCFunctionListEntry gumjs_socket_entries[] =
 static const JSClassDef gumjs_socket_listener_def =
 {
   .class_name = "SocketListener",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_socket_listener_entries[] =
@@ -93,7 +92,7 @@ static const JSCFunctionListEntry gumjs_socket_listener_entries[] =
 static const JSClassDef gumjs_socket_connection_def =
 {
   .class_name = "SocketConnection",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_socket_connection_entries[] =
@@ -125,7 +124,7 @@ _gum_quick_socket_init (GumQuickSocket * self,
   self->core = core;
   self->unix_ops = NULL;
 
-  _gum_quick_core_store_module_data (core, "socket", self);
+  _gum_quick_core_set_module_data (core, "socket", self);
 
   obj = JS_NewObject (ctx);
   JS_SetPropertyFunctionList (ctx, obj, gumjs_socket_entries,
@@ -177,7 +176,7 @@ _gum_quick_socket_finalize (GumQuickSocket * self)
 GumQuickSocket *
 _gum_quick_socket_get_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "socket");
+  return _gum_quick_core_get_module_data (core, "socket");
 }
 
 void
@@ -389,7 +388,7 @@ gum_quick_socket_listen_perform_internal (GumQuickSocket * parent,
     g_clear_object (&effective_address);
     g_clear_object (&listener);
     _gum_quick_tls_config_unref (tls_cfg);
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   }
 
   if (unlink_path != NULL)
@@ -413,8 +412,8 @@ gum_quick_socket_listen_perform_internal (GumQuickSocket * parent,
   {
     JSValue path_val = JS_NewString (ctx, path);
     ok = !JS_IsException (path_val) &&
-        JS_DefinePropertyValue (ctx, listener_obj,
-            GUM_QUICK_CORE_ATOM (core, path), path_val, JS_PROP_C_W_E) >= 0;
+        JS_DefinePropertyValueStr (ctx, listener_obj, "path", path_val,
+            JS_PROP_C_W_E) >= 0;
   }
   else if (ok && effective_address != NULL &&
       !G_IS_INET_SOCKET_ADDRESS (effective_address) &&
@@ -428,8 +427,8 @@ gum_quick_socket_listen_perform_internal (GumQuickSocket * parent,
     }
     else if (!JS_IsNull (path_val))
     {
-      ok = JS_DefinePropertyValue (ctx, listener_obj,
-          GUM_QUICK_CORE_ATOM (core, path), path_val, JS_PROP_C_W_E) >= 0;
+      ok = JS_DefinePropertyValueStr (ctx, listener_obj, "path", path_val,
+          JS_PROP_C_W_E) >= 0;
     }
   }
   else if (ok)
@@ -439,8 +438,7 @@ gum_quick_socket_listen_perform_internal (GumQuickSocket * parent,
         ? g_inet_socket_address_get_port (
             G_INET_SOCKET_ADDRESS (effective_address))
         : port;
-    ok = JS_DefinePropertyValue (ctx, listener_obj,
-        GUM_QUICK_CORE_ATOM (core, port),
+    ok = JS_DefinePropertyValueStr (ctx, listener_obj, "port",
         JS_NewInt32 (ctx, bound_port),
         JS_PROP_C_W_E) >= 0;
   }
@@ -471,7 +469,6 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_listen)
 {
   GumQuickSocket * parent = _gum_quick_socket_get_module (core);
   JSValue options_val = JS_UNDEFINED;
-  JSValue signal_val = JS_UNDEFINED;
   JSValueConst plain_opts = JS_UNDEFINED;
   GSocketFamily family = G_SOCKET_FAMILY_INVALID;
   gchar * host = NULL;
@@ -481,7 +478,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_listen)
   gboolean ipv6_only = FALSE;
   GumQuickTlsConfig * tls_cfg = NULL;
   GSocketAddress * address = NULL;
-  JSValue reason = JS_UNDEFINED;
+
+  GUMJS_MAKE_CALL (call);
 
   if (!_gum_quick_args_parse (args, "|v", &options_val))
     return JS_EXCEPTION;
@@ -493,13 +491,12 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_listen)
     return JS_EXCEPTION;
   }
 
-  if (!_gum_quick_cancel_options_validate_sync (ctx, options_val, core,
-      &signal_val, &plain_opts))
+  if (!gum_quick_call_parse_options (call, options_val, &plain_opts))
     return JS_EXCEPTION;
 
   if (!_gum_quick_socket_reject_unix_fields (ctx, plain_opts) ||
       !_gum_quick_socket_parse_family_opt (ctx, plain_opts, &family) ||
-      !_gum_quick_opt_string (ctx, plain_opts, "host", &host) ||
+      !gum_quick_opt_string (ctx, plain_opts, "host", &host) ||
       !_gum_quick_socket_opt_uint (ctx, plain_opts, "port", &port) ||
       !_gum_quick_socket_opt_uint (ctx, plain_opts, "backlog", &backlog) ||
       !_gum_quick_socket_parse_tls_opt (ctx, plain_opts, TRUE, &tls_cfg))
@@ -521,14 +518,6 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_listen)
     }
     JS_FreeValue (ctx, v);
   }
-
-  if (_gum_quick_signal_get_abort_reason (ctx, core, signal_val, &reason))
-  {
-    JS_Throw (ctx, reason);
-    goto fail;
-  }
-  if (JS_HasException (ctx))
-    goto fail;
 
   if (port > G_MAXUINT16)
   {
@@ -577,7 +566,6 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_listen)
   }
 
   g_free (host);
-  JS_FreeValue (ctx, signal_val);
 
   return gum_quick_socket_listen_perform_internal (parent, address,
       (guint16) port, NULL, (gint) backlog, has_ipv6_only, ipv6_only, tls_cfg);
@@ -586,7 +574,6 @@ fail:
   g_free (host);
   g_clear_object (&address);
   _gum_quick_tls_config_unref (tls_cfg);
-  JS_FreeValue (ctx, signal_val);
   return JS_EXCEPTION;
 }
 
@@ -595,41 +582,37 @@ fail:
 static void
 gum_quick_connect_data_free (gpointer ptr)
 {
-  GumQuickConnectData * data = ptr;
-  g_clear_object (&data->connection);
-  g_slice_free (GumQuickConnectData, data);
+  g_slice_free (GumQuickConnectData, ptr);
 }
 
 JSValue
 _gum_quick_socket_connect_start (GumQuickSocket * parent,
+                                 GumQuickCall * call,
                                  GSocketFamily family,
                                  const gchar * host,
                                  guint16 port,
                                  GSocketConnectable * connectable,
                                  gboolean keep_alive,
-                                 GumQuickTlsConfig * tls_cfg,
-                                 GumQuickAsyncCancel * cancel)
+                                 GumQuickTlsConfig * tls_cfg)
 {
-  GumQuickCore * core = parent->core;
-  GumQuickPromise * p;
+  GumQuickPromise * p = NULL;
   GumQuickConnectData * data;
   GSocketClient * client;
   gboolean use_tls = (tls_cfg != NULL && tls_cfg->enabled);
   JSValue promise;
 
-  p = _gum_quick_promise_new (core, NULL, cancel,
-      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
+  data = g_slice_new0 (GumQuickConnectData);
+  data->parent = parent;
+  data->keep_alive = keep_alive;
+
+  promise = gum_quick_call_new_gio_promise (call, NULL,
+      gum_quick_connect_finish, NULL, data, gum_quick_connect_data_free, &p);
   if (p == NULL)
   {
     g_clear_object (&connectable);
     _gum_quick_tls_config_unref (tls_cfg);
-    return JS_EXCEPTION;
+    return promise;
   }
-
-  data = g_slice_new0 (GumQuickConnectData);
-  data->parent = parent;
-  data->keep_alive = keep_alive;
-  gum_quick_promise_set_user_data (p, data, gum_quick_connect_data_free);
 
   client = g_object_new (G_TYPE_SOCKET_CLIENT,
       "family", family,
@@ -646,7 +629,7 @@ _gum_quick_socket_connect_start (GumQuickSocket * parent,
 
   g_socket_client_connect_async (client, connectable,
       gum_quick_promise_get_cancellable (p),
-      (GAsyncReadyCallback) gum_quick_connect_finish, p);
+      gum_quick_promise_gio_callback, p);
   g_object_unref (connectable);
   g_object_unref (client);
 
@@ -657,8 +640,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_connect)
 {
   GumQuickSocket * parent = _gum_quick_socket_get_module (core);
   JSValue options_val = JS_UNDEFINED;
-  JSValueConst plain_opts;
-  GumQuickAsyncCancel cancel = { JS_UNDEFINED, NULL, FALSE };
+  JSValueConst plain_opts = JS_UNDEFINED;
   GSocketFamily family = G_SOCKET_FAMILY_INVALID;
   gchar * host = NULL;
   gboolean host_explicit_null = FALSE;
@@ -666,6 +648,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_connect)
   gboolean keep_alive = FALSE;
   GumQuickTlsConfig * tls_cfg = NULL;
   JSValue promise;
+
+  GUMJS_MAKE_CALL (call);
 
   if (!_gum_quick_args_parse (args, "|v", &options_val))
     return JS_EXCEPTION;
@@ -677,15 +661,13 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_connect)
     return JS_EXCEPTION;
   }
 
-  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
+  if (!gum_quick_call_parse_options (call, options_val, &plain_opts))
     return JS_EXCEPTION;
 
-  plain_opts = _gum_quick_cancel_options_plain_object (ctx, options_val,
-      &cancel);
   if (!_gum_quick_socket_reject_unix_fields (ctx, plain_opts) ||
       !_gum_quick_socket_parse_family_opt (ctx, plain_opts, &family) ||
       !_gum_quick_socket_opt_uint (ctx, plain_opts, "port", &port) ||
-      !_gum_quick_opt_bool (ctx, plain_opts, "keepAlive", &keep_alive) ||
+      !gum_quick_opt_bool (ctx, plain_opts, "keepAlive", &keep_alive) ||
       !_gum_quick_socket_parse_tls_opt (ctx, plain_opts, FALSE, &tls_cfg))
     goto fail;
 
@@ -743,49 +725,37 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_connect)
     }
   }
 
-  promise = _gum_quick_socket_connect_start (parent, family,
+  promise = _gum_quick_socket_connect_start (parent, call, family,
       host != NULL ? host : "localhost", (guint16) port, NULL, keep_alive,
-      tls_cfg, &cancel);
+      tls_cfg);
   g_free (host);
   return promise;
 
 fail:
   g_free (host);
   _gum_quick_tls_config_unref (tls_cfg);
-  _gum_quick_cancel_options_clear (ctx, core, &cancel);
   return JS_EXCEPTION;
 }
 
 static JSValue
-gum_quick_connect_build (JSContext * ctx,
-                         GumQuickCore * core,
-                         gpointer user_data)
-{
-  GumQuickConnectData * data = user_data;
-  GSocketConnection * connection = g_steal_pointer (&data->connection);
-
-  return _gum_quick_socket_wrap_resource (ctx,
-      data->parent->socket_connection_class, connection,
-      _gum_quick_io_stream_get_ops (),
-      GUM_QUICK_RESOURCE_FLAG_PARENT_CLOSES_CHILDREN, core);
-}
-
-static void
-gum_quick_connect_finish (GSocketClient * client,
+gum_quick_connect_finish (GumQuickPromise * promise,
+                          JSContext * ctx,
+                          GObject * source,
                           GAsyncResult * result,
-                          GumQuickPromise * p)
+                          gpointer op_data)
 {
-  GumQuickConnectData * data = gum_quick_promise_get_user_data (p);
+  GumQuickConnectData * data = op_data;
+  GumQuickCore * core = JS_GetContextOpaque (ctx);
   GError * error = NULL;
   GSocketConnection * connection;
 
-  connection = g_socket_client_connect_finish (client, result, &error);
+  (void) promise;
+  connection = g_socket_client_connect_finish (G_SOCKET_CLIENT (source),
+      result, &error);
   if (error != NULL)
   {
     g_clear_object (&connection);
-    _gum_quick_promise_reject_take_error (p, &error);
-    gum_quick_promise_unref (p);
-    return;
+    return gum_quick_throw_error (ctx, &error);
   }
 
   if (data->keep_alive)
@@ -795,9 +765,10 @@ gum_quick_connect_finish (GSocketClient * client,
       g_socket_set_keepalive (sock, TRUE);
   }
 
-  data->connection = connection;
-  _gum_quick_promise_complete_in_scope (p, gum_quick_connect_build, data);
-  gum_quick_promise_unref (p);
+  return _gum_quick_socket_wrap_resource (ctx,
+      data->parent->socket_connection_class, connection,
+      _gum_quick_io_stream_get_ops (),
+      GUM_QUICK_RESOURCE_FLAG_PARENT_CLOSES_CHILDREN, core);
 }
 
 /* ── SocketListener ──────────────────────────────────────────────────────── */
@@ -862,22 +833,27 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_listener_accept)
 {
   GumQuickResource * self;
   JSValue options_val = JS_UNDEFINED;
-  GumQuickAsyncCancel cancel;
   GumQuickTlsConfig * tls_cfg;
-  GumQuickPromise * p;
+  GumQuickPromise * p = NULL;
   JSValue promise;
+
+  GUMJS_MAKE_CALL (call);
 
   if (!gum_quick_socket_listener_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "|v", &options_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
-    return JS_EXCEPTION;
 
-  p = _gum_quick_promise_new (core, self, &cancel,
-      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
-  if (p == NULL)
-    return JS_EXCEPTION;
+  {
+    const GumQuickPromiseOptions popts = {
+      .resource = self,
+      .js_options = &options_val,
+      .flags = GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH,
+    };
+    promise = gum_quick_call_new_promise (call, &popts, &p);
+    if (p == NULL)
+      return promise;
+  }
 
   tls_cfg = g_object_get_data (G_OBJECT (self->handle), "gum-tls-config");
   if (tls_cfg != NULL)
@@ -905,21 +881,6 @@ gum_quick_accept_data_free (gpointer ptr)
   g_slice_free (GumQuickAcceptData, data);
 }
 
-static JSValue
-gum_quick_accept_build (JSContext * ctx,
-                        GumQuickCore * core,
-                        gpointer user_data)
-{
-  GSocketConnection ** conn_slot = user_data;
-  GSocketConnection * connection = g_steal_pointer (conn_slot);
-  GumQuickSocket * parent = _gum_quick_socket_get_module (core);
-
-  return _gum_quick_socket_wrap_resource (ctx,
-      parent->socket_connection_class, connection,
-      _gum_quick_io_stream_get_ops (),
-      GUM_QUICK_RESOURCE_FLAG_PARENT_CLOSES_CHILDREN, core);
-}
-
 static void
 gum_quick_accept_deliver (GumQuickPromise * p,
                           GSocketConnection * connection,
@@ -933,7 +894,27 @@ gum_quick_accept_deliver (GumQuickPromise * p,
     return;
   }
 
-  _gum_quick_promise_complete_in_scope (p, gum_quick_accept_build, &connection);
+  {
+    GumQuickVm * vm = gum_quick_promise_get_vm (p);
+    if (vm != NULL)
+    {
+      g_autoptr (GumQuickScope) scope = gum_quick_scope_enter (vm);
+      if (scope != NULL)
+      {
+        JSContext * ctx = gum_quick_vm_get_js_context (vm);
+        GumQuickCore * core = JS_GetContextOpaque (ctx);
+        GumQuickSocket * parent = _gum_quick_socket_get_module (core);
+        JSValue val = _gum_quick_socket_wrap_resource (ctx,
+            parent->socket_connection_class, g_steal_pointer (&connection),
+            _gum_quick_io_stream_get_ops (),
+            GUM_QUICK_RESOURCE_FLAG_PARENT_CLOSES_CHILDREN, core);
+        if (JS_IsException (val))
+          gum_quick_promise_reject_js (p, JS_GetException (ctx));
+        else
+          gum_quick_promise_resolve_js (p, val);
+      }
+    }
+  }
   g_clear_object (&connection);
   gum_quick_promise_unref (p);
 }
@@ -1036,7 +1017,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_socket_connection_set_no_delay)
   }
 
   if (!g_socket_set_option (sock, IPPROTO_TCP, TCP_NODELAY, no_delay, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   return JS_DupValue (ctx, this_val);
 }
@@ -1293,9 +1274,8 @@ _gum_quick_gsocket_address_to_js (JSContext * ctx,
     ip_val = JS_NewString (ctx, ip != NULL ? ip : "");
     g_free (ip);
     if (JS_IsException (ip_val) ||
-        JS_DefinePropertyValue (ctx, obj, GUM_QUICK_CORE_ATOM (core, ip),
-            ip_val, JS_PROP_C_W_E) < 0 ||
-        JS_DefinePropertyValue (ctx, obj, GUM_QUICK_CORE_ATOM (core, port),
+        JS_DefinePropertyValueStr (ctx, obj, "ip", ip_val, JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueStr (ctx, obj, "port",
             JS_NewInt32 (ctx, g_inet_socket_address_get_port (iaddr)),
             JS_PROP_C_W_E) < 0)
     {
@@ -1330,32 +1310,25 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_resolve)
 {
   const gchar * host;
   JSValue options_val = JS_UNDEFINED;
-  JSValueConst plain_opts;
-  GumQuickAsyncCancel cancel;
+  JSValueConst plain_opts = JS_UNDEFINED;
   gchar * family_str = NULL;
   GResolverNameLookupFlags flags = G_RESOLVER_NAME_LOOKUP_FLAGS_DEFAULT;
-  GumQuickPromise * p;
+  GumQuickPromise * p = NULL;
   JSValue promise;
   GResolver * resolver;
 
+  GUMJS_MAKE_CALL (call);
+
   if (!_gum_quick_args_parse (args, "s|v", &host, &options_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
+  if (!gum_quick_call_parse_options (call, options_val, &plain_opts))
     return JS_EXCEPTION;
 
   if (host[0] == '\0')
-  {
-    _gum_quick_cancel_options_clear (ctx, core, &cancel);
     return _gum_quick_throw_literal (ctx, "host must not be empty");
-  }
 
-  plain_opts = _gum_quick_cancel_options_plain_object (ctx, options_val,
-      &cancel);
-  if (!_gum_quick_opt_string (ctx, plain_opts, "family", &family_str))
-  {
-    _gum_quick_cancel_options_clear (ctx, core, &cancel);
+  if (!gum_quick_opt_string (ctx, plain_opts, "family", &family_str))
     return JS_EXCEPTION;
-  }
 
   if (family_str != NULL)
   {
@@ -1366,40 +1339,56 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_resolve)
     else
     {
       g_free (family_str);
-      _gum_quick_cancel_options_clear (ctx, core, &cancel);
       return _gum_quick_throw_literal (ctx,
           "invalid family (expected 'ipv4' or 'ipv6')");
     }
     g_free (family_str);
   }
 
-  p = _gum_quick_promise_new (core, NULL, &cancel,
-      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
+  promise = gum_quick_call_new_gio_promise (call, NULL,
+      gum_quick_resolve_finish, NULL, NULL, NULL, &p);
   if (p == NULL)
-    return JS_EXCEPTION;
+    return promise;
 
   resolver = g_resolver_get_default ();
   g_resolver_lookup_by_name_with_flags_async (resolver, host, flags,
       gum_quick_promise_get_cancellable (p),
-      (GAsyncReadyCallback) gum_quick_resolve_finish, p);
+      gum_quick_promise_gio_callback, p);
   g_object_unref (resolver);
 
   return promise;
 }
 
 static JSValue
-gum_quick_resolve_build (JSContext * ctx,
-                         GumQuickCore * core,
-                         gpointer user_data)
+gum_quick_resolve_finish (GumQuickPromise * promise,
+                          JSContext * ctx,
+                          GObject * source,
+                          GAsyncResult * result,
+                          gpointer op_data)
 {
-  GList ** addrs_slot = user_data;
-  GList * addrs = *addrs_slot;
-  JSValue arr = JS_NewArray (ctx);
+  GList * addrs;
+  GError * error = NULL;
+  JSValue arr;
   guint32 idx = 0;
 
-  (void) core;
+  (void) promise;
+  (void) op_data;
+  addrs = g_resolver_lookup_by_name_with_flags_finish (G_RESOLVER (source),
+      result, &error);
+  if (error != NULL)
+  {
+    if (addrs != NULL)
+      g_resolver_free_addresses (addrs);
+    return gum_quick_throw_error (ctx, &error);
+  }
+
+  arr = JS_NewArray (ctx);
   if (JS_IsException (arr))
+  {
+    if (addrs != NULL)
+      g_resolver_free_addresses (addrs);
     return JS_EXCEPTION;
+  }
 
   for (GList * cur = addrs; cur != NULL; cur = cur->next)
   {
@@ -1410,71 +1399,49 @@ gum_quick_resolve_build (JSContext * ctx,
         JS_DefinePropertyValueUint32 (ctx, arr, idx++, s, JS_PROP_C_W_E) < 0)
     {
       JS_FreeValue (ctx, arr);
+      if (addrs != NULL)
+        g_resolver_free_addresses (addrs);
       return JS_EXCEPTION;
     }
   }
-  return arr;
-}
 
-static void
-gum_quick_resolve_finish (GObject * source,
-                          GAsyncResult * result,
-                          GumQuickPromise * p)
-{
-  GList * addrs;
-  GError * error = NULL;
-
-  addrs = g_resolver_lookup_by_name_with_flags_finish (G_RESOLVER (source),
-      result, &error);
-  if (error != NULL)
-  {
-    if (addrs != NULL)
-      g_resolver_free_addresses (addrs);
-    _gum_quick_promise_reject_take_error (p, &error);
-    gum_quick_promise_unref (p);
-    return;
-  }
-
-  _gum_quick_promise_complete_in_scope (p, gum_quick_resolve_build, &addrs);
   if (addrs != NULL)
     g_resolver_free_addresses (addrs);
-  gum_quick_promise_unref (p);
+  return arr;
 }
 
 GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_reverse_resolve)
 {
   const gchar * ip;
   JSValue options_val = JS_UNDEFINED;
-  GumQuickAsyncCancel cancel;
   GInetAddress * addr;
-  GumQuickPromise * p;
+  GumQuickPromise * p = NULL;
   JSValue promise;
   GResolver * resolver;
 
+  GUMJS_MAKE_CALL (call);
+
   if (!_gum_quick_args_parse (args, "s|v", &ip, &options_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
+  if (!gum_quick_call_parse_options (call, options_val, NULL))
     return JS_EXCEPTION;
 
   addr = g_inet_address_new_from_string (ip);
   if (addr == NULL)
-  {
-    _gum_quick_cancel_options_clear (ctx, core, &cancel);
-    return _gum_quick_throw (ctx, "invalid IP address '%s'", ip);
-  }
+    return gum_quick_throw (ctx, "invalid IP address '%s'", ip);
 
-  p = _gum_quick_promise_new (core, NULL, &cancel,
-      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
+  promise = gum_quick_call_new_gio_promise (call, NULL,
+      gum_quick_reverse_resolve_finish, NULL, NULL, NULL, &p);
   if (p == NULL)
   {
     g_object_unref (addr);
-    return JS_EXCEPTION;
+    return promise;
   }
 
   resolver = g_resolver_get_default ();
   g_resolver_lookup_by_address_async (resolver, addr,
       gum_quick_promise_get_cancellable (p),
-      (GAsyncReadyCallback) gum_quick_reverse_resolve_finish, p);
+      gum_quick_promise_gio_callback, p);
   g_object_unref (resolver);
   g_object_unref (addr);
 
@@ -1482,34 +1449,21 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_reverse_resolve)
 }
 
 static JSValue
-gum_quick_reverse_resolve_build (JSContext * ctx,
-                                 GumQuickCore * core,
-                                 gpointer user_data)
-{
-  const gchar * hostname = user_data;
-  (void) core;
-  return JS_NewString (ctx, hostname);
-}
-
-static void
-gum_quick_reverse_resolve_finish (GObject * source,
+gum_quick_reverse_resolve_finish (GumQuickPromise * promise,
+                                  JSContext * ctx,
+                                  GObject * source,
                                   GAsyncResult * result,
-                                  GumQuickPromise * p)
+                                  gpointer op_data)
 {
   gchar * hostname;
   GError * error = NULL;
 
+  (void) promise;
+  (void) op_data;
   hostname = g_resolver_lookup_by_address_finish (G_RESOLVER (source), result,
       &error);
   if (hostname == NULL)
-  {
-    _gum_quick_promise_reject_take_error (p, &error);
-    gum_quick_promise_unref (p);
-    return;
-  }
+    return gum_quick_throw_error (ctx, &error);
 
-  _gum_quick_promise_complete_in_scope (p, gum_quick_reverse_resolve_build,
-      hostname);
-  g_free (hostname);
-  gum_quick_promise_unref (p);
+  return gum_quick_string_take_to_js (ctx, hostname);
 }

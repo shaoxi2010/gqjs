@@ -44,7 +44,7 @@ static const GumQuickResourceOps gum_quick_file_monitor_ops =
 static const JSClassDef gumjs_file_monitor_def =
 {
   .class_name = "FileMonitor",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static const JSCFunctionListEntry gumjs_file_monitor_entries[] =
@@ -64,7 +64,7 @@ _gum_quick_file_monitor_init (GumQuickFileMonitorModule * self,
   JSValue fs_obj, proto;
 
   self->core = core;
-  _gum_quick_core_store_module_data (core, "file_monitor", self);
+  _gum_quick_core_set_module_data (core, "file-monitor", self);
 
   _gum_quick_create_class (ctx, &gumjs_file_monitor_def, core,
       &self->monitor_class, &proto);
@@ -97,18 +97,10 @@ _gum_quick_file_monitor_finalize (GumQuickFileMonitorModule * self)
   (void) self;
 }
 
-gboolean
-_gum_quick_file_monitor_has_pending_activity (GumQuickFileMonitorModule * self)
-{
-  /* Keep-alive accounting is handled centrally by GumQuickResource. */
-  (void) self;
-  return FALSE;
-}
-
 static GumQuickFileMonitorModule *
 gumjs_get_parent_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "file_monitor");
+  return _gum_quick_core_get_module_data (core, "file-monitor");
 }
 
 static const gchar *
@@ -282,11 +274,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
   if (!_gum_quick_args_parse (args, "sF|O?", &path, &callback, &opts_val))
     return JS_EXCEPTION;
 
-  if (!_gum_quick_opt_bool (ctx, opts_val, "watchMoves", &watch_moves) ||
-      !_gum_quick_opt_bool (ctx, opts_val, "watchHardLinks",
+  if (!gum_quick_opt_bool (ctx, opts_val, "watchMoves", &watch_moves) ||
+      !gum_quick_opt_bool (ctx, opts_val, "watchHardLinks",
           &watch_hard_links) ||
-      !_gum_quick_opt_bool (ctx, opts_val, "watchMounts", &watch_mounts) ||
-      !_gum_quick_opt_int (ctx, opts_val, "rateLimit", &rate_limit,
+      !gum_quick_opt_bool (ctx, opts_val, "watchMounts", &watch_mounts) ||
+      !gum_quick_opt_int (ctx, opts_val, "rateLimit", &rate_limit,
           &has_rate_limit))
     return JS_EXCEPTION;
 
@@ -309,7 +301,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
   g_main_context_pop_thread_default (js_ctx);
 
   if (monitor == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   if (has_rate_limit)
     g_file_monitor_set_rate_limit (monitor, rate_limit);

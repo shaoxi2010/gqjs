@@ -127,7 +127,7 @@ _gum_quick_checksum_init (GumQuickChecksum * self,
 
   self->core = core;
 
-  _gum_quick_core_store_module_data (core, "checksum", self);
+  _gum_quick_core_set_module_data (core, "checksum", self);
 
   _gum_quick_create_class (ctx, &gumjs_checksum_def, core,
       &self->checksum_class, &proto);
@@ -171,7 +171,7 @@ _gum_quick_checksum_finalize (GumQuickChecksum * self)
 static GumQuickChecksum *
 gumjs_get_parent_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "checksum");
+  return _gum_quick_core_get_module_data (core, "checksum");
 }
 
 static void
@@ -479,7 +479,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_crypto_random_bytes)
   if (!gum_fill_random_bytes (buf, size, &error))
   {
     JS_FreeValue (ctx, res);
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   }
 
   return res;
@@ -523,7 +523,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_crypto_get_random_values)
   if (span.size > 0 && !gum_fill_random_bytes (span.data, span.size, &error))
   {
     _gum_quick_buffer_span_release (ctx, &span);
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   }
 
   _gum_quick_buffer_span_release (ctx, &span);
@@ -665,8 +665,8 @@ gum_checksum_digest_to_ab (JSContext * ctx,
   guint8 * data = g_malloc0 (length);
 
   g_checksum_get_digest (handle, data, &length);
-  return _gum_quick_array_buffer_new_external (ctx, core, data, length,
-      _gum_quick_array_buffer_free, data, TRUE, TRUE);
+  return gum_quick_array_buffer_new_external (ctx, data, length,
+      g_free, data, GUM_QUICK_AB_FLAG_ACCOUNTED);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_checksum_get_digest)
@@ -816,8 +816,8 @@ GUMJS_DEFINE_FUNCTION (gumjs_hmac_get_digest)
   length = g_checksum_type_get_length (self->type);
   data = g_malloc0 (length);
   g_hmac_get_digest (self->handle, data, &length);
-  return _gum_quick_array_buffer_new_external (ctx, core, data, length,
-      _gum_quick_array_buffer_free, data, TRUE, TRUE);
+  return gum_quick_array_buffer_new_external (ctx, data, length,
+      g_free, data, GUM_QUICK_AB_FLAG_ACCOUNTED);
 }
 
 static GumChecksum *

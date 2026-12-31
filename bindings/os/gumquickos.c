@@ -19,7 +19,7 @@ _gum_quick_os_init (GumQuickOs * self,
 
   self->core = core;
   self->socket = socket;
-  _gum_quick_core_store_module_data (core, "os", self);
+  _gum_quick_core_set_module_data (core, "os", self);
 
   os_obj = JS_NewObject (ctx);
 #ifdef G_OS_UNIX
@@ -52,12 +52,6 @@ void
 _gum_quick_os_finalize (GumQuickOs * self)
 {
   _gum_quick_unix_signal_finalize (self);
-}
-
-gboolean
-_gum_quick_os_has_pending_activity (GumQuickOs * self)
-{
-  return _gum_quick_unix_signal_has_pending_activity (self);
 }
 
 gboolean

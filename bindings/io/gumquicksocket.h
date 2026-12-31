@@ -83,9 +83,9 @@ G_GNUC_INTERNAL JSValue _gum_quick_socket_listen_perform (
     GumQuickSocket * parent, GSocketAddress * address, guint16 port,
     const gchar * path, gint backlog, GumQuickTlsConfig * tls_cfg);
 G_GNUC_INTERNAL JSValue _gum_quick_socket_connect_start (
-    GumQuickSocket * parent, GSocketFamily family, const gchar * host,
-    guint16 port, GSocketConnectable * connectable, gboolean keep_alive,
-    GumQuickTlsConfig * tls_cfg, GumQuickAsyncCancel * cancel);
+    GumQuickSocket * parent, GumQuickCall * call, GSocketFamily family,
+    const gchar * host, guint16 port, GSocketConnectable * connectable,
+    gboolean keep_alive, GumQuickTlsConfig * tls_cfg);
 G_GNUC_INTERNAL JSValue _gum_quick_datagram_bind_perform (
     GumQuickSocket * parent, GSocketFamily family, GSocketAddress * address,
     gboolean reuse_address, gboolean broadcast, gboolean multicast_loopback,

@@ -94,7 +94,7 @@ _gum_quick_encoding_init (GumQuickGlib * self,
 static GumQuickGlib *
 gumjs_get_parent_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "glib");
+  return _gum_quick_core_get_module_data (core, "glib");
 }
 
 /* Trailing incomplete UTF-8 prefix length (0..3 bytes) for streaming chunks. */

@@ -250,7 +250,7 @@ gum_xml_read_bool_opt (JSContext * ctx,
     if (!JS_IsBool (v))
     {
       JS_FreeValue (ctx, v);
-      _gum_quick_throw (ctx, "option '%s' must be a boolean", key);
+      gum_quick_throw (ctx, "option '%s' must be a boolean", key);
       return FALSE;
     }
     *out_val = JS_ToBool (ctx, v) != 0;
@@ -276,7 +276,7 @@ gum_xml_read_max_depth_opt (JSContext * ctx,
         &depth))
     {
       JS_FreeValue (ctx, v);
-      _gum_quick_throw (ctx,
+      gum_quick_throw (ctx,
           "option 'maxDepth' must be an integer between 1 and %u",
           GUM_XML_MAX_DEPTH_LIMIT);
       return FALSE;
@@ -379,7 +379,7 @@ gum_xml_parse_stringify_options (JSContext * ctx,
       {
         JS_FreeCString (ctx, s);
         JS_FreeValue (ctx, indent_val);
-        _gum_quick_throw (ctx,
+        gum_quick_throw (ctx,
             "option 'indent' string must contain only spaces or tabs (<= %u bytes)",
             GUM_XML_MAX_INDENT_LEN);
         return FALSE;
@@ -794,7 +794,7 @@ gum_xml_parse_buffer (JSContext * ctx,
       g_clear_error (&error);
       return JS_EXCEPTION;
     }
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   }
 
   if (JS_IsUndefined (st.root))
@@ -853,18 +853,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_parse_file)
   if (g_stat (path, &st_buf) == 0 && S_ISREG (st_buf.st_mode) &&
       (guint64) st_buf.st_size > GUM_XML_MAX_FILE_BYTES)
   {
-    return _gum_quick_throw (ctx,
+    return gum_quick_throw (ctx,
         "XML file exceeds maximum supported size (%u bytes)",
         GUM_XML_MAX_FILE_BYTES);
   }
 
   if (!g_file_get_contents (path, &contents, &len, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   if (len > GUM_XML_MAX_FILE_BYTES)
   {
     g_free (contents);
-    return _gum_quick_throw (ctx,
+    return gum_quick_throw (ctx,
         "XML file exceeds maximum supported size (%u bytes)",
         GUM_XML_MAX_FILE_BYTES);
   }
@@ -1137,7 +1137,7 @@ gum_xml_read_handler (JSContext * ctx,
   if (!JS_IsFunction (ctx, v))
   {
     JS_FreeValue (ctx, v);
-    _gum_quick_throw (ctx, "handler '%s' must be a function", name);
+    gum_quick_throw (ctx, "handler '%s' must be a function", name);
     return FALSE;
   }
 
@@ -1223,7 +1223,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_xml_parse_stream)
     return JS_Throw (ctx, st.js_exception);
   }
   if (!ok)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   if (!st.seen_root)
     return _gum_quick_throw_literal (ctx, "XML document has no root element");
 
@@ -1418,7 +1418,7 @@ gum_xml_stringify_attributes (JSContext * ctx,
 
     if (!gum_xml_is_valid_name (key, key_len))
     {
-      _gum_quick_throw (ctx, "invalid XML attribute name '%s'", key);
+      gum_quick_throw (ctx, "invalid XML attribute name '%s'", key);
       JS_FreeCString (ctx, key);
       goto fail;
     }
@@ -1477,7 +1477,7 @@ gum_xml_stringify_element (JSContext * ctx,
 
   if (depth >= opts->max_depth)
   {
-    _gum_quick_throw (ctx, "maximum XML nesting depth (%u) exceeded",
+    gum_quick_throw (ctx, "maximum XML nesting depth (%u) exceeded",
         opts->max_depth);
     return FALSE;
   }
@@ -1502,7 +1502,7 @@ gum_xml_stringify_element (JSContext * ctx,
     goto beach;
   if (!gum_xml_is_valid_name (name, name_len))
   {
-    _gum_quick_throw (ctx, "invalid XML element name '%s'", name);
+    gum_quick_throw (ctx, "invalid XML element name '%s'", name);
     goto beach;
   }
 
@@ -1517,6 +1517,7 @@ gum_xml_stringify_element (JSContext * ctx,
   /* Snapshot children in one pass to avoid Proxy/getter TOCTOU inconsistencies. */
   if (!JS_IsUndefined (children_val) && !JS_IsNull (children_val))
   {
+    int64_t child_len64 = 0;
     guint child_len = 0;
 
     if (!JS_IsArray (children_val))
@@ -1524,14 +1525,15 @@ gum_xml_stringify_element (JSContext * ctx,
       _gum_quick_throw_literal (ctx, "element 'children' must be an array");
       goto beach;
     }
-    if (!_gum_quick_array_get_length (ctx, children_val, core, &child_len))
+    if (JS_GetLength (ctx, children_val, &child_len64) < 0)
       goto beach;
-    if (child_len > GUM_XML_MAX_CHILDREN)
+    if (child_len64 > GUM_XML_MAX_CHILDREN)
     {
-      _gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
+      gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
           GUM_XML_MAX_CHILDREN);
       goto beach;
     }
+    child_len = (guint) child_len64;
 
     if (child_len > 0)
     {
@@ -1778,13 +1780,17 @@ gum_xml_find_children (JSContext * ctx,
     return find_all ? result : JS_NULL;
   }
 
-  if (!_gum_quick_array_get_length (ctx, children_val, core, &len))
-    goto fail;
-  if (len > GUM_XML_MAX_CHILDREN)
   {
-    _gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
-        GUM_XML_MAX_CHILDREN);
-    goto fail;
+    int64_t len64 = 0;
+    if (JS_GetLength (ctx, children_val, &len64) < 0)
+      goto fail;
+    if (len64 > GUM_XML_MAX_CHILDREN)
+    {
+      gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
+          GUM_XML_MAX_CHILDREN);
+      goto fail;
+    }
+    len = (guint) len64;
   }
 
   for (guint i = 0; i < len; i++)
@@ -1891,7 +1897,7 @@ gum_xml_collect_text (JSContext * ctx,
 
   if (depth >= max_depth)
   {
-    _gum_quick_throw (ctx, "maximum XML nesting depth (%u) exceeded",
+    gum_quick_throw (ctx, "maximum XML nesting depth (%u) exceeded",
         max_depth);
     return FALSE;
   }
@@ -1920,17 +1926,21 @@ gum_xml_collect_text (JSContext * ctx,
     return TRUE;
   }
 
-  if (!_gum_quick_array_get_length (ctx, children_val, core, &len))
   {
-    JS_FreeValue (ctx, children_val);
-    return FALSE;
-  }
-  if (len > GUM_XML_MAX_CHILDREN)
-  {
-    JS_FreeValue (ctx, children_val);
-    _gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
-        GUM_XML_MAX_CHILDREN);
-    return FALSE;
+    int64_t len64 = 0;
+    if (JS_GetLength (ctx, children_val, &len64) < 0)
+    {
+      JS_FreeValue (ctx, children_val);
+      return FALSE;
+    }
+    if (len64 > GUM_XML_MAX_CHILDREN)
+    {
+      JS_FreeValue (ctx, children_val);
+      gum_quick_throw (ctx, "element 'children' exceeds maximum length (%u)",
+          GUM_XML_MAX_CHILDREN);
+      return FALSE;
+    }
+    len = (guint) len64;
   }
 
   for (guint i = 0; i < len; i++)

@@ -53,8 +53,8 @@ GUMJS_DECLARE_FUNCTION (gumjs_key_file_set_comment)
 GUMJS_DECLARE_FUNCTION (gumjs_key_file_save_sync)
 GUMJS_DECLARE_FUNCTION (gumjs_key_file_save)
 
-static void gum_quick_key_file_save_finish (GObject * source,
-    GAsyncResult * result, GumQuickPromise * p);
+static JSValue gum_quick_key_file_save_finish (GumQuickPromise * promise,
+    JSContext * ctx, GObject * source, GAsyncResult * result, gpointer op_data);
 
 static const JSClassDef gumjs_key_file_def =
 {
@@ -124,7 +124,7 @@ _gum_quick_key_file_init (GumQuickGlib * self,
 static GumQuickGlib *
 gumjs_get_glib_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "glib");
+  return _gum_quick_core_get_module_data (core, "glib");
 }
 
 static gboolean
@@ -164,8 +164,8 @@ gum_key_file_parse_load_flags (JSContext * ctx,
   gboolean keep_translations = TRUE;
   GKeyFileFlags flags = G_KEY_FILE_NONE;
 
-  if (!_gum_quick_opt_bool (ctx, opts_val, "keepComments", &keep_comments) ||
-      !_gum_quick_opt_bool (ctx, opts_val, "keepTranslations",
+  if (!gum_quick_opt_bool (ctx, opts_val, "keepComments", &keep_comments) ||
+      !gum_quick_opt_bool (ctx, opts_val, "keepTranslations",
           &keep_translations))
     return FALSE;
 
@@ -192,7 +192,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_load_from_file)
   if (!gum_key_file_parse_load_flags (ctx, opts_val, &flags))
     return JS_EXCEPTION;
   if (!g_key_file_load_from_file (self, path, flags, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_DupValue (ctx, this_val);
 }
 
@@ -210,7 +210,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_load_from_data)
   if (!gum_key_file_parse_load_flags (ctx, opts_val, &flags))
     return JS_EXCEPTION;
   if (!g_key_file_load_from_data (self, data, (gsize) -1, flags, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_DupValue (ctx, this_val);
 }
 
@@ -225,7 +225,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_to_data)
     return JS_EXCEPTION;
   raw = g_key_file_to_data (self, &len, &error);
   if (raw == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   res = JS_NewStringLen (ctx, raw, len);
   g_free (raw);
   return res;
@@ -275,7 +275,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_keys)
     return JS_EXCEPTION;
   keys = g_key_file_get_keys (self, group, &len, &error);
   if (keys == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   res = _gum_quick_strv_to_js_array (ctx,
       (const gchar * const *) keys, (gssize) len);
   g_strfreev (keys);
@@ -314,7 +314,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_remove_group)
   if (!_gum_quick_args_parse (args, "s", &group))
     return JS_EXCEPTION;
   if (!g_key_file_remove_group (self, group, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_UNDEFINED;
 }
 
@@ -328,7 +328,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_remove_key)
   if (!_gum_quick_args_parse (args, "ss", &group, &key))
     return JS_EXCEPTION;
   if (!g_key_file_remove_key (self, group, key, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_UNDEFINED;
 }
 
@@ -352,7 +352,7 @@ gum_key_file_validate_group (JSContext * ctx,
   return TRUE;
 
 invalid:
-  _gum_quick_throw (ctx, "invalid KeyFile group name '%s'", group);
+  gum_quick_throw (ctx, "invalid KeyFile group name '%s'", group);
   return FALSE;
 }
 
@@ -399,7 +399,7 @@ gum_key_file_validate_key (JSContext * ctx,
   return TRUE;
 
 invalid:
-  _gum_quick_throw (ctx, "invalid KeyFile key name '%s'", key);
+  gum_quick_throw (ctx, "invalid KeyFile key name '%s'", key);
   return FALSE;
 }
 
@@ -422,7 +422,7 @@ gum_key_file_validate_locale (JSContext * ctx,
   return TRUE;
 
 invalid:
-  _gum_quick_throw (ctx, "invalid KeyFile locale '%s'", locale);
+  gum_quick_throw (ctx, "invalid KeyFile locale '%s'", locale);
   return FALSE;
 }
 
@@ -440,7 +440,7 @@ gum_key_file_handle_error (JSContext * ctx,
     g_clear_error (error);
     return JS_DupValue (ctx, def_val);
   }
-  return _gum_quick_throw_error (ctx, error);
+  return gum_quick_throw_error (ctx, error);
 }
 
 GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_string)
@@ -704,7 +704,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_remove_comment)
     return _gum_quick_throw_literal (ctx, "key requires a group name");
 
   if (!g_key_file_remove_comment (self, group, key, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_DupValue (ctx, this_val);
 }
 
@@ -742,7 +742,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_get_comment)
 
   comment = g_key_file_get_comment (self, group, key, &error);
   if (error != NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   if (comment == NULL)
     return JS_NULL;
 
@@ -759,7 +759,7 @@ gum_key_file_validate_utf8_text (JSContext * ctx,
   if (!_gum_quick_utf8_validate ((const guint8 *) text, strlen (text),
       GUM_UTF8_VALIDATE_NO_NUL, NULL))
   {
-    _gum_quick_throw (ctx, "invalid UTF-8 in KeyFile %s", what);
+    gum_quick_throw (ctx, "invalid UTF-8 in KeyFile %s", what);
     return FALSE;
   }
   return TRUE;
@@ -871,12 +871,16 @@ gum_key_file_prepare_set_list (JSContext * ctx,
   if (!gum_key_file_validate_group (ctx, *out_group) ||
       !gum_key_file_validate_key (ctx, *out_key))
     return FALSE;
-  if (!_gum_quick_array_get_length (ctx, *out_arr, core, out_len))
-    return FALSE;
-  if (*out_len > GUM_KEY_FILE_MAX_INT_LIST)
   {
-    _gum_quick_throw_literal (ctx, "array too large");
-    return FALSE;
+    int64_t len64 = 0;
+    if (JS_GetLength (ctx, *out_arr, &len64) < 0)
+      return FALSE;
+    if (len64 > GUM_KEY_FILE_MAX_INT_LIST)
+    {
+      _gum_quick_throw_literal (ctx, "array too large");
+      return FALSE;
+    }
+    *out_len = (guint) len64;
   }
   return TRUE;
 }
@@ -991,7 +995,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_locale_string)
       !gum_key_file_validate_utf8_text (ctx, val, "locale string"))
     return JS_EXCEPTION;
   if (strchr (key, '[') != NULL)
-    return _gum_quick_throw (ctx,
+    return gum_quick_throw (ctx,
         "key '%s' must not already contain a '[locale]' suffix", key);
   g_key_file_set_locale_string (self, group, key, locale, val);
   return JS_DupValue (ctx, this_val);
@@ -1025,7 +1029,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_set_comment)
     return JS_EXCEPTION;
 
   if (!g_key_file_set_comment (self, group, key, comment, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_DupValue (ctx, this_val);
 }
 
@@ -1039,7 +1043,7 @@ GUMJS_DEFINE_FUNCTION (gumjs_key_file_save_sync)
   if (!_gum_quick_args_parse (args, "s", &path))
     return JS_EXCEPTION;
   if (!g_key_file_save_to_file (self, path, &error))
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   return JS_UNDEFINED;
 }
 
@@ -1048,8 +1052,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_key_file_save)
   GKeyFile * self;
   const gchar * path;
   JSValue options_val = JS_UNDEFINED;
-  JSValueConst plain_opts;
-  GumQuickAsyncCancel cancel;
+  JSValueConst plain_opts = JS_UNDEFINED;
   gboolean make_backup = FALSE;
   gboolean is_private = FALSE;
   GFileCreateFlags create_flags = G_FILE_CREATE_REPLACE_DESTINATION;
@@ -1057,66 +1060,60 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_key_file_save)
   GError * error = NULL;
   gchar * raw;
   GBytes * bytes;
-  GumQuickPromise * p;
+  GumQuickPromise * p = NULL;
   JSValue promise;
   GFile * file;
+
+  GUMJS_MAKE_CALL (call);
 
   if (!gum_key_file_get (ctx, this_val, core, &self))
     return JS_EXCEPTION;
   if (!_gum_quick_args_parse (args, "s|v", &path, &options_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_cancel_options_parse (ctx, options_val, core, &cancel))
+  if (!gum_quick_call_parse_options (call, options_val, &plain_opts))
     return JS_EXCEPTION;
-
-  plain_opts = _gum_quick_cancel_options_plain_object (ctx, options_val,
-      &cancel);
-  if (!_gum_quick_opt_bool (ctx, plain_opts, "makeBackup", &make_backup) ||
-      !_gum_quick_opt_bool (ctx, plain_opts, "private", &is_private))
-  {
-    _gum_quick_cancel_options_clear (ctx, core, &cancel);
+  if (!gum_quick_opt_bool (ctx, plain_opts, "makeBackup", &make_backup) ||
+      !gum_quick_opt_bool (ctx, plain_opts, "private", &is_private))
     return JS_EXCEPTION;
-  }
   if (is_private)
     create_flags |= G_FILE_CREATE_PRIVATE;
 
   raw = g_key_file_to_data (self, &len, &error);
   if (raw == NULL)
-  {
-    _gum_quick_cancel_options_clear (ctx, core, &cancel);
-    return _gum_quick_throw_error (ctx, &error);
-  }
+    return gum_quick_throw_error (ctx, &error);
 
-  p = _gum_quick_promise_new (core, NULL, &cancel,
-      GUM_QUICK_PROMISE_FLAG_DRAIN_ON_FLUSH, &promise);
+  promise = gum_quick_call_new_gio_promise (call, NULL,
+      gum_quick_key_file_save_finish, NULL, NULL, NULL, &p);
   if (p == NULL)
   {
     g_free (raw);
-    return JS_EXCEPTION;
+    return promise;
   }
 
   bytes = g_bytes_new_take (raw, len);
   file = g_file_new_for_path (path);
   g_file_replace_contents_bytes_async (file, bytes, NULL, make_backup,
       create_flags, gum_quick_promise_get_cancellable (p),
-      (GAsyncReadyCallback) gum_quick_key_file_save_finish, p);
+      gum_quick_promise_gio_callback, p);
   g_object_unref (file);
   g_bytes_unref (bytes);
 
   return promise;
 }
 
-static void
-gum_quick_key_file_save_finish (GObject * source,
+static JSValue
+gum_quick_key_file_save_finish (GumQuickPromise * promise,
+                                JSContext * ctx,
+                                GObject * source,
                                 GAsyncResult * result,
-                                GumQuickPromise * p)
+                                gpointer op_data)
 {
   GError * error = NULL;
 
-  g_file_replace_contents_finish (G_FILE (source), result, NULL, &error);
+  (void) promise;
+  (void) op_data;
+  if (!g_file_replace_contents_finish (G_FILE (source), result, NULL, &error))
+    return gum_quick_throw_error (ctx, &error);
 
-  if (error != NULL)
-    _gum_quick_promise_reject_take_error (p, &error);
-  else
-    gum_quick_promise_resolve_js (p, JS_UNDEFINED);
-  gum_quick_promise_unref (p);
+  return JS_UNDEFINED;
 }

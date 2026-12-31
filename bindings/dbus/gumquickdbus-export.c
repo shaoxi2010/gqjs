@@ -58,6 +58,8 @@ _gum_quick_dbus_export_flush_invocations (GumQuickDBus * self)
   {
     GumQuickDBusAsyncInv * ai = key;
     ai->module = NULL;
+    if (self->core != NULL)
+      _gum_quick_core_keepalive_dec (self->core);
     if (!ai->done && ai->invocation != NULL)
     {
       ai->done = TRUE;
@@ -182,8 +184,10 @@ dbus_async_inv_abandoned (gpointer user_data)
   if (ai == NULL)
     return;
 
-  if (ai->module != NULL && ai->module->pending_invocations != NULL)
-    g_hash_table_remove (ai->module->pending_invocations, ai);
+  if (ai->module != NULL && ai->module->pending_invocations != NULL &&
+      g_hash_table_remove (ai->module->pending_invocations, ai) &&
+      ai->module->core != NULL)
+    _gum_quick_core_keepalive_dec (ai->module->core);
   ai->module = NULL;
   if (!ai->done && ai->invocation != NULL)
   {
@@ -372,8 +376,8 @@ dbus_take_js_exception_message (JSContext * ctx,
 
 static void
 on_exported_promise_settled (JSContext * ctx,
-                             gboolean is_reject,
                              JSValueConst arg,
+                             gboolean is_reject,
                              gpointer user_data)
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
@@ -386,8 +390,10 @@ on_exported_promise_settled (JSContext * ctx,
   if (!ai->done)
   {
     ai->done = TRUE;
-    if (ai->module != NULL && ai->module->pending_invocations != NULL)
-      g_hash_table_remove (ai->module->pending_invocations, ai);
+    if (ai->module != NULL && ai->module->pending_invocations != NULL &&
+        g_hash_table_remove (ai->module->pending_invocations, ai) &&
+        ai->module->core != NULL)
+      _gum_quick_core_keepalive_dec (ai->module->core);
     ai->module = NULL;
 
     if (parent->flushing)
@@ -652,7 +658,7 @@ on_dbus_method_call (GDBusConnection * conn,
     goto out;
   }
 
-  if (JS_IsObject (ret) && JS_GetClassID (ret) != core->variant_class)
+  if (JS_IsObject (ret) && JS_GetClassID (ret) != core->variant->variant_class)
   {
     GumQuickDBusAsyncInv * ai = g_new0 (GumQuickDBusAsyncInv, 1);
     GumQuickAwaitResult await_res;
@@ -661,7 +667,10 @@ on_dbus_method_call (GDBusConnection * conn,
     ai->module = parent;
     ai->invocation = g_object_ref (inv);
     if (parent->pending_invocations != NULL)
+    {
       g_hash_table_add (parent->pending_invocations, ai);
+      _gum_quick_core_keepalive_inc (parent->core);
+    }
 
     await_res = _gum_quick_promise_await (ctx, ret,
         on_exported_promise_settled, dbus_async_inv_abandoned, ai);
@@ -670,8 +679,9 @@ on_dbus_method_call (GDBusConnection * conn,
 
     /* get then() or .then() may have flushed/unexported this invocation synchronously. */
     was_done = ai->done;
-    if (parent->pending_invocations != NULL)
-      g_hash_table_remove (parent->pending_invocations, ai);
+    if (parent->pending_invocations != NULL &&
+        g_hash_table_remove (parent->pending_invocations, ai))
+      _gum_quick_core_keepalive_dec (parent->core);
     g_clear_object (&ai->invocation);
     g_free (ai);
 
@@ -1152,18 +1162,18 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_export_object)
   if (!_gum_quick_args_parse (args, "ssO", &path, &xml, &handlers))
     return JS_EXCEPTION;
   if (!g_variant_is_object_path (path))
-    return _gum_quick_throw (ctx, "invalid D-Bus object path '%s'", path);
+    return gum_quick_throw (ctx, "invalid D-Bus object path '%s'", path);
   if (parent->flushing)
     return _gum_quick_throw_literal (ctx, "script is unloading");
 
   node = g_dbus_node_info_new_for_xml (xml, &error);
   if (node == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   if (!gum_dbus_validate_node_info (node, &error))
   {
     g_dbus_node_info_unref (node);
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   }
 
   ex = g_new0 (GumQuickDBusExport, 1);
@@ -1173,27 +1183,25 @@ GUMJS_DEFINE_FUNCTION (gumjs_dbus_connection_export_object)
   ex->reg_ids = g_array_new (FALSE, FALSE, sizeof (guint));
   ex->handlers = JS_DupValue (ctx, handlers);
 
-  GUM_DBUS_WITH_JS_MAIN_CONTEXT (core, {
-    for (int i = 0; node->interfaces[i] != NULL; i++)
+  for (int i = 0; node->interfaces[i] != NULL; i++)
+  {
+    guint rid = g_dbus_connection_register_object (ex->base.conn, path,
+        node->interfaces[i], &gum_quick_dbus_vtable,
+        _gum_quick_dbus_slot_ref (ex), _gum_quick_dbus_slot_unref, &error);
+    if (rid == 0)
     {
-      guint rid = g_dbus_connection_register_object (ex->base.conn, path,
-          node->interfaces[i], &gum_quick_dbus_vtable,
-          _gum_quick_dbus_slot_ref (ex), _gum_quick_dbus_slot_unref, &error);
-      if (rid == 0)
-      {
-        _gum_quick_dbus_slot_unref (ex);
-        reg_ok = FALSE;
-        break;
-      }
-      g_array_append_val (ex->reg_ids, rid);
+      _gum_quick_dbus_slot_unref (ex);
+      reg_ok = FALSE;
+      break;
     }
-  });
+    g_array_append_val (ex->reg_ids, rid);
+  }
 
   if (!reg_ok)
   {
     _gum_quick_dbus_slot_detach (ex);
     if (error != NULL)
-      return _gum_quick_throw_error (ctx, &error);
+      return gum_quick_throw_error (ctx, &error);
     return _gum_quick_throw_literal (ctx, "failed to register D-Bus object");
   }
 

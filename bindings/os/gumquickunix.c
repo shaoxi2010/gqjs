@@ -26,8 +26,7 @@ GUMJS_DECLARE_FUNCTION (gumjs_unix_get_gid)
 GUMJS_DECLARE_FUNCTION (gumjs_unix_get_egid)
 GUMJS_DECLARE_FUNCTION (gumjs_unix_is_tty)
 GUMJS_DECLARE_FUNCTION (gumjs_unix_mmap)
-static void gum_quick_unix_mmap_ab_free (JSRuntime * rt, void * opaque,
-    void * ptr);
+static void gum_quick_unix_mmap_region_free (gpointer user_data);
 
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_unix_input_stream_construct)
 GUMJS_DECLARE_CONSTRUCTOR (gumjs_unix_output_stream_construct)
@@ -47,19 +46,19 @@ static const JSCFunctionListEntry gumjs_unix_entries[] =
 static const JSClassDef gumjs_unix_input_stream_def =
 {
   .class_name = "UnixInputStream",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static const JSClassDef gumjs_unix_output_stream_def =
 {
   .class_name = "UnixOutputStream",
-  .finalizer = gum_quick_resource_finalizer,
+  .finalizer = _gum_quick_resource_finalizer,
 };
 
 static GumQuickOs *
 gumjs_get_os_module (GumQuickCore * core)
 {
-  return _gum_quick_core_load_module_data (core, "os");
+  return _gum_quick_core_get_module_data (core, "os");
 }
 
 void
@@ -130,15 +129,19 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_is_tty)
   return JS_NewBool (ctx, isatty (fd) != 0);
 }
 
-static void
-gum_quick_unix_mmap_ab_free (JSRuntime * rt,
-                             void * opaque,
-                             void * ptr)
+typedef struct
 {
-  gsize len = GPOINTER_TO_SIZE (opaque);
-  (void) rt;
-  if (ptr != NULL && len > 0)
-    munmap (ptr, len);
+  void * addr;
+  gsize len;
+} GumQuickMmapRegion;
+
+static void
+gum_quick_unix_mmap_region_free (gpointer user_data)
+{
+  GumQuickMmapRegion * region = user_data;
+  if (region->addr != NULL && region->len > 0)
+    munmap (region->addr, region->len);
+  g_slice_free (GumQuickMmapRegion, region);
 }
 
 static JSValue
@@ -164,11 +167,10 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   struct stat st;
   size_t len;
   void * mapped;
-  JSValue ab;
 
   if (!_gum_quick_args_parse (args, "s|O?", &path, &opts_val))
     return JS_EXCEPTION;
-  if (!_gum_quick_opt_bool (ctx, opts_val, "readonly", &readonly))
+  if (!gum_quick_opt_bool (ctx, opts_val, "readonly", &readonly))
     return JS_EXCEPTION;
 
   /* O_NONBLOCK prevents hanging forever when opening an unconnected FIFO. */
@@ -233,9 +235,16 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   }
   close (fd);
 
-  ab = _gum_quick_array_buffer_new_external (ctx, core, (uint8_t *) mapped,
-      len, gum_quick_unix_mmap_ab_free, GSIZE_TO_POINTER (len), FALSE, FALSE);
-  return gum_quick_unix_mmap_finalize_ab (ctx, ab, readonly);
+  {
+    GumQuickMmapRegion * region = g_slice_new (GumQuickMmapRegion);
+    guint32 flags = GUM_QUICK_AB_FLAG_PINNED;
+    if (readonly)
+      flags |= GUM_QUICK_AB_FLAG_READONLY;
+    region->addr = mapped;
+    region->len = len;
+    return gum_quick_array_buffer_new_external (ctx, mapped, len,
+        gum_quick_unix_mmap_region_free, region, flags);
+  }
 }
 
 static JSValue
@@ -281,7 +290,7 @@ gum_quick_unix_stream_construct (JSContext * ctx,
   _gum_quick_resource_new (core, wrapper, stream,
       is_output ? _gum_quick_output_stream_get_ops ()
                 : _gum_quick_input_stream_get_ops (),
-      NULL, GUM_QUICK_RESOURCE_FLAG_NONE);
+      NULL, GUM_QUICK_RESOURCE_FLAG_SERIALIZED);
 
   return wrapper;
 }
@@ -312,7 +321,7 @@ gum_quick_unix_stream_ctor_args_parse (GumQuickArgs * args,
   }
 
   *auto_close = FALSE;
-  if (!_gum_quick_opt_bool (args->ctx, options, "autoClose", auto_close))
+  if (!gum_quick_opt_bool (args->ctx, options, "autoClose", auto_close))
     return FALSE;
 
   return TRUE;

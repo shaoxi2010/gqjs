@@ -39,7 +39,6 @@ G_GNUC_INTERNAL void _gum_quick_os_init (GumQuickOs * self, JSValue ns,
 G_GNUC_INTERNAL void _gum_quick_os_flush (GumQuickOs * self);
 G_GNUC_INTERNAL void _gum_quick_os_dispose (GumQuickOs * self);
 G_GNUC_INTERNAL void _gum_quick_os_finalize (GumQuickOs * self);
-G_GNUC_INTERNAL gboolean _gum_quick_os_has_pending_activity (GumQuickOs * self);
 
 G_GNUC_INTERNAL gboolean _gum_quick_os_has_signal_handler (GumQuickOs * self,
     gint signum, guint * out_dispatch_count);
@@ -60,8 +59,6 @@ G_GNUC_INTERNAL void _gum_quick_unix_signal_init (GumQuickOs * self,
     JSValue unix_obj, GumQuickCore * core);
 G_GNUC_INTERNAL void _gum_quick_unix_signal_flush (GumQuickOs * self);
 G_GNUC_INTERNAL void _gum_quick_unix_signal_finalize (GumQuickOs * self);
-G_GNUC_INTERNAL gboolean _gum_quick_unix_signal_has_pending_activity (
-    GumQuickOs * self);
 G_GNUC_INTERNAL gboolean _gum_quick_unix_signal_has_handler (GumQuickOs * self,
     gint signum, guint * out_dispatch_count);
 G_GNUC_INTERNAL gint _gum_quick_unix_signal_slot_index (gint signum);
