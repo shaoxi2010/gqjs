@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2025 Ole André Vadla Ravnås <oleavr@nowsecure.com>
+ * Copyright (C) 2020-2026 Ole André Vadla Ravnås <oleavr@nowsecure.com>
  *
  * Licence: wxWindows Library Licence, Version 3.1
  */
@@ -8,6 +8,22 @@
 #define __GUM_QUICK_MACROS_H__
 
 #include "gumquickvalue.h"
+
+/* Internal call frame: public GumQuickCall is strictly the first member
+ * (C11 §6.7.2.1p15 layout-compatible) so _args never leaks into public headers. */
+typedef struct _GumQuickCallFrame GumQuickCallFrame;
+
+struct _GumQuickCallFrame
+{
+  GumQuickCall pub;
+  GumQuickArgs * args;
+};
+
+static inline GumQuickArgs *
+_gum_quick_call_get_args (GumQuickCall * call)
+{
+  return (call != NULL) ? ((GumQuickCallFrame *) call)->args : NULL;
+}
 
 #define GUMJS_DECLARE_CONSTRUCTOR(N) \
     static JSValue N (JSContext * ctx, JSValueConst this_val, int argc, \
@@ -184,5 +200,20 @@
               JSValueConst this_val, \
               JSValueConst val, \
               GumQuickCore * core)
+
+/* Zero-allocation stack GumQuickCallFrame bridge for built-in GUMJS_DEFINE_* bindings.
+ * Declares `GumQuickCall * const <call_var>` pointing to the stack frame's public header. */
+#define GUMJS_MAKE_CALL(call_var) \
+    GumQuickCallFrame call_var##_frame_ = { \
+      .pub = { \
+        .vm = core->vm, \
+        .ctx = ctx, \
+        .this_val = this_val, \
+        .argc = args->count, \
+        .argv = args->elements, \
+      }, \
+      .args = args, \
+    }; \
+    GumQuickCall * const call_var = &call_var##_frame_.pub
 
 #endif

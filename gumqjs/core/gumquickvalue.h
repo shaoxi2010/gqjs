@@ -16,12 +16,53 @@ G_BEGIN_DECLS
 typedef struct _GumQuickArgs GumQuickArgs;
 typedef struct _GumQuickBufferSpan GumQuickBufferSpan;
 
+struct _GumQuickValueState
+{
+  GHashTable * subclasses;
+  JSClassID shared_array_buffer_class;
+  JSValue dv_buffer_getter;
+  JSValue dv_byte_offset_getter;
+  JSValue dv_byte_length_getter;
+};
+
+G_GNUC_INTERNAL void _gum_quick_value_init (GumQuickValueState * self,
+    JSContext * ctx, JSValue global_obj);
+G_GNUC_INTERNAL void _gum_quick_value_dispose (GumQuickValueState * self,
+    JSContext * ctx);
+G_GNUC_INTERNAL void _gum_quick_value_finalize (GumQuickValueState * self);
+
 struct _GumQuickBufferSpan
 {
   guint8 * data;
   gsize size;
   JSValue backing;
 };
+
+typedef enum
+{
+  GUM_ARG_CLEANUP_NONE = 0,
+  GUM_ARG_CLEANUP_JSVALUE,
+  GUM_ARG_CLEANUP_CSTRING,
+  GUM_ARG_CLEANUP_BYTES,
+  GUM_ARG_CLEANUP_VARIANT,
+} GumQuickArgCleanupKind;
+
+typedef struct
+{
+  GumQuickArgCleanupKind kind;
+  union
+  {
+    JSValue js_val;
+    const char * cstr;
+    GBytes * bytes;
+    GVariant * variant;
+  } u;
+} GumQuickArgCleanup;
+
+#define GUM_QUICK_ARGS_INLINE_CLEANUPS 4
+
+typedef void (* GumQuickArgsAuxClearFunc) (JSContext * ctx,
+    GumQuickCore * core, gpointer aux);
 
 struct _GumQuickArgs
 {
@@ -31,10 +72,15 @@ struct _GumQuickArgs
 
   GumQuickCore * core;
 
-  GArray * values;
-  GSList * cstrings;
-  GSList * bytes;
-  GSList * variants;
+  GumQuickArgCleanup inline_cleanups[GUM_QUICK_ARGS_INLINE_CLEANUPS];
+  guint n_inline_cleanups;
+  GArray * overflow_cleanups;
+
+  /* Zero-heap-alloc inline auxiliary slot (64B, 8B-aligned) used by upper
+   * layers such as async parse_options() without coupling value.h to async.h. */
+  guint64 aux_inline[8];
+  GumQuickArgsAuxClearFunc aux_clear;
+  gboolean has_aux;
 };
 
 G_GNUC_INTERNAL void _gum_quick_args_init (GumQuickArgs * args,
@@ -70,8 +116,6 @@ G_GNUC_INTERNAL gboolean _gum_quick_buffer_span_get (JSContext * ctx,
     JSValueConst val, GumQuickCore * core, GumQuickBufferSpan * span);
 G_GNUC_INTERNAL void _gum_quick_buffer_span_release (JSContext * ctx,
     GumQuickBufferSpan * span);
-G_GNUC_INTERNAL gboolean _gum_quick_buffer_view_get (JSContext * ctx,
-    JSValueConst val, GBytes ** bytes);
 G_GNUC_INTERNAL gboolean _gum_quick_bytes_get (JSContext * ctx,
     JSValueConst val, GumQuickCore * core, GBytes ** bytes);
 G_GNUC_INTERNAL gboolean _gum_quick_bytes_parse (JSContext * ctx,
@@ -87,60 +131,34 @@ G_GNUC_INTERNAL gboolean _gum_quick_uint_get (JSContext * ctx, JSValueConst val,
     guint * u);
 
 G_GNUC_INTERNAL gboolean _gum_quick_int64_get (JSContext * ctx,
-    JSValueConst val, GumQuickCore * core, gint64 * i);
+    JSValueConst val, gint64 * i);
 G_GNUC_INTERNAL gboolean _gum_quick_int64_parse (JSContext * ctx,
-    JSValueConst val, GumQuickCore * core, gint64 * i);
+    JSValueConst val, gint64 * i);
 
 G_GNUC_INTERNAL gboolean _gum_quick_uint64_get (JSContext * ctx,
-    JSValueConst val, GumQuickCore * core, guint64 * u);
+    JSValueConst val, guint64 * u);
 G_GNUC_INTERNAL gboolean _gum_quick_uint64_parse (JSContext * ctx,
-    JSValueConst val, GumQuickCore * core, guint64 * u);
+    JSValueConst val, guint64 * u);
 
 G_GNUC_INTERNAL gboolean _gum_quick_size_get (JSContext * ctx,
-    JSValueConst val, GumQuickCore * core, gsize * size);
+    JSValueConst val, gsize * size);
 G_GNUC_INTERNAL gboolean _gum_quick_ssize_get (JSContext * ctx,
-    JSValueConst val, GumQuickCore * core, gssize * size);
+    JSValueConst val, gssize * size);
 
 G_GNUC_INTERNAL gboolean _gum_quick_float64_get (JSContext * ctx,
     JSValueConst val, gdouble * d);
 
-G_GNUC_INTERNAL gboolean _gum_quick_opt_bool (JSContext * ctx,
-    JSValueConst obj, const gchar * key, gboolean * out);
-G_GNUC_INTERNAL gboolean _gum_quick_opt_int (JSContext * ctx,
-    JSValueConst obj, const gchar * key, gint * out,
-    gboolean * out_present);
-G_GNUC_INTERNAL gboolean _gum_quick_opt_string (JSContext * ctx,
-    JSValueConst obj, const gchar * key, gchar ** out);
-G_GNUC_INTERNAL gboolean _gum_quick_opt_func (JSContext * ctx,
-    JSValueConst obj, const gchar * key, JSValue * out);
-
-G_GNUC_INTERNAL gboolean _gum_quick_array_get_length (JSContext * ctx,
-    JSValueConst array, GumQuickCore * core, guint * length);
 G_GNUC_INTERNAL gboolean _gum_quick_js_array_to_strv (JSContext * ctx,
     JSValueConst array, GumQuickCore * core, gboolean allow_empty,
     const gchar * empty_error, gchar *** out_strv, guint * out_len);
 
-typedef void (* GumQuickArrayBufferFreeFunc) (JSRuntime * rt, void * opaque,
-    void * ptr);
-
-G_GNUC_INTERNAL void _gum_quick_array_buffer_free (JSRuntime * rt,
-    void * opaque, void * ptr);
-G_GNUC_INTERNAL JSValue _gum_quick_array_buffer_new_external (JSContext * ctx,
-    GumQuickCore * core, void * data, size_t len,
-    GumQuickArrayBufferFreeFunc free_func, void * opaque,
-    gboolean allow_transfer, gboolean accounted);
-G_GNUC_INTERNAL JSValue _gum_quick_array_buffer_new_take_slice (
-    JSContext * ctx, GumQuickCore * core, gpointer * buf_slot,
-    gsize alloc_size, gsize used_size);
-G_GNUC_INTERNAL void _gum_quick_value_init_transfer_wrapper (JSContext * ctx,
-    GumQuickCore * core, JSValue global_obj);
 G_GNUC_INTERNAL JSValue _gum_quick_create_instance (JSContext * ctx,
     JSValueConst new_target, JSClassID class_id, GumQuickCore * core);
 
 G_GNUC_INTERNAL JSValue _gum_quick_error_new (JSContext * ctx,
-    const gchar * message, GumQuickCore * core);
+    const gchar * message);
 G_GNUC_INTERNAL JSValue _gum_quick_error_new_take_error (JSContext * ctx,
-    GError ** error, GumQuickCore * core);
+    GError ** error);
 
 G_GNUC_INTERNAL gboolean _gum_quick_unwrap (JSContext * ctx, JSValue val,
     JSClassID klass, GumQuickCore * core, gpointer * instance);
@@ -153,12 +171,8 @@ G_GNUC_INTERNAL void _gum_quick_create_subclass (JSContext * ctx,
     const JSClassDef * def, JSClassID parent_class, JSValue parent_prototype,
     GumQuickCore * core, JSClassID * klass, JSValue * prototype);
 
-G_GNUC_INTERNAL JSValue _gum_quick_throw (JSContext * ctx, const gchar * format,
-    ...) G_GNUC_PRINTF (2, 3);
 G_GNUC_INTERNAL JSValue _gum_quick_throw_literal (JSContext * ctx,
     const gchar * message);
-G_GNUC_INTERNAL JSValue _gum_quick_throw_error (JSContext * ctx,
-    GError ** error);
 G_GNUC_INTERNAL JSValue _gum_quick_throw_errno (JSContext * ctx,
     int errnum, const gchar * format, ...) G_GNUC_PRINTF (3, 4);
 

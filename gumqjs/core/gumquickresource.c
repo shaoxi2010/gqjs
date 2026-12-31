@@ -62,36 +62,59 @@ static JSValue gum_quick_resource_add_close_waiter (GumQuickResource * self,
 static void gum_quick_resource_free_waiters_only (GumQuickResource * self,
     JSContext * ctx);
 
-void
-_gum_quick_resources_init (GumQuickCore * core)
+static void
+gum_quick_resource_invoke_serial_cancel (GumQuickResource * self)
 {
-  g_queue_init (&core->open_resources);
-  g_queue_init (&core->closing_resources);
-  core->keepalive_resources = 0;
-  core->cancellable = g_cancellable_new ();
-  core->flushing = FALSE;
+  if (self->core != NULL && self->core->resources != NULL &&
+      self->core->resources->serial_cancel_hook != NULL)
+  {
+    self->core->resources->serial_cancel_hook (self);
+  }
+}
+
+void
+_gum_quick_resources_init (GumQuickResourceRegistry * self)
+{
+  g_queue_init (&self->open_resources);
+  g_queue_init (&self->closing_resources);
+  self->serial_cancel_hook = NULL;
+}
+
+void
+_gum_quick_resources_set_serial_cancel_hook (GumQuickResourceRegistry * self,
+                                             GumQuickSerialCancelHook hook)
+{
+  self->serial_cancel_hook = hook;
+}
+
+gboolean
+_gum_quick_resources_has_closing (const GumQuickResourceRegistry * self)
+{
+  return self != NULL && self->closing_resources.length > 0;
 }
 
 void
 _gum_quick_resources_flush (GumQuickCore * core)
 {
+  GumQuickResourceRegistry * reg = core->resources;
   guint total;
   GumQuickResource * stack_refs[16];
   GumQuickResource ** refs = stack_refs;
   GPtrArray * cancellables = NULL;
   guint n = 0;
 
-  core->flushing = TRUE;
+  if (reg == NULL)
+    return;
 
-  total = core->open_resources.length + core->closing_resources.length;
+  total = reg->open_resources.length + reg->closing_resources.length;
   if (total > 0)
   {
     if (total > G_N_ELEMENTS (stack_refs))
       refs = g_new (GumQuickResource *, total);
 
-    for (GList * cur = core->open_resources.head; cur != NULL; cur = cur->next)
+    for (GList * cur = reg->open_resources.head; cur != NULL; cur = cur->next)
       refs[n++] = gum_quick_resource_ref (cur->data);
-    for (GList * cur = core->closing_resources.head; cur != NULL; cur = cur->next)
+    for (GList * cur = reg->closing_resources.head; cur != NULL; cur = cur->next)
       refs[n++] = gum_quick_resource_ref (cur->data);
 
     cancellables = g_ptr_array_new_full (n, g_object_unref);
@@ -102,7 +125,7 @@ _gum_quick_resources_flush (GumQuickCore * core)
     {
       GumQuickResource * res = refs[i];
       gum_quick_resource_release_keep_alive (res);
-      _gum_quick_resource_cancel_serial_queue (res);
+      gum_quick_resource_invoke_serial_cancel (res);
       if ((res->priv_flags & GUM_RES_PRIV_CANCEL_FIRED) == 0)
       {
         res->priv_flags |= GUM_RES_PRIV_CANCEL_FIRED;
@@ -124,50 +147,49 @@ _gum_quick_resources_flush (GumQuickCore * core)
     if (refs != stack_refs)
       g_free (refs);
   }
-
-  if (core->cancellable != NULL)
-    g_cancellable_cancel (core->cancellable);
 }
 
 void
 _gum_quick_resources_dispose (GumQuickCore * core)
 {
+  GumQuickResourceRegistry * reg = core->resources;
   JSContext * ctx = core->ctx;
 
-  while (core->open_resources.head != NULL)
+  if (reg == NULL)
+    return;
+
+  while (reg->open_resources.head != NULL)
   {
     GumQuickResource * res = gum_quick_resource_ref (
-        core->open_resources.head->data);
+        reg->open_resources.head->data);
     gum_quick_resource_unlink_open (res);
     gum_quick_resource_release_keep_alive (res);
-    _gum_quick_resource_cancel_serial_queue (res);
+    gum_quick_resource_invoke_serial_cancel (res);
     gum_quick_resource_free_waiters_only (res, ctx);
     res->core = NULL;
     gum_quick_resource_unref (res);
   }
 
-  while (core->closing_resources.head != NULL)
+  while (reg->closing_resources.head != NULL)
   {
     GumQuickResource * res = gum_quick_resource_ref (
-        core->closing_resources.head->data);
-    g_queue_unlink (&core->closing_resources, &res->link);
+        reg->closing_resources.head->data);
+    g_queue_unlink (&reg->closing_resources, &res->link);
     res->priv_flags &= ~GUM_RES_PRIV_IN_CLOSING_Q;
     gum_quick_resource_release_keep_alive (res);
-    _gum_quick_resource_cancel_serial_queue (res);
+    gum_quick_resource_invoke_serial_cancel (res);
     gum_quick_resource_free_waiters_only (res, ctx);
     res->core = NULL;
     _gum_quick_core_unpin (core);
     gum_quick_resource_unref (res); /* drop queue ref */
     gum_quick_resource_unref (res); /* drop temporary ref */
   }
-
-  core->keepalive_resources = 0;
 }
 
 void
-_gum_quick_resources_finalize (GumQuickCore * core)
+_gum_quick_resources_finalize (GumQuickResourceRegistry * self)
 {
-  g_clear_object (&core->cancellable);
+  self->serial_cancel_hook = NULL;
 }
 
 GumQuickResource *
@@ -181,12 +203,12 @@ _gum_quick_resource_new (GumQuickCore * core,
   GumQuickResource * self;
   gboolean parent_closed;
 
-  g_assert (core != NULL);
+  g_assert (core != NULL && core->resources != NULL);
 
   self = g_slice_new0 (GumQuickResource);
   self->ref_count = 1;
   self->core = core;
-  g_weak_ref_init (&self->vm_ref, core->vm);
+  self->vm_anchor = _gum_quick_vm_anchor_ref (core->vm_anchor);
   self->handle = handle;
   self->ops = ops;
   self->flags = (guint16) flags;
@@ -210,13 +232,13 @@ _gum_quick_resource_new (GumQuickCore * core,
   else
   {
     self->state = GUM_QUICK_RESOURCE_OPEN;
-    g_queue_push_tail_link (&core->open_resources, &self->link);
+    g_queue_push_tail_link (&core->resources->open_resources, &self->link);
     self->priv_flags |= GUM_RES_PRIV_IN_OPEN_Q;
 
     if ((flags & GUM_QUICK_RESOURCE_FLAG_KEEP_ALIVE) != 0 && !core->flushing)
     {
       self->priv_flags |= GUM_RES_PRIV_HOLDS_KEEP_ALIVE;
-      core->keepalive_resources++;
+      _gum_quick_core_keepalive_inc (core);
     }
   }
 
@@ -224,24 +246,9 @@ _gum_quick_resource_new (GumQuickCore * core,
   return self;
 }
 
-GumQuickResource *
-gum_quick_resource_new (GumQuickVm * vm,
-                        JSValue wrapper,
-                        gpointer handle,
-                        const GumQuickResourceOps * ops,
-                        GumQuickResource * parent,
-                        guint32 flags)
-{
-  g_return_val_if_fail (GUM_IS_QUICK_VM (vm), NULL);
-  g_return_val_if_fail (JS_IsObject (wrapper), NULL);
-
-  return _gum_quick_resource_new (&vm->core, wrapper, handle, ops, parent,
-      flags);
-}
-
 void
-gum_quick_resource_finalizer (JSRuntime * rt,
-                              JSValue val)
+_gum_quick_resource_finalizer (JSRuntime * rt,
+                               JSValue val)
 {
   GumQuickResource * self = JS_GetOpaque (val, JS_GetClassID (val));
 
@@ -272,13 +279,13 @@ gum_quick_resource_unref (GumQuickResource * self)
   if (!g_atomic_int_dec_and_test (&self->ref_count))
     return;
 
-  vm = g_weak_ref_get (&self->vm_ref);
+  vm = _gum_quick_vm_anchor_get (self->vm_anchor);
   if (vm != NULL)
   {
     if (_gum_quick_vm_is_on_js_thread (vm))
     {
       gum_quick_resource_destroy_on_js_thread (self);
-      g_object_unref (vm);
+      gum_quick_vm_unref (vm);
       return;
     }
 
@@ -289,11 +296,11 @@ gum_quick_resource_unref (GumQuickResource * self)
       job->res = self;
       _gum_quick_vm_post_job (vm, gum_quick_resource_destroy_job, job,
           gum_quick_resource_destroy_job_free);
-      g_object_unref (vm);
+      gum_quick_vm_unref (vm);
       return;
     }
 
-    g_object_unref (vm);
+    gum_quick_vm_unref (vm);
   }
 
   gum_quick_resource_destroy_final (self);
@@ -347,11 +354,12 @@ gum_quick_resource_destroy_on_js_thread (GumQuickResource * self)
     gum_quick_resource_unlink_open (self);
     if ((self->priv_flags & GUM_RES_PRIV_IN_CLOSING_Q) != 0)
     {
-      g_queue_unlink (&core->closing_resources, &self->link);
+      if (core->resources != NULL)
+        g_queue_unlink (&core->resources->closing_resources, &self->link);
       self->priv_flags &= ~GUM_RES_PRIV_IN_CLOSING_Q;
       _gum_quick_core_unpin (core);
     }
-    _gum_quick_resource_cancel_serial_queue (self);
+    gum_quick_resource_invoke_serial_cancel (self);
     if (core->ctx != NULL)
       gum_quick_resource_free_waiters_only (self, core->ctx);
     self->core = NULL;
@@ -408,7 +416,7 @@ gum_quick_resource_destroy_final (GumQuickResource * self)
     gum_quick_resource_unref (parent);
   }
 
-  g_weak_ref_clear (&self->vm_ref);
+  g_clear_pointer (&self->vm_anchor, _gum_quick_vm_anchor_unref);
   g_slice_free (GumQuickResource, self);
 }
 
@@ -474,24 +482,50 @@ _gum_quick_resource_unwrap (JSContext * ctx,
 }
 
 gboolean
+gum_quick_resource_unwrap (GumQuickVm * vm,
+                           JSValueConst val,
+                           const GumQuickClassDef * cls,
+                           gboolean require_open,
+                           GumQuickResource ** out_res,
+                           gpointer * out_handle)
+{
+  JSClassID class_id;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (vm) && vm->ctx != NULL && cls != NULL,
+      FALSE);
+
+  class_id = _gum_quick_vm_lookup_class_id (vm, cls);
+  if (class_id == 0)
+  {
+    gum_quick_throw_type (vm->ctx, "class '%s' is not registered on this VM",
+        cls->name != NULL ? cls->name : "<unnamed>");
+    return FALSE;
+  }
+
+  return _gum_quick_resource_unwrap (vm->ctx, val, class_id, &vm->core,
+      require_open, out_res, out_handle);
+}
+
+gboolean
 gum_quick_call_unwrap_resource (GumQuickCall * call,
-                                JSClassID class_id,
+                                const GumQuickClassDef * cls,
                                 gboolean require_open,
                                 GumQuickResource ** out_res,
                                 gpointer * out_handle)
 {
-  g_return_val_if_fail (call != NULL && call->vm != NULL, FALSE);
+  g_return_val_if_fail (call != NULL, FALSE);
 
-  return _gum_quick_resource_unwrap (call->ctx, call->this_val, class_id,
-      &call->vm->core, require_open, out_res, out_handle);
+  return gum_quick_resource_unwrap (call->vm, call->this_val, cls,
+      require_open, out_res, out_handle);
 }
 
 static void
 gum_quick_resource_unlink_open (GumQuickResource * self)
 {
-  if (self->core != NULL && (self->priv_flags & GUM_RES_PRIV_IN_OPEN_Q) != 0)
+  if (self->core != NULL && self->core->resources != NULL &&
+      (self->priv_flags & GUM_RES_PRIV_IN_OPEN_Q) != 0)
   {
-    g_queue_unlink (&self->core->open_resources, &self->link);
+    g_queue_unlink (&self->core->resources->open_resources, &self->link);
     self->priv_flags &= ~GUM_RES_PRIV_IN_OPEN_Q;
   }
 }
@@ -502,8 +536,8 @@ gum_quick_resource_release_keep_alive (GumQuickResource * self)
   if ((self->priv_flags & GUM_RES_PRIV_HOLDS_KEEP_ALIVE) != 0)
   {
     self->priv_flags &= ~GUM_RES_PRIV_HOLDS_KEEP_ALIVE;
-    if (self->core != NULL && self->core->keepalive_resources > 0)
-      self->core->keepalive_resources--;
+    if (self->core != NULL)
+      _gum_quick_core_keepalive_dec (self->core);
   }
 }
 
@@ -734,9 +768,10 @@ gum_quick_resource_begin_close (GumQuickResource * self,
   {
     self->priv_flags |= GUM_RES_PRIV_CLOSE_DELEGATED;
   }
-  else if (core != NULL && (self->priv_flags & GUM_RES_PRIV_IN_CLOSING_Q) == 0)
+  else if (core != NULL && core->resources != NULL &&
+      (self->priv_flags & GUM_RES_PRIV_IN_CLOSING_Q) == 0)
   {
-    g_queue_push_tail_link (&core->closing_resources, &self->link);
+    g_queue_push_tail_link (&core->resources->closing_resources, &self->link);
     self->priv_flags |= GUM_RES_PRIV_IN_CLOSING_Q;
     _gum_quick_core_pin (core);
     gum_quick_resource_ref (self);
@@ -751,7 +786,7 @@ gum_quick_resource_begin_close (GumQuickResource * self,
   for (GSList * cur = self->children; cur != NULL; cur = cur->next)
     kids[i++] = gum_quick_resource_ref (cur->data);
 
-  _gum_quick_resource_cancel_serial_queue (self);
+  gum_quick_resource_invoke_serial_cancel (self);
   gum_quick_resource_fire_cancel (self);
 
   child_delegated = delegated ||
@@ -838,7 +873,8 @@ gum_quick_resource_complete_close (GumQuickResource * self,
 
     if ((self->priv_flags & GUM_RES_PRIV_IN_CLOSING_Q) != 0)
     {
-      g_queue_unlink (&core->closing_resources, &self->link);
+      if (core->resources != NULL)
+        g_queue_unlink (&core->resources->closing_resources, &self->link);
       self->priv_flags &= ~GUM_RES_PRIV_IN_CLOSING_Q;
       _gum_quick_core_unpin (core);
       had_closing_ref = TRUE;
@@ -854,7 +890,7 @@ gum_quick_resource_complete_close (GumQuickResource * self,
         if (error != NULL)
         {
           GError * err_copy = g_error_copy (error);
-          err_val = _gum_quick_error_new_take_error (ctx, &err_copy, core);
+          err_val = _gum_quick_error_new_take_error (ctx, &err_copy);
           if (JS_IsException (err_val))
           {
             err_val = JS_GetException (ctx);
@@ -957,10 +993,10 @@ gum_quick_resource_finish_close (GumQuickResource * self,
   if (!g_atomic_int_compare_and_exchange (&self->close_finish_claimed, 0, 1))
     return;
 
-  vm = g_weak_ref_get (&self->vm_ref);
+  vm = _gum_quick_vm_anchor_get (self->vm_anchor);
   if (vm == NULL || g_atomic_int_get (&vm->closed) || vm->js_context == NULL)
   {
-    g_clear_object (&vm);
+    g_clear_pointer (&vm, gum_quick_vm_unref);
     gum_quick_resource_unref (self);
     return;
   }
@@ -984,7 +1020,7 @@ gum_quick_resource_finish_close (GumQuickResource * self,
         gum_quick_resource_finish_close_job_free);
   }
 
-  g_object_unref (vm);
+  gum_quick_vm_unref (vm);
 }
 
 static JSValue
@@ -1072,7 +1108,7 @@ _gum_quick_resource_close_async (GumQuickResource * self,
       return _gum_quick_promise_resolve (ctx, closed_value);
 
     JS_FreeValue (ctx, closed_value);
-    _gum_quick_throw_error (ctx, &error);
+    gum_quick_throw_error (ctx, &error);
     return _gum_quick_promise_reject_current_exception (ctx);
   }
 

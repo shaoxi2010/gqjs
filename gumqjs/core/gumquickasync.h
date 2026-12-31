@@ -8,12 +8,12 @@
 #ifndef __GUM_QUICK_ASYNC_H__
 #define __GUM_QUICK_ASYNC_H__
 
+#include "gumquickloop.h"
 #include "gumquickresource.h"
 
 G_BEGIN_DECLS
 
-typedef struct _GumQuickCancelLink GumQuickCancelLink;
-typedef struct _GumQuickSourceWatch GumQuickSourceWatch;
+typedef struct _GumQuickGioOp GumQuickGioOp;
 
 typedef enum
 {
@@ -23,16 +23,34 @@ typedef enum
   GUM_PROMISE_ABANDONED,
 } GumQuickPromiseState;
 
-struct _GumQuickCancelLink
+typedef enum
 {
-  GCancellable * cancellable;
-  GCancellable * parent;
-  GCancellable * user;
-  gulong parent_handler_id;
-  gulong user_handler_id;
-  JSValue signal;
-  gboolean owns_signal;
-  gboolean owns_cancellable;
+  GUM_CANCEL_CAUSE_NONE = 0,
+  GUM_CANCEL_CAUSE_TIMEOUT,
+} GumQuickCancelCause;
+
+typedef enum
+{
+  GUM_QUICK_AWAIT_NOT_THENABLE = 0,
+  GUM_QUICK_AWAIT_ATTACHED,
+  GUM_QUICK_AWAIT_ERROR,
+} GumQuickAwaitResult;
+
+typedef void (* GumQuickPromiseSettledFunc) (JSContext * ctx,
+    JSValueConst value, gboolean is_rejected, gpointer user_data);
+typedef void (* GumQuickPromiseAbandonedFunc) (gpointer user_data);
+
+struct _GumQuickAsyncState
+{
+  GQueue active_promises;
+
+  JSClassID abort_signal_class;
+  JSValue abort_signal_ctor;
+  JSValue abort_internal_token;
+
+  JSAtom atom_reason;
+  JSAtom atom_signal;
+  JSAtom atom_timeout;
 };
 
 struct _GumQuickPromise
@@ -43,14 +61,28 @@ struct _GumQuickPromise
   guint16 flags;                     /* GumQuickPromiseFlags */
   guint8 js_detached;                /* JS thread: JSValues freed & unlinked from active_promises */
   guint8 holds_core_pin;             /* JS thread: idempotent guard for _gum_quick_core_unpin */
+  guint8 serial_slot_held;           /* JS thread: owns resource's GUM_RES_PRIV_SERIAL_BUSY slot */
+  guint8 error_attributed;           /* JS thread: set by gum_quick_promise_throw_error_with_prop */
+  guint8 cancel_cause;               /* JS thread: GumQuickCancelCause (TIMEOUT first-cause lock) */
 
-  GWeakRef vm_ref;                   /* cross-thread routing */
+  GumQuickVmAnchor * vm_anchor;      /* thread-safe VM weak reference */
   GumQuickCore * core;               /* JS thread fast path */
-  GList link;                        /* intrusive node (data=self) in core->active_promises */
+  GList link;                        /* intrusive node (data=self) in async->active_promises */
 
   GumQuickResource * resource;       /* optional: owns 1 C ref + 1 pending ticket */
-  GumQuickCancelLink cancel;         /* embedded GCancellable cascade + AbortSignal attribution */
-  GumQuickSourceWatch * source_watch;/* optional: attach_source slot (independent of user_data) */
+
+  /* Native cancellation & deadline state (directly owned by GumQuickPromise). */
+  GCancellable * cancellable;        /* lazy when parent == user == NULL && !has_timeout */
+  GCancellable * parent_cancellable;
+  GCancellable * user_cancellable;
+  gulong parent_handler_id;
+  gulong user_handler_id;
+  JSValue user_signal;
+  GSource * timeout_source;
+  gboolean has_user_cancel;          /* TRUE when caller passed { signal } or { timeout } */
+
+  GumQuickSource * source_watch;     /* exclusive watch_source handle (not in loop->active_sources) */
+  GumQuickGioOp * gio_op;            /* optional: GIO bridge finish/abort state */
 
   JSValue resolve_fn;                /* JS thread only */
   JSValue reject_fn;                 /* JS thread only */
@@ -59,38 +91,23 @@ struct _GumQuickPromise
   GDestroyNotify user_data_destroy;  /* called outside JS scope after inputs captured */
 };
 
-/* Pure GCancellable cascade + AbortSignal error attribution */
-G_GNUC_INTERNAL void _gum_quick_cancel_link_init (GumQuickCancelLink * link,
-    GCancellable * parent);
-G_GNUC_INTERNAL void _gum_quick_cancel_link_attach_async (
-    GumQuickCancelLink * link, GumQuickCore * core,
-    GumQuickAsyncCancel * cancel);
-G_GNUC_INTERNAL JSValue _gum_quick_cancel_link_resolve_error (
-    GumQuickCancelLink * link, JSContext * ctx, GumQuickCore * core,
-    JSValue orig_err);
-G_GNUC_INTERNAL void _gum_quick_cancel_link_clear (GumQuickCancelLink * link,
-    JSContext * ctx, GumQuickCore * core);
+/* Lifecycle of the Async + AbortSignal subsystem */
+G_GNUC_INTERNAL void _gum_quick_async_init (GumQuickAsyncState * self,
+    GumQuickCore * core, JSContext * ctx, JSValue global_obj);
+G_GNUC_INTERNAL void _gum_quick_async_populate_bootstrap (
+    GumQuickAsyncState * self, JSContext * ctx, JSValue prim);
+G_GNUC_INTERNAL void _gum_quick_async_flush (GumQuickCore * core);
+G_GNUC_INTERNAL void _gum_quick_async_dispose (GumQuickCore * core);
+G_GNUC_INTERNAL void _gum_quick_async_finalize (GumQuickAsyncState * self);
 
-/* VM-wide active promises lifecycle (owned by GumQuickCore) */
-G_GNUC_INTERNAL void _gum_quick_promises_init (GumQuickCore * core);
-G_GNUC_INTERNAL void _gum_quick_promises_flush (GumQuickCore * core);
-G_GNUC_INTERNAL void _gum_quick_promises_dispose (GumQuickCore * core);
-
-/* Internal fast-path Promise constructors & helpers for bindings/ */
-typedef JSValue (* GumQuickPromiseBuildFunc) (JSContext * ctx,
-    GumQuickCore * core, gpointer build_data);
-
-G_GNUC_INTERNAL GumQuickPromise * _gum_quick_promise_new (
-    GumQuickCore * core, GumQuickResource * resource,
-    GumQuickAsyncCancel * cancel, guint32 flags, JSValue * out_promise);
-G_GNUC_INTERNAL void _gum_quick_promise_complete_in_scope (
-    GumQuickPromise * self, GumQuickPromiseBuildFunc build_fn,
-    gpointer build_data);
+/* Internal helpers for bindings/ & eval/dbus */
+G_GNUC_INTERNAL gboolean _gum_quick_promise_has_user_cancel (
+    const GumQuickPromise * self);
 G_GNUC_INTERNAL void _gum_quick_promise_reject_take_error (
     GumQuickPromise * self, GError ** error);
-G_GNUC_INTERNAL void _gum_quick_promise_reject_error_with_prop (
-    GumQuickPromise * self, GError ** error, JSAtom prop_atom,
-    JSValue prop_val);
+G_GNUC_INTERNAL GumQuickAwaitResult _gum_quick_promise_await (JSContext * ctx,
+    JSValueConst val, GumQuickPromiseSettledFunc on_settled,
+    GumQuickPromiseAbandonedFunc on_abandoned, gpointer user_data);
 
 G_END_DECLS
 

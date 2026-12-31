@@ -1,10 +1,13 @@
-const MAX_FORMAT_DEPTH = 4;
-const MAX_FORMAT_ITEMS = 100;
+(function (prim) {
+  'use strict';
 
-const _emitLogFn = _emitLog;
-const _perfNow = performance.now.bind(performance);
+  const MAX_FORMAT_DEPTH = 4;
+  const MAX_FORMAT_ITEMS = 100;
 
-export class Console {
+  const _emitLogFn = prim.emitLog;
+  const _perfNow = performance.now.bind(performance);
+
+  class Console {
   #counters = new Map();
   #timers = new Map();
   #groupDepth = 0;
@@ -428,3 +431,6 @@ function formatValue(value, depth, seen, isTopLevel) {
     seen.delete(value);
   }
 }
+
+prim.Console = Console;
+});

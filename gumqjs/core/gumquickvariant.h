@@ -9,12 +9,16 @@
 #define __GUM_QUICK_VARIANT_H__
 
 #include "gumquickcore.h"
-#include "gumquickvm.h"
 
 G_BEGIN_DECLS
 
-G_GNUC_INTERNAL void _gum_quick_variant_init (GumQuickCore * core,
-    JSValue ns);
+struct _GumQuickVariantState
+{
+  JSClassID variant_class;
+};
+
+G_GNUC_INTERNAL void _gum_quick_variant_init (GumQuickVariantState * self,
+    GumQuickCore * core, JSValue ns);
 
 /*
  * Typed JS -> GVariant conversion driven by an explicit GVariantType

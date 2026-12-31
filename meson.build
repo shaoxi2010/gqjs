@@ -174,6 +174,8 @@ endif
 
 gumqjs_core_sources = files(
   'gumqjs/core/gumquickvm.c',
+  'gumqjs/core/gumquickmem.c',
+  'gumqjs/core/gumquickloop.c',
   'gumqjs/core/gumquickeval.c',
   'gumqjs/core/gumquickhost.c',
   'gumqjs/core/gumquickesm.c',
@@ -320,7 +322,8 @@ gqjs_cli = executable('gqjs',
 install_headers(
   'gumqjs/core/gumdefs.h',
   'gumqjs/core/gumquick.h',
-  'gumqjs/core/gumquickvm.h',
+  'gumqjs/core/gumquick-vm.h',
+  'gumqjs/core/gumquick-addon.h',
   'gumqjs/quickjs/quickjs.h',
   subdir: 'gumqjs',
 )

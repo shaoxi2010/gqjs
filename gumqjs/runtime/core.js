@@ -1,11 +1,18 @@
-import { AbortController, AbortSignal } from './abort.js';
-import { Console } from './console.js';
+(function (prim) {
+  'use strict';
 
-const MAX_TIMER_DELAY = 2147483647;
+  const {
+    AbortController,
+    AbortSignal,
+    Console,
+    setTimeout: _setTimeoutFn,
+    setInterval: _setIntervalFn,
+    clearTimer: _clearTimeoutFn,
+    loadModule: _loadModule,
+    untrackModule: _untrackModule,
+  } = prim;
 
-const _setTimeoutFn = _setTimeout;
-const _setIntervalFn = _setInterval;
-const _clearTimeoutFn = clearTimeout;
+  const MAX_TIMER_DELAY = 2147483647;
 
 function normalizeTimerDelay(delay) {
   const d = Number(delay);
@@ -79,12 +86,18 @@ Object.defineProperties(globalThis, {
   },
 });
 
-const _nextTick = Script._nextTick;
-delete Script._nextTick;
-Script.nextTick = function (callback, ...args) {
-  if (typeof callback !== 'function')
-    throw new TypeError('Script.nextTick callback must be a function');
-  _nextTick(callback.bind(globalThis, ...args));
+Script.load = (name, source) => {
+  return new Promise((resolve, reject) => {
+    _loadModule(name, source, async (evalResult, namespace) => {
+      try {
+        await evalResult;
+        resolve(namespace);
+      } catch (e) {
+        _untrackModule(name);
+        reject(e);
+      }
+    });
+  });
 };
 
 if ('Fs' in globalThis && 'Dir' in Fs) {
@@ -269,3 +282,4 @@ if ('SqliteDatabase' in globalThis) {
     }
   });
 }
+});

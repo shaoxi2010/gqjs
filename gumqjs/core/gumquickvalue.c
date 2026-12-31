@@ -67,12 +67,107 @@ bigint_parse_u64 (JSContext * ctx,
   return ok;
 }
 
+static void gum_quick_args_push_cleanup (GumQuickArgs * self,
+    const GumQuickArgCleanup * item);
 static void gum_quick_args_free_value_later (GumQuickArgs * self, JSValue v);
 static void gum_quick_args_free_cstring_later (GumQuickArgs * self,
     const char * s);
 static void gum_quick_args_free_bytes_later (GumQuickArgs * self, GBytes * b);
 static void gum_quick_args_free_variant_later (GumQuickArgs * self,
     GVariant * v);
+
+void
+_gum_quick_value_init (GumQuickValueState * self,
+                       JSContext * ctx,
+                       JSValue global_obj)
+{
+  JSValue dv_ctor, sab_ctor;
+
+  self->subclasses = g_hash_table_new (NULL, NULL);
+  self->shared_array_buffer_class = 0;
+  self->dv_buffer_getter = JS_UNDEFINED;
+  self->dv_byte_offset_getter = JS_UNDEFINED;
+  self->dv_byte_length_getter = JS_UNDEFINED;
+
+  dv_ctor = JS_GetPropertyStr (ctx, global_obj, "DataView");
+  if (JS_IsFunction (ctx, dv_ctor))
+  {
+    JSValue dv_proto = JS_GetPropertyStr (ctx, dv_ctor, "prototype");
+    if (JS_IsObject (dv_proto))
+    {
+      JSPropertyDescriptor desc;
+      JSAtom a_buf = JS_NewAtom (ctx, "buffer");
+      JSAtom a_off = JS_NewAtom (ctx, "byteOffset");
+      JSAtom a_len = JS_NewAtom (ctx, "byteLength");
+      if (JS_GetOwnProperty (ctx, &desc, dv_proto, a_buf) > 0)
+      {
+        self->dv_buffer_getter = desc.getter;
+        JS_FreeValue (ctx, desc.setter);
+        JS_FreeValue (ctx, desc.value);
+      }
+      if (JS_GetOwnProperty (ctx, &desc, dv_proto, a_off) > 0)
+      {
+        self->dv_byte_offset_getter = desc.getter;
+        JS_FreeValue (ctx, desc.setter);
+        JS_FreeValue (ctx, desc.value);
+      }
+      if (JS_GetOwnProperty (ctx, &desc, dv_proto, a_len) > 0)
+      {
+        self->dv_byte_length_getter = desc.getter;
+        JS_FreeValue (ctx, desc.setter);
+        JS_FreeValue (ctx, desc.value);
+      }
+      JS_FreeAtom (ctx, a_buf);
+      JS_FreeAtom (ctx, a_off);
+      JS_FreeAtom (ctx, a_len);
+    }
+    else if (JS_IsException (dv_proto))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+    JS_FreeValue (ctx, dv_proto);
+  }
+  else if (JS_IsException (dv_ctor))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+  }
+  JS_FreeValue (ctx, dv_ctor);
+
+  sab_ctor = JS_GetPropertyStr (ctx, global_obj, "SharedArrayBuffer");
+  if (JS_IsFunction (ctx, sab_ctor))
+  {
+    JSValue zero = JS_NewInt32 (ctx, 0);
+    JSValue sab = JS_CallConstructor (ctx, sab_ctor, 1, &zero);
+    if (!JS_IsException (sab))
+      self->shared_array_buffer_class = JS_GetClassID (sab);
+    else
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    JS_FreeValue (ctx, sab);
+  }
+  else if (JS_IsException (sab_ctor))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+  }
+  JS_FreeValue (ctx, sab_ctor);
+}
+
+void
+_gum_quick_value_dispose (GumQuickValueState * self,
+                          JSContext * ctx)
+{
+  JS_FreeValue (ctx, self->dv_buffer_getter);
+  self->dv_buffer_getter = JS_UNDEFINED;
+  JS_FreeValue (ctx, self->dv_byte_offset_getter);
+  self->dv_byte_offset_getter = JS_UNDEFINED;
+  JS_FreeValue (ctx, self->dv_byte_length_getter);
+  self->dv_byte_length_getter = JS_UNDEFINED;
+}
+
+void
+_gum_quick_value_finalize (GumQuickValueState * self)
+{
+  g_clear_pointer (&self->subclasses, g_hash_table_unref);
+}
 
 void
 _gum_quick_args_init (GumQuickArgs * args,
@@ -87,48 +182,86 @@ _gum_quick_args_init (GumQuickArgs * args,
 
   args->core = core;
 
-  args->values = NULL;
-  args->cstrings = NULL;
-  args->bytes = NULL;
-  args->variants = NULL;
+  args->n_inline_cleanups = 0;
+  args->overflow_cleanups = NULL;
+
+  args->aux_clear = NULL;
+  args->has_aux = FALSE;
+}
+
+static void
+gum_quick_arg_cleanup_run (JSContext * ctx,
+                           const GumQuickArgCleanup * item)
+{
+  switch (item->kind)
+  {
+    case GUM_ARG_CLEANUP_JSVALUE:
+      JS_FreeValue (ctx, item->u.js_val);
+      break;
+    case GUM_ARG_CLEANUP_CSTRING:
+      JS_FreeCString (ctx, item->u.cstr);
+      break;
+    case GUM_ARG_CLEANUP_BYTES:
+      g_bytes_unref (item->u.bytes);
+      break;
+    case GUM_ARG_CLEANUP_VARIANT:
+      g_variant_unref (item->u.variant);
+      break;
+    case GUM_ARG_CLEANUP_NONE:
+    default:
+      break;
+  }
 }
 
 void
 _gum_quick_args_destroy (GumQuickArgs * args)
 {
   JSContext * ctx = args->ctx;
-  GSList * cur, * next;
-  GArray * values;
+  GArray * overflow;
 
-  g_slist_free_full (g_steal_pointer (&args->variants),
-      (GDestroyNotify) g_variant_unref);
-
-  g_slist_free_full (g_steal_pointer (&args->bytes),
-      (GDestroyNotify) g_bytes_unref);
-
-  for (cur = g_steal_pointer (&args->cstrings); cur != NULL; cur = next)
+  if (args->has_aux)
   {
-    char * str = cur->data;
-    next = cur->next;
-
-    JS_FreeCString (ctx, str);
-
-    g_slist_free_1 (cur);
+    if (args->aux_clear != NULL)
+      args->aux_clear (ctx, args->core, args->aux_inline);
+    args->aux_clear = NULL;
+    args->has_aux = FALSE;
   }
 
-  values = g_steal_pointer (&args->values);
-  if (values != NULL)
+  overflow = g_steal_pointer (&args->overflow_cleanups);
+  if (overflow != NULL)
   {
-    guint i;
-
-    for (i = 0; i != values->len; i++)
+    for (gint i = (gint) overflow->len - 1; i >= 0; i--)
     {
-      JSValue val = g_array_index (values, JSValue, i);
-      JS_FreeValue (ctx, val);
+      const GumQuickArgCleanup * item =
+          &g_array_index (overflow, GumQuickArgCleanup, (guint) i);
+      gum_quick_arg_cleanup_run (ctx, item);
     }
-
-    g_array_free (values, TRUE);
+    g_array_free (overflow, TRUE);
   }
+
+  for (gint i = (gint) args->n_inline_cleanups - 1; i >= 0; i--)
+    gum_quick_arg_cleanup_run (ctx, &args->inline_cleanups[i]);
+  args->n_inline_cleanups = 0;
+}
+
+typedef struct
+{
+  JSValueConst arg;
+  GumQuickBytesView * out;
+} GumQuickDeferredView;
+
+static gboolean
+gum_quick_is_buffer_like (JSValueConst val,
+                          GumQuickCore * core)
+{
+  if (!JS_IsObject (val))
+    return FALSE;
+  if (JS_IsArrayBuffer (val) || JS_GetTypedArrayType (val) >= 0 ||
+      JS_IsDataView (val))
+    return TRUE;
+  return core != NULL && core->value != NULL &&
+      core->value->shared_array_buffer_class != 0 &&
+      JS_GetClassID (val) == core->value->shared_array_buffer_class;
 }
 
 gboolean
@@ -157,6 +290,8 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
   const gchar * t;
   gboolean is_required;
   const gchar * error_message = NULL;
+  GumQuickDeferredView deferred_views[8];
+  guint n_deferred_views = 0;
 
   arg_index = 0;
   is_required = TRUE;
@@ -177,7 +312,7 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
       if (is_required)
       {
         gboolean nullable = (*t == 'v') ||
-            ((*t == 's' || *t == 'V' || *t == 'O' || *t == 'A' ||
+            ((*t == 's' || *t == 'y' || *t == 'V' || *t == 'O' || *t == 'A' ||
               *t == 'F' || *t == 'G') && t[1] == '?') ||
             (*t == 'B' && (t[1] == '?' || (t[1] == '~' && t[2] == '?')));
         if (arg_index >= self->count || !nullable)
@@ -195,6 +330,7 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
             (void) va_arg (ap, void *);
             break;
           case 's':
+          case 'y':
           case 'V':
           case 'O':
           case 'A':
@@ -277,12 +413,12 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
 
         if (is_fuzzy)
         {
-          if (!_gum_quick_int64_parse (ctx, arg, core, &i))
+          if (!_gum_quick_int64_parse (ctx, arg, &i))
             goto propagate_exception;
         }
         else
         {
-          if (!_gum_quick_int64_get (ctx, arg, core, &i))
+          if (!_gum_quick_int64_get (ctx, arg, &i))
             goto propagate_exception;
         }
 
@@ -301,12 +437,12 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
 
         if (is_fuzzy)
         {
-          if (!_gum_quick_uint64_parse (ctx, arg, core, &u))
+          if (!_gum_quick_uint64_parse (ctx, arg, &u))
             goto propagate_exception;
         }
         else
         {
-          if (!_gum_quick_uint64_get (ctx, arg, core, &u))
+          if (!_gum_quick_uint64_get (ctx, arg, &u))
             goto propagate_exception;
         }
 
@@ -318,7 +454,7 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
       {
         gssize value;
 
-        if (!_gum_quick_ssize_get (ctx, arg, core, &value))
+        if (!_gum_quick_ssize_get (ctx, arg, &value))
           goto propagate_exception;
 
         *va_arg (ap, gssize *) = value;
@@ -329,7 +465,7 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
       {
         gsize value;
 
-        if (!_gum_quick_size_get (ctx, arg, core, &value))
+        if (!_gum_quick_size_get (ctx, arg, &value))
           goto propagate_exception;
 
         *va_arg (ap, gsize *) = value;
@@ -375,6 +511,43 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
         gum_quick_args_free_cstring_later (self, str);
 
         *va_arg (ap, const char **) = str;
+
+        break;
+      }
+      case 'y':
+      {
+        GumQuickBytesView * out_view = va_arg (ap, GumQuickBytesView *);
+        gboolean is_nullable = (t[1] == '?');
+        if (is_nullable)
+          t++;
+
+        if (is_nullable && (JS_IsNull (arg) || JS_IsUndefined (arg)))
+        {
+          out_view->data = NULL;
+          out_view->size = 0;
+        }
+        else if (!gum_quick_is_buffer_like (arg, core))
+        {
+          gum_quick_throw_type (ctx,
+              "expected an ArrayBuffer or ArrayBufferView");
+          goto propagate_exception;
+        }
+        else
+        {
+          /* Defer raw pointer extraction until ALL JS-reentrant arguments finish
+           * coercing so a later valueOf()/toString() cannot detach/resize @arg
+           * and turn out_view->data into a dangling pointer. */
+          if (n_deferred_views >= G_N_ELEMENTS (deferred_views))
+          {
+            gum_quick_throw_range (ctx,
+                "too many byte-view arguments (max %u)",
+                (guint) G_N_ELEMENTS (deferred_views));
+            goto propagate_exception;
+          }
+          deferred_views[n_deferred_views].arg = arg;
+          deferred_views[n_deferred_views].out = out_view;
+          n_deferred_views++;
+        }
 
         break;
       }
@@ -595,7 +768,7 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
           }
           if (err != NULL)
           {
-            _gum_quick_throw_error (ctx, &err);
+            gum_quick_throw_error (ctx, &err);
             goto propagate_exception;
           }
           if (variant != NULL)
@@ -611,6 +784,24 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
     }
 
     arg_index++;
+  }
+
+  /* Post-coercion zero-copy extraction for all 'y'/'y?' BytesView arguments. */
+  for (guint i = 0; i < n_deferred_views; i++)
+  {
+    GumQuickBufferSpan span;
+    if (!_gum_quick_buffer_span_get (ctx, deferred_views[i].arg, core, &span))
+    {
+      if (!JS_HasException (ctx))
+        gum_quick_throw_type (ctx, "expected an ArrayBuffer or ArrayBufferView");
+      goto propagate_exception;
+    }
+    if (!JS_IsUndefined (span.backing))
+      gum_quick_args_free_value_later (self, span.backing);
+    deferred_views[i].out->data = (span.size > 0 && span.data != NULL)
+        ? span.data
+        : (const guint8 *) "";
+    deferred_views[i].out->size = span.size;
   }
 
   return TRUE;
@@ -659,11 +850,53 @@ propagate_exception:
   }
 }
 
+static void
+gum_quick_args_push_cleanup (GumQuickArgs * self,
+                             const GumQuickArgCleanup * item)
+{
+  if (self->n_inline_cleanups < GUM_QUICK_ARGS_INLINE_CLEANUPS)
+  {
+    self->inline_cleanups[self->n_inline_cleanups++] = *item;
+    return;
+  }
+
+  if (self->overflow_cleanups == NULL)
+  {
+    self->overflow_cleanups = g_array_sized_new (FALSE, FALSE,
+        sizeof (GumQuickArgCleanup), 4);
+  }
+  g_array_append_val (self->overflow_cleanups, *item);
+}
+
 GBytes *
 _gum_quick_args_steal_bytes (GumQuickArgs * self,
                              GBytes * bytes)
 {
-  self->bytes = g_slist_remove (self->bytes, bytes);
+  if (bytes == NULL)
+    return NULL;
+
+  for (guint i = 0; i < self->n_inline_cleanups; i++)
+  {
+    if (self->inline_cleanups[i].kind == GUM_ARG_CLEANUP_BYTES &&
+        self->inline_cleanups[i].u.bytes == bytes)
+    {
+      self->inline_cleanups[i].kind = GUM_ARG_CLEANUP_NONE;
+      return bytes;
+    }
+  }
+  if (self->overflow_cleanups != NULL)
+  {
+    for (guint i = 0; i < self->overflow_cleanups->len; i++)
+    {
+      GumQuickArgCleanup * item =
+          &g_array_index (self->overflow_cleanups, GumQuickArgCleanup, i);
+      if (item->kind == GUM_ARG_CLEANUP_BYTES && item->u.bytes == bytes)
+      {
+        item->kind = GUM_ARG_CLEANUP_NONE;
+        return bytes;
+      }
+    }
+  }
   return bytes;
 }
 
@@ -671,7 +904,31 @@ GVariant *
 _gum_quick_args_steal_variant (GumQuickArgs * self,
                                GVariant * variant)
 {
-  self->variants = g_slist_remove (self->variants, variant);
+  if (variant == NULL)
+    return NULL;
+
+  for (guint i = 0; i < self->n_inline_cleanups; i++)
+  {
+    if (self->inline_cleanups[i].kind == GUM_ARG_CLEANUP_VARIANT &&
+        self->inline_cleanups[i].u.variant == variant)
+    {
+      self->inline_cleanups[i].kind = GUM_ARG_CLEANUP_NONE;
+      return variant;
+    }
+  }
+  if (self->overflow_cleanups != NULL)
+  {
+    for (guint i = 0; i < self->overflow_cleanups->len; i++)
+    {
+      GumQuickArgCleanup * item =
+          &g_array_index (self->overflow_cleanups, GumQuickArgCleanup, i);
+      if (item->kind == GUM_ARG_CLEANUP_VARIANT && item->u.variant == variant)
+      {
+        item->kind = GUM_ARG_CLEANUP_NONE;
+        return variant;
+      }
+    }
+  }
   return variant;
 }
 
@@ -679,43 +936,56 @@ static void
 gum_quick_args_free_value_later (GumQuickArgs * self,
                                  JSValue v)
 {
+  GumQuickArgCleanup item;
+
   if (!JS_VALUE_HAS_REF_COUNT (v))
     return;
 
-  if (self->values == NULL)
-    self->values = g_array_sized_new (FALSE, FALSE, sizeof (JSValue), 4);
-
-  g_array_append_val (self->values, v);
+  item.kind = GUM_ARG_CLEANUP_JSVALUE;
+  item.u.js_val = v;
+  gum_quick_args_push_cleanup (self, &item);
 }
 
 static void
 gum_quick_args_free_cstring_later (GumQuickArgs * self,
                                    const char * s)
 {
+  GumQuickArgCleanup item;
+
   if (s == NULL)
     return;
 
-  self->cstrings = g_slist_prepend (self->cstrings, (gpointer) s);
+  item.kind = GUM_ARG_CLEANUP_CSTRING;
+  item.u.cstr = s;
+  gum_quick_args_push_cleanup (self, &item);
 }
 
 static void
 gum_quick_args_free_bytes_later (GumQuickArgs * self,
                                  GBytes * b)
 {
+  GumQuickArgCleanup item;
+
   if (b == NULL)
     return;
 
-  self->bytes = g_slist_prepend (self->bytes, b);
+  item.kind = GUM_ARG_CLEANUP_BYTES;
+  item.u.bytes = b;
+  gum_quick_args_push_cleanup (self, &item);
 }
 
 static void
 gum_quick_args_free_variant_later (GumQuickArgs * self,
                                    GVariant * v)
 {
+  GumQuickArgCleanup item;
+
   if (v == NULL)
     return;
 
-  self->variants = g_slist_prepend (self->variants, v);
+  item.kind = GUM_ARG_CLEANUP_VARIANT;
+  item.u.variant = v;
+  gum_quick_args_push_cleanup (self, &item);
 }
 
 gboolean
@@ -756,8 +1026,9 @@ gum_quick_is_any_array_buffer (JSValueConst val,
 {
   if (JS_IsArrayBuffer (val))
     return TRUE;
-  return core != NULL && core->shared_array_buffer_class != 0 &&
-      JS_GetClassID (val) == core->shared_array_buffer_class;
+  return core != NULL && core->value != NULL &&
+      core->value->shared_array_buffer_class != 0 &&
+      JS_GetClassID (val) == core->value->shared_array_buffer_class;
 }
 
 static gboolean
@@ -844,26 +1115,6 @@ _gum_quick_buffer_span_get (JSContext * ctx,
 
   if (JS_GetTypedArrayType (val) >= 0)
   {
-    /* Use cached built-in %TypedArray.prototype% native slot getters to avoid
-     * any user JS getter re-entrancy and handle length-tracking RABs safely. */
-    if (core != NULL &&
-        JS_IsFunction (ctx, core->ta_buffer_getter) &&
-        JS_IsFunction (ctx, core->ta_byte_offset_getter) &&
-        JS_IsFunction (ctx, core->ta_byte_length_getter))
-    {
-      size_t byte_offset = 0, byte_length = 0;
-      JSValue check = JS_GetTypedArrayBuffer (ctx, val, &byte_offset,
-          &byte_length, NULL);
-      if (JS_IsException (check))
-        return FALSE;
-      JS_FreeValue (ctx, check);
-
-      return gum_quick_extract_view_via_getters (ctx, val, core,
-          core->ta_buffer_getter, core->ta_byte_offset_getter,
-          core->ta_byte_length_getter,
-          "detached or out-of-bounds TypedArray", span);
-    }
-
     size_t byte_offset = 0, byte_length = 0;
     JSValue buf = JS_GetTypedArrayBuffer (ctx, val, &byte_offset,
         &byte_length, NULL);
@@ -892,16 +1143,16 @@ _gum_quick_buffer_span_get (JSContext * ctx,
     return TRUE;
   }
 
-  if (core != NULL && core->data_view_class != 0 &&
-      JS_GetClassID (val) == core->data_view_class)
+  if (JS_IsDataView (val))
   {
-    if (JS_IsFunction (ctx, core->dv_buffer_getter) &&
-        JS_IsFunction (ctx, core->dv_byte_offset_getter) &&
-        JS_IsFunction (ctx, core->dv_byte_length_getter))
+    if (core != NULL && core->value != NULL &&
+        JS_IsFunction (ctx, core->value->dv_buffer_getter) &&
+        JS_IsFunction (ctx, core->value->dv_byte_offset_getter) &&
+        JS_IsFunction (ctx, core->value->dv_byte_length_getter))
     {
       return gum_quick_extract_view_via_getters (ctx, val, core,
-          core->dv_buffer_getter, core->dv_byte_offset_getter,
-          core->dv_byte_length_getter,
+          core->value->dv_buffer_getter, core->value->dv_byte_offset_getter,
+          core->value->dv_byte_length_getter,
           "detached or out-of-bounds DataView", span);
     }
 
@@ -923,27 +1174,6 @@ _gum_quick_buffer_span_release (JSContext * ctx,
   }
   span->data = NULL;
   span->size = 0;
-}
-
-gboolean
-_gum_quick_buffer_view_get (JSContext * ctx,
-                            JSValueConst val,
-                            GBytes ** bytes)
-{
-  GumQuickBufferSpan span;
-
-  if (!_gum_quick_buffer_span_get (ctx, val, JS_GetContextOpaque (ctx), &span))
-  {
-    if (!JS_HasException (ctx))
-      JS_ThrowTypeError (ctx, "expected an ArrayBuffer or ArrayBufferView");
-    return FALSE;
-  }
-
-  *bytes = (span.data != NULL && span.size > 0)
-      ? g_bytes_new (span.data, span.size)
-      : g_bytes_new (NULL, 0);
-  _gum_quick_buffer_span_release (ctx, &span);
-  return TRUE;
 }
 
 gboolean
@@ -969,13 +1199,16 @@ _gum_quick_bytes_get (JSContext * ctx,
 
   if (JS_IsArray (val))
   {
+    int64_t len64 = 0;
     guint n, i;
 
-    if (!_gum_quick_array_get_length (ctx, val, core, &n))
+    if (JS_GetLength (ctx, val, &len64) < 0)
       return FALSE;
 
-    if (n > GUM_MAX_JS_BYTE_ARRAY_LENGTH)
+    if (len64 > GUM_MAX_JS_BYTE_ARRAY_LENGTH)
       goto array_too_large;
+
+    n = (guint) len64;
 
     tmp_array = g_try_malloc (MAX (n, 1));
     if (tmp_array == NULL)
@@ -1180,10 +1413,8 @@ _gum_quick_uint_get (JSContext * ctx,
 gboolean
 _gum_quick_int64_get (JSContext * ctx,
                       JSValueConst val,
-                      GumQuickCore * core,
                       gint64 * i)
 {
-  (void) core;
   return gum_quick_extract_i64_range (ctx, val, G_MININT64, G_MAXINT64,
       JS_IsBigInt (val) ? "int64 BigInt out of range"
                              : "expected a safe integer or BigInt", i);
@@ -1192,7 +1423,6 @@ _gum_quick_int64_get (JSContext * ctx,
 gboolean
 _gum_quick_int64_parse (JSContext * ctx,
                         JSValueConst val,
-                        GumQuickCore * core,
                         gint64 * i)
 {
   if (JS_IsString (val))
@@ -1235,16 +1465,14 @@ _gum_quick_int64_parse (JSContext * ctx,
     return valid;
   }
 
-  return _gum_quick_int64_get (ctx, val, core, i);
+  return _gum_quick_int64_get (ctx, val, i);
 }
 
 gboolean
 _gum_quick_uint64_get (JSContext * ctx,
                        JSValueConst val,
-                       GumQuickCore * core,
                        guint64 * u)
 {
-  (void) core;
   return gum_quick_extract_u64_range (ctx, val, G_MAXUINT64,
       "expected an unsigned integer", u);
 }
@@ -1252,7 +1480,6 @@ _gum_quick_uint64_get (JSContext * ctx,
 gboolean
 _gum_quick_uint64_parse (JSContext * ctx,
                          JSValueConst val,
-                         GumQuickCore * core,
                          guint64 * u)
 {
   if (JS_IsString (val))
@@ -1296,17 +1523,15 @@ _gum_quick_uint64_parse (JSContext * ctx,
     return valid;
   }
 
-  return _gum_quick_uint64_get (ctx, val, core, u);
+  return _gum_quick_uint64_get (ctx, val, u);
 }
 
 gboolean
 _gum_quick_size_get (JSContext * ctx,
                      JSValueConst val,
-                     GumQuickCore * core,
                      gsize * size)
 {
   guint64 v = 0;
-  (void) core;
   if (!gum_quick_extract_u64_range (ctx, val, (guint64) G_MAXSIZE,
       "expected an unsigned integer", &v))
     return FALSE;
@@ -1317,11 +1542,9 @@ _gum_quick_size_get (JSContext * ctx,
 gboolean
 _gum_quick_ssize_get (JSContext * ctx,
                       JSValueConst val,
-                      GumQuickCore * core,
                       gssize * size)
 {
   gint64 v = 0;
-  (void) core;
   if (!gum_quick_extract_i64_range (ctx, val, (gint64) G_MINSSIZE,
       (gint64) G_MAXSSIZE, "expected an integer", &v))
     return FALSE;
@@ -1370,31 +1593,6 @@ expected_number:
 }
 
 gboolean
-_gum_quick_array_get_length (JSContext * ctx,
-                             JSValueConst array,
-                             GumQuickCore * core,
-                             guint * length)
-{
-  JSValue val;
-  int res;
-  uint32_t v;
-
-  val = JS_GetProperty (ctx, array, GUM_QUICK_CORE_ATOM (core, length));
-  if (JS_IsException (val))
-    return FALSE;
-
-  res = JS_ToUint32 (ctx, &v, val);
-
-  JS_FreeValue (ctx, val);
-
-  if (res != 0)
-    return FALSE;
-
-  *length = v;
-  return TRUE;
-}
-
-gboolean
 _gum_quick_js_array_to_strv (JSContext * ctx,
                              JSValueConst array,
                              GumQuickCore * core,
@@ -1403,24 +1601,29 @@ _gum_quick_js_array_to_strv (JSContext * ctx,
                              gchar *** out_strv,
                              guint * out_len)
 {
+  int64_t len64 = 0;
   guint len, i;
   gchar ** strv;
 
-  if (!_gum_quick_array_get_length (ctx, array, core, &len))
+  (void) core;
+
+  if (JS_GetLength (ctx, array, &len64) < 0)
     return FALSE;
 
-  if (!allow_empty && len == 0)
+  if (!allow_empty && len64 == 0)
   {
     _gum_quick_throw_literal (ctx,
         empty_error != NULL ? empty_error : "expected non-empty array");
     return FALSE;
   }
 
-  if (len > GUM_MAX_JS_STRV_LENGTH)
+  if (len64 > GUM_MAX_JS_STRV_LENGTH)
   {
     _gum_quick_throw_literal (ctx, "array too large");
     return FALSE;
   }
+
+  len = (guint) len64;
 
   strv = g_new0 (gchar *, (gsize) len + 1);
   for (i = 0; i < len; i++)
@@ -1461,376 +1664,6 @@ _gum_quick_js_array_to_strv (JSContext * ctx,
   return TRUE;
 }
 
-void
-_gum_quick_array_buffer_free (JSRuntime * rt,
-                              void * opaque,
-                              void * ptr)
-{
-  (void) rt;
-  (void) opaque;
-  if (ptr == NULL)
-    return;
-  g_free (ptr);
-}
-
-typedef struct
-{
-  GumQuickCore * core;
-  gsize size;
-  GumQuickArrayBufferFreeFunc real_free;
-  void * real_opaque;
-  gboolean * freed_flag;
-  gboolean accounted;
-  gboolean allow_transfer;
-} GumExternalBufMeta;
-
-static inline void
-gum_quick_sync_qjs_memory_limit (GumQuickCore * core)
-{
-  gsize budget;
-
-  if (core == NULL || core->memory_limit == 0 ||
-      core->runtime_destroying || core->rt == NULL)
-    return;
-
-  /* QuickJS treats limit == 0 as unlimited; clamp exhausted budget to 1 byte. */
-  budget = (core->memory_limit > core->external_bytes)
-      ? (core->memory_limit - core->external_bytes)
-      : (gsize) 1;
-  JS_SetMemoryLimit (core->rt, budget);
-}
-
-static void *
-gum_external_ab_realloc (JSRuntime * rt,
-                         void * opaque,
-                         void * ptr,
-                         size_t size)
-{
-  GumExternalBufMeta * meta = opaque;
-  GumQuickCore * core;
-
-  if (meta == NULL)
-    return NULL;
-
-  core = meta->core;
-
-  if (size > 0)
-  {
-    void * new_ptr;
-
-    if (!meta->allow_transfer)
-      return NULL;
-
-    if (meta->accounted && core != NULL && core->memory_limit > 0 &&
-        size > meta->size)
-    {
-      gsize delta = size - meta->size;
-      if (core->external_bytes > core->memory_limit ||
-          delta > core->memory_limit - core->external_bytes)
-        return NULL;
-    }
-
-    if (meta->real_free == _gum_quick_array_buffer_free &&
-        (meta->real_opaque == NULL || meta->real_opaque == ptr))
-    {
-      new_ptr = g_try_realloc (ptr, size);
-      if (new_ptr == NULL)
-        return NULL;
-      meta->real_opaque = new_ptr;
-    }
-    else
-    {
-      new_ptr = g_try_malloc (size);
-      if (new_ptr == NULL)
-        return NULL;
-      if (meta->size > 0 && ptr != NULL)
-        memcpy (new_ptr, ptr, MIN (meta->size, size));
-      if (meta->real_free != NULL && ptr != NULL)
-        meta->real_free (rt, meta->real_opaque, ptr);
-      meta->real_free = _gum_quick_array_buffer_free;
-      meta->real_opaque = new_ptr;
-    }
-    if (size > meta->size)
-      memset ((guint8 *) new_ptr + meta->size, 0, size - meta->size);
-
-    if (meta->accounted && core != NULL)
-    {
-      core->external_bytes = (core->external_bytes >= meta->size)
-          ? (core->external_bytes - meta->size + size)
-          : size;
-      gum_quick_sync_qjs_memory_limit (core);
-    }
-    meta->size = size;
-    return new_ptr;
-  }
-
-  if (meta->freed_flag != NULL)
-    *meta->freed_flag = TRUE;
-
-  if (meta->accounted && core != NULL)
-  {
-    core->external_bytes = (core->external_bytes >= meta->size)
-        ? (core->external_bytes - meta->size)
-        : 0;
-    if (core->external_bytes < core->external_gc_threshold / 2)
-    {
-      gsize floor = (core->base_gc_threshold > 0)
-          ? core->base_gc_threshold
-          : (gsize) (256 * 1024);
-      core->external_gc_threshold = MAX (floor,
-          core->external_bytes + (core->external_bytes >> 1));
-    }
-    gum_quick_sync_qjs_memory_limit (core);
-  }
-
-  if (meta->real_free != NULL && ptr != NULL)
-    meta->real_free (rt, meta->real_opaque, ptr);
-  g_slice_free (GumExternalBufMeta, meta);
-  return NULL;
-}
-
-JSValue
-_gum_quick_array_buffer_new_external (JSContext * ctx,
-                                      GumQuickCore * core,
-                                      void * data,
-                                      size_t len,
-                                      GumQuickArrayBufferFreeFunc free_func,
-                                      void * opaque,
-                                      gboolean allow_transfer,
-                                      gboolean accounted)
-{
-  GumExternalBufMeta * meta;
-  gboolean freed = FALSE;
-  JSValue ab;
-
-  /* Unconditionally takes ownership of @data: every error path invokes
-   * @free_func exactly once so callers never risk double-free or leak. */
-  if (len == 0)
-  {
-    if (data != NULL && free_func != NULL)
-      free_func (JS_GetRuntime (ctx), opaque, data);
-    return JS_NewArrayBufferCopy (ctx, NULL, 0);
-  }
-
-  if (core == NULL)
-    core = JS_GetContextOpaque (ctx);
-
-  if (accounted && core != NULL && core->rt != NULL)
-  {
-    gboolean over_gc = (core->external_gc_threshold > 0 &&
-        len <= G_MAXSIZE - core->external_bytes &&
-        core->external_bytes + len >= core->external_gc_threshold);
-    gboolean over_limit = (core->memory_limit > 0 &&
-        (len > core->memory_limit ||
-         core->external_bytes > core->memory_limit - len));
-
-    if (!core->in_external_gc && (over_gc || over_limit))
-    {
-      gsize floor = (core->base_gc_threshold > 0)
-          ? core->base_gc_threshold
-          : (gsize) (256 * 1024);
-      core->in_external_gc = TRUE;
-      JS_RunGC (core->rt);
-      core->in_external_gc = FALSE;
-      core->external_gc_threshold = core->external_bytes +
-          MAX (floor, core->external_bytes >> 1);
-    }
-
-    if (core->memory_limit > 0 &&
-        (len > core->memory_limit ||
-         core->external_bytes > core->memory_limit - len))
-    {
-      if (data != NULL && free_func != NULL)
-        free_func (JS_GetRuntime (ctx), opaque, data);
-      /* Briefly lift limit so OutOfMemory InternalError can allocate instead of becoming null. */
-      JS_SetMemoryLimit (core->rt, 0);
-      JS_ThrowOutOfMemory (ctx);
-      gum_quick_sync_qjs_memory_limit (core);
-      return JS_EXCEPTION;
-    }
-  }
-
-  meta = g_slice_new0 (GumExternalBufMeta);
-  meta->core = core;
-  meta->size = len;
-  meta->real_free = free_func;
-  meta->real_opaque = opaque;
-  meta->freed_flag = &freed;
-  meta->accounted = (accounted && core != NULL);
-  meta->allow_transfer = allow_transfer;
-
-  if (meta->accounted)
-  {
-    core->external_bytes += len;
-    gum_quick_sync_qjs_memory_limit (core);
-  }
-
-  ab = JS_NewArrayBuffer (ctx, (uint8_t *) data, len, 0,
-      gum_external_ab_realloc, meta, FALSE);
-  if (!freed)
-    meta->freed_flag = NULL;
-
-  if (JS_IsException (ab))
-  {
-    gboolean was_oom = FALSE;
-    if (meta->accounted && core != NULL && core->memory_limit > 0 &&
-        core->rt != NULL)
-    {
-      JSValue exc = JS_GetException (ctx);
-      was_oom = JS_IsNull (exc);
-      if (!was_oom)
-        JS_Throw (ctx, exc);
-    }
-    if (!freed)
-      gum_external_ab_realloc (JS_GetRuntime (ctx), meta, data, 0);
-    if (was_oom)
-    {
-      JS_SetMemoryLimit (core->rt, 0);
-      JS_ThrowOutOfMemory (ctx);
-      gum_quick_sync_qjs_memory_limit (core);
-    }
-    return JS_EXCEPTION;
-  }
-
-  /* Only tag mmap-backed ABs so normal external ABs keep the native Shape. */
-  if (!allow_transfer)
-  {
-    if (core == NULL || core->mmap_ab_atom == JS_ATOM_NULL ||
-        JS_DefinePropertyValue (ctx, ab, core->mmap_ab_atom, JS_TRUE, 0) < 0)
-    {
-      gboolean has_exc = JS_HasException (ctx);
-      JS_FreeValue (ctx, ab);
-      return has_exc ? JS_EXCEPTION : JS_ThrowOutOfMemory (ctx);
-    }
-  }
-
-  return ab;
-}
-
-JSValue
-_gum_quick_array_buffer_new_take_slice (JSContext * ctx,
-                                        GumQuickCore * core,
-                                        gpointer * buf_slot,
-                                        gsize alloc_size,
-                                        gsize used_size)
-{
-  if (used_size == 0 || *buf_slot == NULL)
-    return JS_NewArrayBufferCopy (ctx, NULL, 0);
-
-  if (used_size >= alloc_size / 2)
-  {
-    gpointer stolen = g_steal_pointer (buf_slot);
-    gpointer shrunk = (used_size < alloc_size)
-        ? g_try_realloc (stolen, used_size)
-        : stolen;
-    if (shrunk != NULL)
-      stolen = shrunk;
-    return _gum_quick_array_buffer_new_external (ctx, core, stolen,
-        used_size, _gum_quick_array_buffer_free, stolen, TRUE, TRUE);
-  }
-
-  return JS_NewArrayBufferCopy (ctx, *buf_slot, used_size);
-}
-
-static JSValue
-gum_quick_array_buffer_transfer_wrapper (JSContext * ctx,
-                                         JSValueConst this_val,
-                                         int argc,
-                                         JSValueConst * argv,
-                                         int magic,
-                                         JSValue * func_data)
-{
-  GumQuickCore * core = JS_GetContextOpaque (ctx);
-
-  (void) magic;
-
-  if (core != NULL && core->mmap_ab_atom != JS_ATOM_NULL &&
-      JS_IsArrayBuffer (this_val))
-  {
-    int is_mmap = JS_HasProperty (ctx, this_val, core->mmap_ab_atom);
-    if (is_mmap < 0)
-      return JS_EXCEPTION;
-    if (is_mmap > 0)
-      return JS_ThrowTypeError (ctx, "cannot transfer an mmap-backed ArrayBuffer");
-  }
-
-  return JS_Call (ctx, func_data[0], this_val, argc, argv);
-}
-
-void
-_gum_quick_value_init_transfer_wrapper (JSContext * ctx,
-                                        GumQuickCore * core,
-                                        JSValue global_obj)
-{
-  static const char * const methods[2] = { "transfer", "transferToFixedLength" };
-  JSValue ab_ctor, ab_proto;
-
-  if (core->mmap_ab_atom == JS_ATOM_NULL)
-  {
-    JSValue sym = JS_NewPrivateSymbol (ctx, "gum.mmapArrayBuffer");
-    if (!JS_IsException (sym))
-    {
-      core->mmap_ab_atom = JS_ValueToAtom (ctx, sym);
-      JS_FreeValue (ctx, sym);
-    }
-    else
-    {
-      JS_FreeValue (ctx, JS_GetException (ctx));
-    }
-  }
-
-  ab_ctor = JS_GetPropertyStr (ctx, global_obj, "ArrayBuffer");
-  if (!JS_IsObject (ab_ctor))
-  {
-    if (JS_IsException (ab_ctor))
-      JS_FreeValue (ctx, JS_GetException (ctx));
-    else
-      JS_FreeValue (ctx, ab_ctor);
-    return;
-  }
-
-  ab_proto = JS_GetPropertyStr (ctx, ab_ctor, "prototype");
-  JS_FreeValue (ctx, ab_ctor);
-  if (!JS_IsObject (ab_proto))
-  {
-    if (JS_IsException (ab_proto))
-      JS_FreeValue (ctx, JS_GetException (ctx));
-    else
-      JS_FreeValue (ctx, ab_proto);
-    return;
-  }
-
-  for (guint i = 0; i < G_N_ELEMENTS (methods); i++)
-  {
-    JSValue orig = JS_GetPropertyStr (ctx, ab_proto, methods[i]);
-    if (JS_IsFunction (ctx, orig))
-    {
-      JSValue wrapped = JS_NewCFunctionData (ctx,
-          gum_quick_array_buffer_transfer_wrapper, 0, (int) i, 1, &orig);
-      if (!JS_IsException (wrapped))
-      {
-        if (JS_DefinePropertyValueStr (ctx, ab_proto, methods[i], wrapped,
-            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
-            JS_HasException (ctx))
-        {
-          JS_FreeValue (ctx, JS_GetException (ctx));
-        }
-      }
-      else
-      {
-        JS_FreeValue (ctx, JS_GetException (ctx));
-      }
-    }
-    else if (JS_IsException (orig))
-    {
-      JS_FreeValue (ctx, JS_GetException (ctx));
-    }
-    JS_FreeValue (ctx, orig);
-  }
-
-  JS_FreeValue (ctx, ab_proto);
-}
-
 JSValue
 _gum_quick_create_instance (JSContext * ctx,
                             JSValueConst new_target,
@@ -1839,8 +1672,8 @@ _gum_quick_create_instance (JSContext * ctx,
 {
   JSValue proto, obj;
 
-  proto = JS_GetProperty (ctx, new_target,
-      GUM_QUICK_CORE_ATOM (core, prototype));
+  (void) core;
+  proto = JS_GetPropertyStr (ctx, new_target, "prototype");
   if (JS_IsException (proto))
     return JS_EXCEPTION;
 
@@ -1855,29 +1688,71 @@ _gum_quick_create_instance (JSContext * ctx,
   return obj;
 }
 
-JSValue
-_gum_quick_error_new (JSContext * ctx,
-                      const gchar * message,
-                      GumQuickCore * core)
+static inline JSValue
+gum_quick_throw_value (JSContext * ctx,
+                       JSValue err)
 {
+  return JS_IsException (err) ? JS_EXCEPTION : JS_Throw (ctx, err);
+}
+
+static JSValue
+gum_quick_error_new_with_ctor (JSContext * ctx,
+                               JSValueConst ctor,
+                               const gchar * message)
+{
+  JSValue msg, err;
   gboolean had_exc;
   JSValue saved_exc = JS_UNDEFINED;
-  JSValue err;
-
-  (void) core;
 
   had_exc = JS_HasException (ctx);
   if (had_exc)
     saved_exc = JS_GetException (ctx);
 
-  /* JS_NewError runs build_backtrace before message is set; ThrowPlainError sets message first */
-  JS_ThrowPlainError (ctx, "%s", message != NULL ? message : "error");
-  err = JS_GetException (ctx);
+  if (!JS_IsFunction (ctx, ctor))
+  {
+    err = JS_NewPlainError (ctx, "%s", message != NULL ? message : "error");
+    if (had_exc)
+    {
+      if (JS_IsException (err))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      JS_Throw (ctx, saved_exc);
+    }
+    return err;
+  }
+
+  /* Avoid JS_MakeError's 256-byte vsnprintf stack buffer (which truncates
+   * long messages or splits UTF-8 sequences) and ignore user globalThis.Error overrides. */
+  msg = JS_NewString (ctx, message != NULL ? message : "");
+  if (JS_IsException (msg))
+  {
+    if (had_exc)
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+      JS_Throw (ctx, saved_exc);
+    }
+    return JS_EXCEPTION;
+  }
+
+  err = JS_CallConstructor (ctx, ctor, 1, &msg);
+  JS_FreeValue (ctx, msg);
 
   if (had_exc)
+  {
+    if (JS_IsException (err))
+      JS_FreeValue (ctx, JS_GetException (ctx));
     JS_Throw (ctx, saved_exc);
+  }
 
   return err;
+}
+
+JSValue
+_gum_quick_error_new (JSContext * ctx,
+                      const gchar * message)
+{
+  GumQuickCore * core = JS_GetContextOpaque (ctx);
+  JSValueConst ctor = (core != NULL) ? core->error_ctor : JS_UNDEFINED;
+  return gum_quick_error_new_with_ctor (ctx, ctor, message);
 }
 
 static const gchar *
@@ -2137,8 +2012,7 @@ gum_quick_error_define_str_prop (JSContext * ctx,
 
 JSValue
 _gum_quick_error_new_take_error (JSContext * ctx,
-                                 GError ** error,
-                                 GumQuickCore * core)
+                                 GError ** error)
 {
   JSValue result;
   GError * e;
@@ -2204,7 +2078,7 @@ _gum_quick_error_new_take_error (JSContext * ctx,
       }
     }
 
-    result = _gum_quick_error_new (ctx, message->str, core);
+    result = _gum_quick_error_new (ctx, message->str);
     if (!JS_IsException (result))
     {
       gum_quick_error_define_str_prop (ctx, result, "code", code_name);
@@ -2264,10 +2138,10 @@ _gum_quick_try_unwrap (JSValue val,
     JSClassID cur = concrete_class;
     while (cur != klass)
     {
-      if (core->subclasses == NULL)
+      if (core->value == NULL || core->value->subclasses == NULL)
         return FALSE;
       cur = GPOINTER_TO_SIZE (g_hash_table_lookup (
-          core->subclasses, GSIZE_TO_POINTER (cur)));
+          core->value->subclasses, GSIZE_TO_POINTER (cur)));
       if (cur == 0)
         return FALSE;
     }
@@ -2316,9 +2190,9 @@ _gum_quick_create_subclass (JSContext * ctx,
   proto = JS_NewObjectProto (ctx, parent_prototype);
   JS_SetClassProto (ctx, id, proto);
 
-  if (core->subclasses == NULL)
-    core->subclasses = g_hash_table_new (NULL, NULL);
-  g_hash_table_insert (core->subclasses, GSIZE_TO_POINTER (id),
+  if (core->value->subclasses == NULL)
+    core->value->subclasses = g_hash_table_new (NULL, NULL);
+  g_hash_table_insert (core->value->subclasses, GSIZE_TO_POINTER (id),
       GSIZE_TO_POINTER (parent_class));
 
   *klass = id;
@@ -2326,13 +2200,15 @@ _gum_quick_create_subclass (JSContext * ctx,
 }
 
 JSValue
-_gum_quick_throw (JSContext * ctx,
-                  const gchar * format,
-                  ...)
+gum_quick_throw (JSContext * ctx,
+                 const gchar * format,
+                 ...)
 {
   JSValue result;
   va_list args;
   gchar * message;
+
+  g_return_val_if_fail (ctx != NULL && format != NULL, JS_EXCEPTION);
 
   va_start (args, format);
   message = g_strdup_vprintf (format, args);
@@ -2344,22 +2220,74 @@ _gum_quick_throw (JSContext * ctx,
 }
 
 JSValue
-_gum_quick_throw_literal (JSContext * ctx,
-                          const gchar * message)
+gum_quick_throw_type (JSContext * ctx,
+                      const gchar * format,
+                      ...)
 {
-  return JS_Throw (ctx,
-      _gum_quick_error_new (ctx, message, JS_GetContextOpaque (ctx)));
+  GumQuickCore * core;
+  JSValueConst ctor;
+  va_list args;
+  gchar * message;
+  JSValue err;
+
+  g_return_val_if_fail (ctx != NULL && format != NULL, JS_EXCEPTION);
+
+  core = JS_GetContextOpaque (ctx);
+  ctor = (core != NULL) ? core->type_error_ctor : JS_UNDEFINED;
+
+  va_start (args, format);
+  message = g_strdup_vprintf (format, args);
+  va_end (args);
+
+  err = gum_quick_error_new_with_ctor (ctx, ctor, message);
+  g_free (message);
+  return gum_quick_throw_value (ctx, err);
 }
 
 JSValue
-_gum_quick_throw_error (JSContext * ctx,
-                        GError ** error)
+gum_quick_throw_range (JSContext * ctx,
+                       const gchar * format,
+                       ...)
 {
-  GumQuickCore * core = JS_GetContextOpaque (ctx);
-  JSValue err_val = _gum_quick_error_new_take_error (ctx, error, core);
+  GumQuickCore * core;
+  JSValueConst ctor;
+  va_list args;
+  gchar * message;
+  JSValue err;
+
+  g_return_val_if_fail (ctx != NULL && format != NULL, JS_EXCEPTION);
+
+  core = JS_GetContextOpaque (ctx);
+  ctor = (core != NULL) ? core->range_error_ctor : JS_UNDEFINED;
+
+  va_start (args, format);
+  message = g_strdup_vprintf (format, args);
+  va_end (args);
+
+  err = gum_quick_error_new_with_ctor (ctx, ctor, message);
+  g_free (message);
+  return gum_quick_throw_value (ctx, err);
+}
+
+JSValue
+_gum_quick_throw_literal (JSContext * ctx,
+                          const gchar * message)
+{
+  return gum_quick_throw_value (ctx, _gum_quick_error_new (ctx, message));
+}
+
+JSValue
+gum_quick_throw_error (JSContext * ctx,
+                       GError ** error)
+{
+  JSValue err_val;
+
+  g_return_val_if_fail (ctx != NULL, JS_EXCEPTION);
+
+  err_val = _gum_quick_error_new_take_error (ctx, error);
   if (JS_IsNull (err_val) || JS_IsUndefined (err_val))
-    err_val = _gum_quick_error_new (ctx, "operation failed", core);
-  return JS_Throw (ctx, err_val);
+    err_val = _gum_quick_error_new (ctx, "operation failed");
+  return gum_quick_throw_value (ctx, err_val);
 }
 
 JSValue
@@ -2376,7 +2304,7 @@ _gum_quick_throw_errno (JSContext * ctx,
   message = g_strdup_vprintf (format, args);
   va_end (args);
 
-  err_obj = _gum_quick_error_new (ctx, message, JS_GetContextOpaque (ctx));
+  err_obj = _gum_quick_error_new (ctx, message);
   g_free (message);
 
   if (!JS_IsException (err_obj))
@@ -2387,20 +2315,57 @@ _gum_quick_throw_errno (JSContext * ctx,
         g_quark_to_string (G_FILE_ERROR));
   }
 
-  return JS_Throw (ctx, err_obj);
+  return gum_quick_throw_value (ctx, err_obj);
+}
+
+/* ── Public Addon Helpers: BytesView, Options & GStrv ────────────────────── */
+
+gboolean
+gum_quick_bytes_view_get (JSContext * ctx,
+                          JSValueConst val,
+                          GumQuickBytesView * out_view)
+{
+  GumQuickBufferSpan span;
+
+  g_return_val_if_fail (ctx != NULL && out_view != NULL, FALSE);
+
+  out_view->data = (const guint8 *) "";
+  out_view->size = 0;
+
+  if (!_gum_quick_buffer_span_get (ctx, val, JS_GetContextOpaque (ctx), &span))
+  {
+    if (!JS_HasException (ctx))
+      gum_quick_throw_type (ctx, "expected an ArrayBuffer or ArrayBufferView");
+    return FALSE;
+  }
+
+  out_view->data = (span.size > 0 && span.data != NULL)
+      ? span.data
+      : (const guint8 *) "";
+  out_view->size = span.size;
+  /* @val already holds a live ref to its backing ArrayBuffer for this C frame. */
+  _gum_quick_buffer_span_release (ctx, &span);
+  return TRUE;
 }
 
 gboolean
-_gum_quick_opt_bool (JSContext * ctx,
-                     JSValueConst obj,
-                     const gchar * key,
-                     gboolean * out)
+gum_quick_opt_bool (JSContext * ctx,
+                    JSValueConst obj,
+                    const gchar * key,
+                    gboolean * out)
 {
   JSValue v;
   gboolean b;
 
+  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
+
   if (JS_IsNull (obj) || JS_IsUndefined (obj))
     return TRUE;
+  if (!JS_IsObject (obj))
+  {
+    gum_quick_throw_type (ctx, "options must be an object");
+    return FALSE;
+  }
 
   v = JS_GetPropertyStr (ctx, obj, key);
   if (JS_IsException (v))
@@ -2419,19 +2384,26 @@ _gum_quick_opt_bool (JSContext * ctx,
 }
 
 gboolean
-_gum_quick_opt_int (JSContext * ctx,
-                    JSValueConst obj,
-                    const gchar * key,
-                    gint * out,
-                    gboolean * out_present)
+gum_quick_opt_int (JSContext * ctx,
+                   JSValueConst obj,
+                   const gchar * key,
+                   gint * out,
+                   gboolean * out_present)
 {
   JSValue v;
   gint n;
+
+  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
 
   if (out_present != NULL)
     *out_present = FALSE;
   if (JS_IsNull (obj) || JS_IsUndefined (obj))
     return TRUE;
+  if (!JS_IsObject (obj))
+  {
+    gum_quick_throw_type (ctx, "options must be an object");
+    return FALSE;
+  }
 
   v = JS_GetPropertyStr (ctx, obj, key);
   if (JS_IsException (v))
@@ -2452,16 +2424,63 @@ _gum_quick_opt_int (JSContext * ctx,
 }
 
 gboolean
-_gum_quick_opt_string (JSContext * ctx,
-                       JSValueConst obj,
-                       const gchar * key,
-                       gchar ** out)
+gum_quick_opt_uint (JSContext * ctx,
+                    JSValueConst obj,
+                    const gchar * key,
+                    guint * out,
+                    gboolean * out_present)
 {
   JSValue v;
+  guint n;
+
+  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
+
+  if (out_present != NULL)
+    *out_present = FALSE;
+  if (JS_IsNull (obj) || JS_IsUndefined (obj))
+    return TRUE;
+  if (!JS_IsObject (obj))
+  {
+    gum_quick_throw_type (ctx, "options must be an object");
+    return FALSE;
+  }
+
+  v = JS_GetPropertyStr (ctx, obj, key);
+  if (JS_IsException (v))
+    return FALSE;
+  if (!JS_IsUndefined (v) && !JS_IsNull (v))
+  {
+    if (!_gum_quick_uint_get (ctx, v, &n))
+    {
+      JS_FreeValue (ctx, v);
+      return FALSE;
+    }
+    *out = n;
+    if (out_present != NULL)
+      *out_present = TRUE;
+  }
+  JS_FreeValue (ctx, v);
+  return TRUE;
+}
+
+gboolean
+gum_quick_opt_string (JSContext * ctx,
+                      JSValueConst obj,
+                      const gchar * key,
+                      gchar ** out)
+{
+  JSValue v;
+
+  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
 
   *out = NULL;
   if (JS_IsNull (obj) || JS_IsUndefined (obj))
     return TRUE;
+  if (!JS_IsObject (obj))
+  {
+    gum_quick_throw_type (ctx, "options must be an object");
+    return FALSE;
+  }
 
   v = JS_GetPropertyStr (ctx, obj, key);
   if (JS_IsException (v))
@@ -2482,16 +2501,23 @@ _gum_quick_opt_string (JSContext * ctx,
 }
 
 gboolean
-_gum_quick_opt_func (JSContext * ctx,
-                     JSValueConst obj,
-                     const gchar * key,
-                     JSValue * out)
+gum_quick_opt_func (JSContext * ctx,
+                    JSValueConst obj,
+                    const gchar * key,
+                    JSValue * out)
 {
   JSValue v;
+
+  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
 
   *out = JS_UNDEFINED;
   if (JS_IsNull (obj) || JS_IsUndefined (obj))
     return TRUE;
+  if (!JS_IsObject (obj))
+  {
+    gum_quick_throw_type (ctx, "options must be an object");
+    return FALSE;
+  }
 
   v = JS_GetPropertyStr (ctx, obj, key);
   if (JS_IsException (v))
@@ -2504,11 +2530,64 @@ _gum_quick_opt_func (JSContext * ctx,
   if (!JS_IsFunction (ctx, v))
   {
     JS_FreeValue (ctx, v);
-    JS_ThrowTypeError (ctx, "options.%s must be a function", key);
+    gum_quick_throw_type (ctx, "options.%s must be a function", key);
     return FALSE;
   }
   *out = v;
   return TRUE;
+}
+
+gboolean
+gum_quick_js_to_strv (JSContext * ctx,
+                      JSValueConst array,
+                      gboolean allow_empty,
+                      gchar *** out_strv,
+                      guint * out_len)
+{
+  g_return_val_if_fail (ctx != NULL && out_strv != NULL, FALSE);
+  if (!JS_IsArray (array))
+  {
+    gum_quick_throw_type (ctx, "expected an array of strings");
+    return FALSE;
+  }
+  return _gum_quick_js_array_to_strv (ctx, array, JS_GetContextOpaque (ctx),
+      allow_empty, NULL, out_strv, out_len);
+}
+
+JSValue
+gum_quick_strv_to_js (JSContext * ctx,
+                      const gchar * const * strv,
+                      gssize len)
+{
+  gsize count = 0;
+  JSValue arr;
+
+  g_return_val_if_fail (ctx != NULL, JS_EXCEPTION);
+
+  if (strv != NULL)
+  {
+    if (len < 0)
+      count = g_strv_length ((gchar **) strv);
+    else
+      count = (gsize) len;
+  }
+
+  arr = JS_NewArray (ctx);
+  if (JS_IsException (arr))
+    return JS_EXCEPTION;
+
+  for (gsize i = 0; i < count; i++)
+  {
+    JSValue s = (strv[i] != NULL) ? JS_NewString (ctx, strv[i]) : JS_NULL;
+    if (JS_IsException (s) ||
+        JS_DefinePropertyValueUint32 (ctx, arr, (uint32_t) i, s,
+            JS_PROP_C_W_E) < 0)
+    {
+      JS_FreeValue (ctx, arr);
+      return JS_EXCEPTION;
+    }
+  }
+  return arr;
 }
 
 /* RFC 3629 / WHATWG UTF-8 validation with 64-bit SWAR ASCII fast path. */

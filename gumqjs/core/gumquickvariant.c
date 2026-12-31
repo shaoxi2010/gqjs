@@ -35,7 +35,7 @@ gum_quick_variant_wrap_proto (JSContext * ctx,
   if (value == NULL)
     return JS_NULL;
 
-  obj = JS_NewObjectProtoClass (ctx, proto, core->variant_class);
+  obj = JS_NewObjectProtoClass (ctx, proto, core->variant->variant_class);
   if (JS_IsException (obj))
   {
     g_variant_unref (g_variant_ref_sink (value));
@@ -55,13 +55,13 @@ gum_quick_variant_new_object (JSContext * ctx,
 
   if (value == NULL)
     return JS_NULL;
-  if (core == NULL || core->variant_class == 0)
+  if (core == NULL || core->variant == NULL || core->variant->variant_class == 0)
   {
     g_variant_unref (g_variant_ref_sink (value));
     return _gum_quick_throw_literal (ctx, "Variant class is not initialized");
   }
 
-  proto = JS_GetClassProto (ctx, core->variant_class);
+  proto = JS_GetClassProto (ctx, core->variant->variant_class);
   obj = gum_quick_variant_wrap_proto (ctx, proto, core, value);
   JS_FreeValue (ctx, proto);
   return obj;
@@ -73,10 +73,10 @@ gum_quick_variant_from_object (JSContext * ctx,
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
 
-  if (core == NULL || core->variant_class == 0 || !JS_IsObject (value))
+  if (core == NULL || core->variant == NULL || core->variant->variant_class == 0 || !JS_IsObject (value))
     return NULL;
 
-  return JS_GetOpaque (value, core->variant_class);
+  return JS_GetOpaque (value, core->variant->variant_class);
 }
 
 static gboolean
@@ -85,7 +85,7 @@ gum_variant_unwrap (JSContext * ctx,
                     GumQuickCore * core,
                     GVariant ** out)
 {
-  return _gum_quick_unwrap (ctx, val, core->variant_class, core,
+  return _gum_quick_unwrap (ctx, val, core->variant->variant_class, core,
       (gpointer *) out);
 }
 
@@ -96,10 +96,10 @@ gum_quick_variant_finalize (JSRuntime * rt,
   GumQuickCore * core = JS_GetRuntimeOpaque (rt);
   GVariant * v;
 
-  if (core == NULL || core->variant_class == 0)
+  if (core == NULL || core->variant == NULL || core->variant->variant_class == 0)
     return;
 
-  v = JS_GetOpaque (val, core->variant_class);
+  v = JS_GetOpaque (val, core->variant->variant_class);
   if (v == NULL)
     return;
 
@@ -133,14 +133,14 @@ gumjs_variant_construct (JSContext * ctx,
 
   if (type_str[0] == '\0' || !g_variant_type_string_is_valid (type_str))
   {
-    res = _gum_quick_throw (ctx, "invalid GVariant type '%s'", type_str);
+    res = gum_quick_throw (ctx, "invalid GVariant type '%s'", type_str);
     _gum_quick_args_destroy (&args);
     return res;
   }
 
   if (!g_variant_type_is_definite (G_VARIANT_TYPE (type_str)))
   {
-    res = _gum_quick_throw (ctx,
+    res = gum_quick_throw (ctx,
         "GVariant type '%s' must be a definite type", type_str);
     _gum_quick_args_destroy (&args);
     return res;
@@ -174,10 +174,10 @@ gumjs_variant_construct (JSContext * ctx,
       g_clear_error (&error);
       return JS_EXCEPTION;
     }
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   }
 
-  res = _gum_quick_create_instance (ctx, new_target, core->variant_class, core);
+  res = _gum_quick_create_instance (ctx, new_target, core->variant->variant_class, core);
   if (JS_IsException (res))
   {
     g_variant_unref (v);
@@ -203,7 +203,7 @@ gumjs_variant_from (JSContext * ctx,
 
   v = gum_quick_js_to_variant (ctx, argv[0], &error);
   if (error != NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
   if (v == NULL)
     return _gum_quick_throw_literal (ctx,
         "cannot infer GVariant type for null or undefined (use new Variant('m*', null))");
@@ -237,7 +237,7 @@ gumjs_variant_from_bytes (JSContext * ctx,
   if (type_str[0] == '\0' || !g_variant_type_string_is_valid (type_str) ||
       !g_variant_type_is_definite (G_VARIANT_TYPE (type_str)))
   {
-    res = _gum_quick_throw (ctx, "invalid definite GVariant type '%s'",
+    res = gum_quick_throw (ctx, "invalid definite GVariant type '%s'",
         type_str);
     _gum_quick_args_destroy (&args);
     return res;
@@ -280,7 +280,7 @@ gumjs_variant_parse (JSContext * ctx,
   {
     if (type_str[0] == '\0' || !g_variant_type_string_is_valid (type_str))
     {
-      res = _gum_quick_throw (ctx, "invalid GVariant type '%s'", type_str);
+      res = gum_quick_throw (ctx, "invalid GVariant type '%s'", type_str);
       _gum_quick_args_destroy (&args);
       return res;
     }
@@ -290,7 +290,7 @@ gumjs_variant_parse (JSContext * ctx,
   v = g_variant_parse (vtype, text, NULL, NULL, &error);
   _gum_quick_args_destroy (&args);
   if (v == NULL)
-    return _gum_quick_throw_error (ctx, &error);
+    return gum_quick_throw_error (ctx, &error);
 
   res = gum_quick_variant_new_object (ctx, v);
   g_variant_unref (v);
@@ -564,14 +564,16 @@ static const JSCFunctionListEntry gumjs_variant_entries[] =
 };
 
 void
-_gum_quick_variant_init (GumQuickCore * core,
+_gum_quick_variant_init (GumQuickVariantState * self,
+                         GumQuickCore * core,
                          JSValue ns)
 {
   JSContext * ctx = core->ctx;
   JSValue proto, ctor;
 
+  self->variant_class = 0;
   _gum_quick_create_class (ctx, &gumjs_variant_def, core,
-      &core->variant_class, &proto);
+      &self->variant_class, &proto);
   ctor = JS_NewCFunction2 (ctx, gumjs_variant_construct,
       gumjs_variant_def.class_name, 2, JS_CFUNC_constructor, 0);
   JS_SetConstructor (ctx, ctor, proto);
@@ -1260,7 +1262,7 @@ js_dict_key_to_variant (JSContext * ctx,
       g_variant_type_equal (kt, G_VARIANT_TYPE_UINT64))
   {
     guint64 ku = 0;
-    if (!_gum_quick_uint64_parse (ctx, kjs, core, &ku))
+    if (!_gum_quick_uint64_parse (ctx, kjs, &ku))
     {
       variant_set_js_exception_error (ctx, "expected unsigned integer key",
           error);
@@ -1305,7 +1307,7 @@ js_dict_key_to_variant (JSContext * ctx,
       g_variant_type_equal (kt, G_VARIANT_TYPE_INT64))
   {
     gint64 ki = 0;
-    if (!_gum_quick_int64_parse (ctx, kjs, core, &ki))
+    if (!_gum_quick_int64_parse (ctx, kjs, &ki))
     {
       variant_set_js_exception_error (ctx, "expected integer key", error);
       return NULL;
@@ -1387,9 +1389,9 @@ js_to_variant_typed_depth (JSContext * ctx,
         "JS value exceeds maximum nesting depth (possible cycle)");
     return NULL;
   }
-  if (core != NULL && core->variant_class != 0 && JS_IsObject (val))
+  if (core != NULL && core->variant != NULL && core->variant->variant_class != 0 && JS_IsObject (val))
   {
-    GVariant * existing = JS_GetOpaque (val, core->variant_class);
+    GVariant * existing = JS_GetOpaque (val, core->variant->variant_class);
     if (existing != NULL)
     {
       if (g_variant_is_of_type (existing, t))
@@ -1497,7 +1499,7 @@ js_to_variant_typed_depth (JSContext * ctx,
   if (g_variant_type_equal (t, G_VARIANT_TYPE_INT64))
   {
     gint64 i = 0;
-    if (!_gum_quick_int64_get (ctx, val, core, &i))
+    if (!_gum_quick_int64_get (ctx, val, &i))
     {
       variant_set_js_exception_error (ctx, "expected int64", error);
       return NULL;
@@ -1507,7 +1509,7 @@ js_to_variant_typed_depth (JSContext * ctx,
   if (g_variant_type_equal (t, G_VARIANT_TYPE_UINT64))
   {
     guint64 u = 0;
-    if (!_gum_quick_uint64_get (ctx, val, core, &u))
+    if (!_gum_quick_uint64_get (ctx, val, &u))
     {
       variant_set_js_exception_error (ctx, "expected uint64", error);
       return NULL;
@@ -1555,7 +1557,7 @@ js_to_variant_typed_depth (JSContext * ctx,
   {
     const GVariantType * kt = g_variant_type_key (t);
     const GVariantType * vt = g_variant_type_value (t);
-    guint len = 0;
+    int64_t len = 0;
     JSValue kjs, vjs;
     GVariant * kv, * vv, * entry;
 
@@ -1565,7 +1567,7 @@ js_to_variant_typed_depth (JSContext * ctx,
           "expected [key, value] array for GVariant dict entry");
       return NULL;
     }
-    if (!_gum_quick_array_get_length (ctx, val, core, &len))
+    if (JS_GetLength (ctx, val, &len) < 0)
     {
       variant_set_js_exception_error (ctx, "failed to read array length",
           error);
@@ -1574,7 +1576,7 @@ js_to_variant_typed_depth (JSContext * ctx,
     if (len != 2)
     {
       g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "dict entry expects 2 elements, got %u", len);
+          "dict entry expects 2 elements, got %" G_GINT64_FORMAT, (gint64) len);
       return NULL;
     }
 
@@ -1616,7 +1618,7 @@ js_to_variant_typed_depth (JSContext * ctx,
     GVariantBuilder b;
     const GVariantType * elem = g_variant_type_first (t);
     guint expected = (guint) g_variant_type_n_items (t);
-    guint actual = 0;
+    int64_t actual = 0;
     uint32_t idx = 0;
 
     if (!JS_IsArray (val))
@@ -1625,16 +1627,17 @@ js_to_variant_typed_depth (JSContext * ctx,
           "expected array for GVariant tuple");
       return NULL;
     }
-    if (!_gum_quick_array_get_length (ctx, val, core, &actual))
+    if (JS_GetLength (ctx, val, &actual) < 0)
     {
       variant_set_js_exception_error (ctx, "failed to read tuple length",
           error);
       return NULL;
     }
-    if (actual != expected)
+    if (actual != (int64_t) expected)
     {
       g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
-          "GVariant tuple expects %u elements, got %u", expected, actual);
+          "GVariant tuple expects %u elements, got %" G_GINT64_FORMAT,
+          expected, (gint64) actual);
       return NULL;
     }
 
@@ -1742,6 +1745,7 @@ js_to_variant_typed_depth (JSContext * ctx,
       return g_variant_ref_sink (g_variant_builder_end (&b));
     }
 
+    int64_t len64 = 0;
     guint len = 0;
     GVariantBuilder b;
     if (!JS_IsArray (val))
@@ -1750,18 +1754,19 @@ js_to_variant_typed_depth (JSContext * ctx,
           "expected array for GVariant array");
       return NULL;
     }
-    if (!_gum_quick_array_get_length (ctx, val, core, &len))
+    if (JS_GetLength (ctx, val, &len64) < 0)
     {
       variant_set_js_exception_error (ctx, "expected array for GVariant array",
           error);
       return NULL;
     }
-    if (len > GUM_QUICK_VARIANT_MAX_ARRAY_LEN)
+    if (len64 > GUM_QUICK_VARIANT_MAX_ARRAY_LEN)
     {
       g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
           "JS array exceeds maximum GVariant length");
       return NULL;
     }
+    len = (guint) len64;
     g_variant_builder_init (&b, t);
     for (guint i = 0; i < len; i++)
     {
