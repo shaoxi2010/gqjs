@@ -21,6 +21,18 @@
 
   T.test('AbortController, AbortSignal.abort/timeout/any & sleep cancellation', async () => {
     T.ok(T.throws(() => new AbortSignal()) instanceof TypeError);
+    /* Hybrid C base: zero extra prototype hop & Reflect.construct gate */
+    T.eq(Object.getPrototypeOf(AbortSignal.prototype), Object.prototype);
+    const baseCtor = Object.getPrototypeOf(AbortSignal);
+    T.ok(T.throws(() => Reflect.construct(baseCtor, [], AbortSignal)) instanceof TypeError);
+    T.ok(T.throws(() => new baseCtor()) instanceof TypeError);
+    /* IIFE bootstrap leaves zero internal primitives on globalThis / Script */
+    for (const k of ['_setTimeout', '_setInterval', '_setTimerKeepAlive', '_emitLog',
+        '_emitError', '_setUnhandledExceptionCallback', '_createCancellable', '_registerAbortRuntime']) {
+      T.eq(k in globalThis, false);
+    }
+    T.eq('_load' in Script, false);
+    T.eq('_untrackModule' in Script, false);
 
     const ac = new AbortController();
     const { signal } = ac;
@@ -141,7 +153,9 @@
     T.ok(T.throws(() => queueMicrotask('not-a-fn')) instanceof TypeError);
   });
 
-  T.test('Bounded microtask & nextTick drain yields to timers', async () => {
+  T.test('Bounded microtask drain yields to timers (no legacy Script.nextTick)', async () => {
+    T.eq(typeof Script.nextTick, 'undefined');
+
     /* Runaway queueMicrotask loop (>10000 ticks) must still let setTimeout(0) fire. */
     const microTicks = await new Promise(resolve => {
       setTimeout(() => {
@@ -160,8 +174,8 @@
     });
     T.ok(microTicks >= 10000);
 
-    /* Runaway Script.nextTick loop must also yield so timers can break it. */
-    const nextTicks = await new Promise(resolve => {
+    /* Chained Promise.then spin (>10000 jobs) also yields cleanly to timers. */
+    const promiseTicks = await new Promise(resolve => {
       setTimeout(() => {
         let stopped = false;
         let ticks = 0;
@@ -171,12 +185,12 @@
           if (stopped)
             resolve(ticks);
           else
-            Script.nextTick(spin);
+            Promise.resolve().then(spin);
         }
         spin();
       }, 0);
     });
-    T.ok(nextTicks >= 10000);
+    T.ok(promiseTicks >= 10000);
   });
 
   T.test('Crypto CSPRNG: randomBytes & getRandomValues validation', () => {

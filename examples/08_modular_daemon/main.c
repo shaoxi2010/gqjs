@@ -461,6 +461,7 @@ static void async_close_finish(AsyncCloseState *st) {
         st->vm = NULL;
         /* Full 4-phase teardown: unexports D-Bus objects, cancels timers & frees JSRuntime. */
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
     }
     svc->closing = FALSE;
     GPtrArray *waiters = g_steal_pointer(&svc->close_waiters);
@@ -540,6 +541,7 @@ static void close_service_vm_async(ServiceEntry *svc, gboolean run_exit_hooks,
             return;
         }
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
     }
 
     svc->closing = FALSE;
@@ -628,7 +630,8 @@ static void record_service_fault(ServiceEntry *svc, const gchar *source,
         schedule_quarantine(svc, FALSE, reason);
 }
 
-static void on_service_log(GumQuickLogLevel level, const gchar *text, gpointer ud) {
+static void on_service_log(GumQuickVm *vm, GumQuickLogLevel level, const gchar *text, gpointer ud) {
+    (void)vm;
     ServiceEntry *svc = ud;
     if (!svc->app->serve_mode)
         return;
@@ -637,7 +640,8 @@ static void on_service_log(GumQuickLogLevel level, const gchar *text, gpointer u
     fflush(out);
 }
 
-static void on_service_error(const GumQuickErrorInfo *info, gpointer ud) {
+static void on_service_error(GumQuickVm *vm, const GumQuickErrorInfo *info, gpointer ud) {
+    (void)vm;
     ServiceEntry *svc = ud;
     const gchar *msg = (info->message != NULL && info->message[0] != '\0')
         ? info->message : "unhandled JS error";
@@ -872,9 +876,9 @@ static gboolean finish_temp_read(gpointer ud) {
 static JSValue host_ctl_read_hardware_temp(GumQuickCall *call, gpointer ud) {
     ServiceEntry *svc = ud;
     GumQuickPromise *promise = NULL;
-    JSValue js_promise = gum_quick_call_new_promise(call, &promise);
-    if (JS_IsException(js_promise))
-        return JS_EXCEPTION;
+    JSValue js_promise = gum_quick_call_new_promise(call, NULL, &promise);
+    if (promise == NULL)
+        return js_promise;
 
     TempReadReq *req = g_new0(TempReadReq, 1);
     req->app = svc->app;
@@ -897,20 +901,20 @@ static JSValue host_ctl_log(GumQuickCall *call, gpointer ud) {
 }
 
 static const GumQuickFuncDef k_host_ctl[] = {
-    { "_registerMeta",    host_ctl_register_meta,      2 },
-    { "_registerPath",    host_ctl_register_path,      1 },
-    { "_markReady",       host_ctl_mark_ready,         0 },
-    { "_markFailed",      host_ctl_mark_failed,        1 },
-    { "_reportFault",     host_ctl_report_fault,       2 },
-    { "_resetFaults",     host_ctl_reset_faults,       0 },
-    { "setMetric",        host_ctl_set_metric,         2 },
-    { "getMetrics",       host_ctl_get_metrics,        0 },
-    { "on",               host_ctl_on,                 2 },
-    { "_off",             host_ctl_off,                1 },
-    { "emit",             host_ctl_emit,               2 },
-    { "readHardwareTemp", host_ctl_read_hardware_temp, 0 },
-    { "log",              host_ctl_log,                1 },
-    { NULL, NULL, 0 }
+    GUM_QUICK_FUNC("_registerMeta",    host_ctl_register_meta,      2),
+    GUM_QUICK_FUNC("_registerPath",    host_ctl_register_path,      1),
+    GUM_QUICK_FUNC("_markReady",       host_ctl_mark_ready,         0),
+    GUM_QUICK_FUNC("_markFailed",      host_ctl_mark_failed,        1),
+    GUM_QUICK_FUNC("_reportFault",     host_ctl_report_fault,       2),
+    GUM_QUICK_FUNC("_resetFaults",     host_ctl_reset_faults,       0),
+    GUM_QUICK_FUNC("setMetric",        host_ctl_set_metric,         2),
+    GUM_QUICK_FUNC("getMetrics",       host_ctl_get_metrics,        0),
+    GUM_QUICK_FUNC("on",               host_ctl_on,                 2),
+    GUM_QUICK_FUNC("_off",             host_ctl_off,                1),
+    GUM_QUICK_FUNC("emit",             host_ctl_emit,               2),
+    GUM_QUICK_FUNC("readHardwareTemp", host_ctl_read_hardware_temp, 0),
+    GUM_QUICK_FUNC("log",              host_ctl_log,                1),
+    GUM_QUICK_FUNC_END,
 };
 
 /* ── Service start / reload / stop / GFileMonitor reconciliation ────────── */

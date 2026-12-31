@@ -540,10 +540,11 @@
      * while normal heap ArrayBuffer & 0-byte mmap transfer cleanly. */
     const mappedAb = Os.Unix.mmap(fAsync);
     T.ok(mappedAb.byteLength > 0);
-    T.throws(() => mappedAb.transfer(), /cannot transfer an mmap-backed ArrayBuffer/);
-    T.throws(() => mappedAb.transfer(mappedAb.byteLength + 64), /cannot transfer an mmap-backed ArrayBuffer/);
-    T.throws(() => mappedAb.transferToFixedLength(), /cannot transfer an mmap-backed ArrayBuffer/);
-    T.throws(() => ArrayBuffer.prototype.transfer.call(mappedAb, 64), /cannot transfer an mmap-backed ArrayBuffer/);
+    T.throws(() => mappedAb.transfer(), /cannot transfer a pinned ArrayBuffer/);
+    T.throws(() => mappedAb.transfer(mappedAb.byteLength + 64), /cannot transfer a pinned ArrayBuffer/);
+    T.throws(() => mappedAb.transferToFixedLength(), /cannot transfer a pinned ArrayBuffer/);
+    T.throws(() => mappedAb.transferToImmutable(), /cannot transfer a pinned ArrayBuffer/);
+    T.throws(() => ArrayBuffer.prototype.transfer.call(mappedAb, 64), /cannot transfer a pinned ArrayBuffer/);
 
     const copiedAb = File.readAllBytes(fAsync);
     const xferred = copiedAb.transfer();

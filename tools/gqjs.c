@@ -96,7 +96,8 @@ static void cli_signal_watcher_stop(CliSignalWatcher *sw) {
     g_clear_pointer(&sw->ctx, g_main_context_unref);
 }
 
-static void on_log(GumQuickLogLevel level, const gchar *text, gpointer ud) {
+static void on_log(GumQuickVm *vm, GumQuickLogLevel level, const gchar *text, gpointer ud) {
+    (void)vm;
     (void)ud;
     FILE *out = (level == GUM_QUICK_LOG_ERROR || level == GUM_QUICK_LOG_WARNING)
         ? stderr : stdout;
@@ -104,7 +105,8 @@ static void on_log(GumQuickLogLevel level, const gchar *text, gpointer ud) {
     fflush(out);
 }
 
-static void on_error(const GumQuickErrorInfo *info, gpointer ud) {
+static void on_error(GumQuickVm *vm, const GumQuickErrorInfo *info, gpointer ud) {
+    (void)vm;
     int *error_count = (int *)ud;
     const char *text = (info->stack != NULL && info->stack[0] != '\0')
         ? info->stack : info->message;
@@ -306,6 +308,7 @@ int main(int argc, char **argv) {
         rc = exit_code;
 
     gum_quick_vm_close(vm);
+    gum_quick_vm_unref(vm);
     g_clear_error(&err);
     return rc;
 }

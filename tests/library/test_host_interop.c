@@ -188,10 +188,11 @@ static JSValue host_cancellable_work(GumQuickCall *call, gpointer ud) {
     if (!gum_quick_call_parse_args(call, "u|v", &delay_ms, &opts))
         return JS_EXCEPTION;
 
-    JSValue js_p = gum_quick_call_new_cancellable_promise(call, opts,
-        &promise, &cancellable);
+    const GumQuickPromiseOptions popts = { .js_options = &opts };
+    JSValue js_p = gum_quick_call_new_promise(call, &popts, &promise);
     if (promise == NULL)
         return js_p; /* Pre-aborted or error -> already a rejected Promise */
+    cancellable = g_object_ref(gum_quick_promise_get_cancellable(promise));
 
     if (delay_ms == 0) {
         gum_quick_promise_resolve_js(promise, JS_NewString(call->ctx, "sync-js-ok"));
@@ -221,7 +222,8 @@ static JSValue host_report_done(GumQuickCall *call, gpointer ud) {
     return JS_UNDEFINED;
 }
 
-static void on_js_error(const GumQuickErrorInfo *info, gpointer ud) {
+static void on_js_error(GumQuickVm *vm, const GumQuickErrorInfo *info, gpointer ud) {
+    (void)vm;
     InteropState *st = ud;
     st->error_count++;
     g_free(st->last_error);
@@ -229,22 +231,22 @@ static void on_js_error(const GumQuickErrorInfo *info, gpointer ud) {
 }
 
 static const GumQuickFuncDef k_host_ext_funcs[] = {
-    { "markVoid",    host_mark_void,    0 },
-    { "boolNot",     host_bool_not,     1 },
-    { "intUint",     host_int_uint,     2 },
-    { "sumI64",      host_sum_i64,      2 },
-    { "incU64",      host_inc_u64,      1 },
-    { "mulNum",      host_mul_num,      2 },
-    { "concat",      host_concat,       2 },
-    { "echoVariant", host_echo_variant, 1 },
-    { "variantType", host_variant_type, 1 },
-    { "makeVariantObj", host_make_variant_obj, 0 },
-    { "inspectVariantObj", host_inspect_variant_obj, 1 },
-    { "xorBytes",    host_xor_bytes,    1 },
-    { "failWith",    host_fail_with,    1 },
-    { "cancellableWork", host_cancellable_work, 1 },
-    { "reportDone",  host_report_done,  1 },
-    { NULL, NULL, 0 }
+    GUM_QUICK_FUNC("markVoid",          host_mark_void,          0),
+    GUM_QUICK_FUNC("boolNot",           host_bool_not,           1),
+    GUM_QUICK_FUNC("intUint",           host_int_uint,           2),
+    GUM_QUICK_FUNC("sumI64",            host_sum_i64,            2),
+    GUM_QUICK_FUNC("incU64",            host_inc_u64,            1),
+    GUM_QUICK_FUNC("mulNum",            host_mul_num,            2),
+    GUM_QUICK_FUNC("concat",            host_concat,             2),
+    GUM_QUICK_FUNC("echoVariant",       host_echo_variant,       1),
+    GUM_QUICK_FUNC("variantType",       host_variant_type,       1),
+    GUM_QUICK_FUNC("makeVariantObj",    host_make_variant_obj,   0),
+    GUM_QUICK_FUNC("inspectVariantObj", host_inspect_variant_obj, 1),
+    GUM_QUICK_FUNC("xorBytes",          host_xor_bytes,          1),
+    GUM_QUICK_FUNC("failWith",          host_fail_with,          1),
+    GUM_QUICK_FUNC("cancellableWork",   host_cancellable_work,   1),
+    GUM_QUICK_FUNC("reportDone",        host_report_done,        1),
+    GUM_QUICK_FUNC_END,
 };
 
 int main(void) {
@@ -467,8 +469,10 @@ int main(void) {
     g_assert_cmpuint(g_variant_get_uint32(typed_u), ==, 1234u);
     g_variant_unref(typed_u);
     gum_quick_vm_close(vm2);
+    gum_quick_vm_unref(vm2);
 
     gum_quick_vm_close(vm);
+    gum_quick_vm_unref(vm);
     for (guint i = 0; i < st.threads->len; i++)
         g_thread_join(g_ptr_array_index(st.threads, i));
     g_ptr_array_free(st.threads, TRUE);

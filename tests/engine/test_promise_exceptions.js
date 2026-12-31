@@ -6,7 +6,7 @@
 
   const workDir = Fs.mkdtemp('gqjs-prom-XXXXXX');
 
-  T.test('Microtask drain order vs GLib macrotasks (Promise.then vs nextTick vs setTimeout)', async () => {
+  T.test('Microtask drain order vs GLib macrotasks (Promise.then vs queueMicrotask vs setTimeout)', async () => {
     const order = [];
     await new Promise(resolve => {
       setTimeout(() => {
@@ -24,7 +24,7 @@
         });
       }, 0);
 
-      Script.nextTick(() => order.push('nextTick'));
+      queueMicrotask(() => order.push('microtask'));
 
       Promise.resolve()
         .then(() => order.push('micro1'))
@@ -36,12 +36,14 @@
     /*
      * Strict invariant:
      *  - sync runs first
-     *  - all chained microtasks drain before nextTick / GLib timers
+     *  - queueMicrotask and Promise.then share the FIFO QuickJS job queue
+     *    and all drain before GLib timers
      *  - timer1's microtasks drain completely before timer2 starts
      */
     T.eq(order[0], 'sync');
-    T.eq(order[1], 'micro1');
-    T.eq(order[2], 'micro2');
+    T.eq(order[1], 'microtask');
+    T.eq(order[2], 'micro1');
+    T.eq(order[3], 'micro2');
     T.ok(order.indexOf('timer1-micro2') < order.indexOf('timer2-sync'),
       `timer1 microtasks must drain before timer2: ${JSON.stringify(order)}`);
     T.ok(order.indexOf('timer2-sync') < order.indexOf('timer2-micro1'));

@@ -31,7 +31,6 @@ typedef struct {
 } TelemetryChannel;
 
 typedef struct {
-    JSClassID class_id;
     gboolean has_active_stream;
     gint init_calls;
     gint flush_calls;
@@ -40,21 +39,15 @@ typedef struct {
     gint channels_freed;
 } TelemetryBinding;
 
-static void channel_finalizer(JSRuntime *rt, JSValue val) {
-    (void)rt;
-    TelemetryChannel *ch = JS_GetOpaque(val, JS_GetClassID(val));
-    if (ch != NULL) {
-        if (ch->freed_counter != NULL)
-            (*ch->freed_counter)++;
-        g_free(ch->name);
-        g_free(ch);
-    }
-}
+static const GumQuickClassDef k_channel_class;
 
-static const JSClassDef k_channel_class_def = {
-    .class_name = "TelemetryChannel",
-    .finalizer = channel_finalizer,
-};
+static void channel_free(gpointer ptr) {
+    TelemetryChannel *ch = ptr;
+    if (ch->freed_counter != NULL)
+        (*ch->freed_counter)++;
+    g_free(ch->name);
+    g_free(ch);
+}
 
 static JSValue channel_ctor(GumQuickCall *call, gpointer ud) {
     TelemetryBinding *b = ud;
@@ -62,22 +55,17 @@ static JSValue channel_ctor(GumQuickCall *call, gpointer ud) {
     if (!gum_quick_call_parse_args(call, "s", &name))
         return JS_EXCEPTION;
 
-    JSValue obj = gum_quick_call_new_instance(call, b->class_id);
-    if (JS_IsException(obj))
-        return JS_EXCEPTION;
-
     TelemetryChannel *ch = g_new0(TelemetryChannel, 1);
     ch->name = g_strdup(name);
     ch->freed_counter = &b->channels_freed;
-    JS_SetOpaque(obj, ch);
-    return obj;
+    return gum_quick_call_new_object(call, &k_channel_class, ch);
 }
 
 static JSValue channel_push(GumQuickCall *call, gpointer ud) {
-    TelemetryBinding *b = ud;
+    (void)ud;
     TelemetryChannel *ch = NULL;
     gdouble sample = 0.0;
-    if (!gum_quick_vm_unwrap(call->vm, call->this_val, b->class_id, (gpointer *)&ch))
+    if (!gum_quick_call_unwrap_object(call, &k_channel_class, (gpointer *)&ch))
         return JS_EXCEPTION;
     if (!gum_quick_call_parse_args(call, "n", &sample))
         return JS_EXCEPTION;
@@ -88,9 +76,9 @@ static JSValue channel_push(GumQuickCall *call, gpointer ud) {
 }
 
 static JSValue channel_summary(GumQuickCall *call, gpointer ud) {
-    TelemetryBinding *b = ud;
+    (void)ud;
     TelemetryChannel *ch = NULL;
-    if (!gum_quick_vm_unwrap(call->vm, call->this_val, b->class_id, (gpointer *)&ch))
+    if (!gum_quick_call_unwrap_object(call, &k_channel_class, (gpointer *)&ch))
         return JS_EXCEPTION;
 
     GVariantDict d;
@@ -103,25 +91,25 @@ static JSValue channel_summary(GumQuickCall *call, gpointer ud) {
 }
 
 static const GumQuickFuncDef k_channel_methods[] = {
-    { "push",    channel_push,    1 },
-    { "summary", channel_summary, 0 },
-    { NULL, NULL, 0 }
+    GUM_QUICK_FUNC("push",    channel_push,    1),
+    GUM_QUICK_FUNC("summary", channel_summary, 0),
+    GUM_QUICK_FUNC_END,
+};
+
+static const GumQuickClassDef k_channel_class = {
+    .name = "TelemetryChannel",
+    .ctor = channel_ctor,
+    .ctor_length = 1,
+    .opaque_destroy = channel_free,
+    .methods = k_channel_methods,
 };
 
 static gboolean telemetry_init(GumQuickVm *vm, JSContext *ctx, JSValue global_obj,
                                gpointer ud, GError **error) {
-    (void)error;
+    (void)ctx; (void)error;
     TelemetryBinding *b = ud;
-    JSValue proto = JS_UNDEFINED;
-
     b->init_calls++;
-    gum_quick_vm_create_class(vm, &k_channel_class_def, &b->class_id, &proto);
-    gum_quick_vm_define_funcs(vm, proto, k_channel_methods, b, NULL);
-
-    JSValue ctor = gum_quick_vm_new_constructor(vm, "TelemetryChannel",
-                                              channel_ctor, 1, proto, b);
-    JS_DefinePropertyValueStr(ctx, global_obj, "TelemetryChannel", ctor, JS_PROP_C_W_E);
-    return TRUE;
+    return gum_quick_vm_register_class(vm, &k_channel_class, global_obj, b, NULL);
 }
 
 static void telemetry_flush(GumQuickVm *vm, JSContext *ctx, gpointer ud) {
@@ -192,8 +180,10 @@ static JSValue host_on_change(GumQuickCall *call, gpointer ud) {
     return JS_UNDEFINED;
 }
 
-static gboolean complete_sensor_poll(gpointer ud) {
-    GumQuickPromise *promise = ud;
+static gboolean complete_sensor_poll(GumQuickPromise *promise, JSContext *ctx,
+                                     gpointer ud) {
+    (void)ctx;
+    (void)ud;
     gum_quick_promise_resolve(promise, g_variant_new_int32(5));
     return G_SOURCE_REMOVE;
 }
@@ -201,15 +191,12 @@ static gboolean complete_sensor_poll(gpointer ud) {
 static JSValue host_read_ambient_dim(GumQuickCall *call, gpointer ud) {
     (void)ud;
     GumQuickPromise *promise = NULL;
-    JSValue js_promise = gum_quick_call_new_promise(call, &promise);
-    if (JS_IsException(js_promise))
-        return JS_EXCEPTION;
+    JSValue js_promise = gum_quick_call_new_promise(call, NULL, &promise);
+    if (promise == NULL)
+        return js_promise;
 
-    GSource *src = g_timeout_source_new(10);
-    g_source_set_callback(src, complete_sensor_poll, promise,
-                          (GDestroyNotify)gum_quick_promise_unref);
-    g_source_attach(src, gum_quick_vm_get_context(call->vm));
-    g_source_unref(src);
+    gum_quick_promise_watch_source(promise, g_timeout_source_new(10),
+                                   complete_sensor_poll, NULL, NULL);
     return js_promise;
 }
 
@@ -226,14 +213,15 @@ static JSValue host_finish(GumQuickCall *call, gpointer ud) {
 }
 
 static const GumQuickFuncDef k_hmi_host[] = {
-    { "setBrightness",  host_set_brightness,   1 },
-    { "onChange",       host_on_change,        1 },
-    { "readAmbientDim", host_read_ambient_dim, 0 },
-    { "finish",         host_finish,           1 },
-    { NULL, NULL, 0 }
+    GUM_QUICK_FUNC("setBrightness",  host_set_brightness,   1),
+    GUM_QUICK_FUNC("onChange",       host_on_change,        1),
+    GUM_QUICK_FUNC("readAmbientDim", host_read_ambient_dim, 0),
+    GUM_QUICK_FUNC("finish",         host_finish,           1),
+    GUM_QUICK_FUNC_END,
 };
 
-static void on_js_error(const GumQuickErrorInfo *info, gpointer ud) {
+static void on_js_error(GumQuickVm *vm, const GumQuickErrorInfo *info, gpointer ud) {
+    (void)vm;
     AppState *app = ud;
     fprintf(stderr, "[03_embed_host_class] JS error: %s\n",
             info->stack ? info->stack : info->message);
@@ -267,7 +255,7 @@ int main(void) {
         "  HmiHost.finish(JSON.stringify(ch.summary()));\n"
         "};\n";
 
-    GBytes *bytecode = gum_quick_vm_compile(vm, policy_src, "night_policy.js", &err);
+    GBytes *bytecode = gum_quick_compile_bytecode(policy_src, "night_policy.js", &err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_load_bytes(vm, bytecode, &err));
     g_assert_no_error(err);
@@ -286,6 +274,7 @@ int main(void) {
 
     /* 5. Clean 4-phase teardown (init -> flush -> dispose -> finalize + GC cleanup) */
     gum_quick_vm_close(vm);
+    gum_quick_vm_unref(vm);
     g_clear_pointer(&app.on_change, gum_quick_callback_unref);
 
     g_assert_cmpint(telemetry.init_calls, ==, 1);

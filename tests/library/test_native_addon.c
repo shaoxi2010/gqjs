@@ -37,7 +37,6 @@ GUM_API void test_addon_get_counts(gint *inits, gint *flushes,
 typedef struct {
     gint instance_id;
     gint counter;
-    JSClassID box_class_id;
     GSource *pending_timer;
     GumQuickPromise *pending_promise;
 } TestAddonState;
@@ -46,42 +45,37 @@ typedef struct {
     gint value;
 } TestBox;
 
-static void box_finalizer(JSRuntime *rt, JSValue val) {
-    (void)rt;
-    TestBox *b = JS_GetOpaque(val, JS_GetClassID(val));
-    g_free(b);
-}
-
-static const JSClassDef k_box_def = {
-    .class_name = "Box",
-    .finalizer = box_finalizer,
-};
+static const GumQuickClassDef k_box_class;
 
 static JSValue box_ctor(GumQuickCall *call, gpointer ud) {
-    TestAddonState *st = ud;
+    (void)ud;
     gint v = 0;
     if (!gum_quick_call_parse_args(call, "i", &v))
         return JS_EXCEPTION;
-    JSValue obj = gum_quick_call_new_instance(call, st->box_class_id);
-    if (JS_IsException(obj))
-        return JS_EXCEPTION;
     TestBox *b = g_new0(TestBox, 1);
     b->value = v;
-    JS_SetOpaque(obj, b);
-    return obj;
+    return gum_quick_call_new_object(call, &k_box_class, b);
 }
 
 static JSValue box_get(GumQuickCall *call, gpointer ud) {
-    TestAddonState *st = ud;
+    (void)ud;
     TestBox *b = NULL;
-    if (!gum_quick_vm_unwrap(call->vm, call->this_val, st->box_class_id, (gpointer *)&b))
+    if (!gum_quick_call_unwrap_object(call, &k_box_class, (gpointer *)&b))
         return JS_EXCEPTION;
     return JS_NewInt32(call->ctx, b->value);
 }
 
 static const GumQuickFuncDef k_box_methods[] = {
-    { "get", box_get, 0 },
-    { NULL, NULL, 0 }
+    GUM_QUICK_FUNC("get", box_get, 0),
+    GUM_QUICK_FUNC_END,
+};
+
+static const GumQuickClassDef k_box_class = {
+    .name = "Box",
+    .ctor = box_ctor,
+    .ctor_length = 1,
+    .opaque_destroy = g_free,
+    .methods = k_box_methods,
 };
 
 static JSValue fn_instance_id(GumQuickCall *call, gpointer ud) {
@@ -116,9 +110,9 @@ static JSValue fn_start_pending(GumQuickCall *call, gpointer ud) {
         return JS_EXCEPTION;
 
     GumQuickPromise *p = NULL;
-    JSValue ret = gum_quick_call_new_promise(call, &p);
-    if (JS_IsException(ret))
-        return JS_EXCEPTION;
+    JSValue ret = gum_quick_call_new_promise(call, NULL, &p);
+    if (p == NULL)
+        return ret;
 
     if (st->pending_timer != NULL) {
         g_source_destroy(st->pending_timer);
@@ -134,14 +128,15 @@ static JSValue fn_start_pending(GumQuickCall *call, gpointer ud) {
 }
 
 static const GumQuickFuncDef k_funcs[] = {
-    { "instanceId",   fn_instance_id,   0 },
-    { "bump",         fn_bump,          0 },
-    { "startPending", fn_start_pending, 0 },
-    { NULL, NULL, 0 }
+    GUM_QUICK_FUNC("instanceId",   fn_instance_id,   0),
+    GUM_QUICK_FUNC("bump",         fn_bump,          0),
+    GUM_QUICK_FUNC("startPending", fn_start_pending, 0),
+    GUM_QUICK_FUNC_END,
 };
 
 static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
                            gpointer *out_user_data, GError **error) {
+    (void)ctx;
     (void)error;
     g_atomic_int_inc(&g_init_count);
 
@@ -149,12 +144,7 @@ static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
     st->instance_id = g_atomic_int_add(&g_next_instance_id, 1) + 1;
 
     gum_quick_vm_define_funcs(vm, exports, k_funcs, st, NULL);
-
-    JSValue proto = JS_UNDEFINED;
-    gum_quick_vm_create_class(vm, &k_box_def, &st->box_class_id, &proto);
-    gum_quick_vm_define_funcs(vm, proto, k_box_methods, st, NULL);
-    JSValue ctor = gum_quick_vm_new_constructor(vm, "Box", box_ctor, 1, proto, st);
-    JS_DefinePropertyValueStr(ctx, exports, "Box", ctor, JS_PROP_C_W_E);
+    gum_quick_vm_register_class(vm, &k_box_class, exports, st, NULL);
 
     *out_user_data = st;
     return TRUE;
@@ -197,7 +187,7 @@ static const GumQuickModuleDef k_def = {
     .dispose = addon_dispose,
     .finalize = addon_finalize,
     .has_pending_activity = addon_has_pending,
-    .export_names = k_exports,
+    .extra_exports = k_exports,
 };
 
 GUM_QUICK_MODULE_DEFINE(k_def)

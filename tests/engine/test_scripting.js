@@ -494,7 +494,7 @@ import { Cli } from '../../js/cli.js';
 
       /* Subprocess using closes cleanly */
       {
-        using proc = Subprocess.spawn(['/bin/true']);
+        using proc = Subprocess.spawn(['sleep', '10']);
         T.ok(proc.pid > 0);
       }
 

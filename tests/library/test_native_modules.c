@@ -106,6 +106,7 @@ static void test_soabi_multiarch(const char *ok_so,
         g_variant_unref(meta);
 
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
     }
 
     /* 6b. Multi-arch staging dir: coexistence, precedence, fallback, packages, security */
@@ -237,6 +238,7 @@ static void test_soabi_multiarch(const char *ok_so,
         g_clear_error(&err);
 
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
     }
 
     /* Under DISABLED policy, extensionless ./multi resolves to .so and is still blocked */
@@ -272,6 +274,7 @@ static void test_soabi_multiarch(const char *ok_so,
         g_variant_unref(hl);
 
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
     }
 
     rm_rf_temp(stage);
@@ -304,6 +307,7 @@ int main(int argc, char **argv) {
         g_clear_error(&err);
         g_free(src);
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
     }
 
     /* 2. ALLOWLIST allows dir inside allowlist, rejects outside & symlink escape */
@@ -358,6 +362,7 @@ int main(int argc, char **argv) {
         g_variant_unref(res);
 
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
         g_free(ok_base);
         g_free(ok_dir);
         g_unlink(symlink_escape);
@@ -415,6 +420,7 @@ int main(int argc, char **argv) {
         g_free(src_other);
 
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
 
         get_counts(&inits, &flushes, &disposes, &finalizes);
         g_assert_cmpint(inits, ==, 2);
@@ -451,6 +457,7 @@ int main(int argc, char **argv) {
 
         /* Close vm1 while its 60s timer is pending -> flush must cancel cleanly without hanging */
         gum_quick_vm_close(vm1);
+        gum_quick_vm_unref(vm1);
         get_counts(&inits, &flushes, &disposes, &finalizes);
         g_assert_cmpint(inits, ==, 4);
         g_assert_cmpint(flushes, ==, 3);
@@ -467,6 +474,7 @@ int main(int argc, char **argv) {
         g_variant_unref(s2);
 
         gum_quick_vm_close(vm2);
+        gum_quick_vm_unref(vm2);
         get_counts(&inits, &flushes, &disposes, &finalizes);
         g_assert_cmpint(flushes, ==, 4);
         g_assert_cmpint(disposes, ==, 4);
@@ -510,6 +518,7 @@ int main(int argc, char **argv) {
         g_free(src_fail);
 
         gum_quick_vm_close(vm);
+        gum_quick_vm_unref(vm);
     }
 
     /* 6. Python-style SOABI multi-arch native ESM resolution */

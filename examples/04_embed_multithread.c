@@ -48,9 +48,9 @@ typedef struct {
 static JSValue worker_await_host_job(GumQuickCall *call, gpointer ud) {
     WorkerSlot *slot = ud;
     GumQuickPromise *p = NULL;
-    JSValue ret = gum_quick_call_new_promise(call, &p);
-    if (JS_IsException(ret))
-        return JS_EXCEPTION;
+    JSValue ret = gum_quick_call_new_promise(call, NULL, &p);
+    if (p == NULL)
+        return ret;
 
     g_mutex_lock(&slot->mutex);
     slot->pending_job = p;
@@ -96,6 +96,7 @@ static gpointer worker_thread_main(gpointer ud) {
     /* Drive this worker's private event loop until coordinator calls gum_quick_vm_quit() */
     gum_quick_vm_run(slot->vm, FALSE);
     gum_quick_vm_close(slot->vm);
+    g_clear_pointer(&slot->vm, gum_quick_vm_unref);
     return NULL;
 }
 
