@@ -7,6 +7,7 @@
 #ifndef __GUM_QUICK_H__
 #define __GUM_QUICK_H__
 
-#include "gumquickvm.h"
+#include "gumquick-vm.h"
+#include "gumquick-addon.h"
 
 #endif
