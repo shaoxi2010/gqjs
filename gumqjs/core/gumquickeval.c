@@ -386,6 +386,7 @@ gum_quick_check_module_eval_result (GumQuickCore * core,
       _gum_quick_set_error_from_exception (ctx, reason, error);
     JS_FreeValue (ctx, reason);
 
+    JS_PromiseMarkAsHandled (ctx, val);
     _gum_quick_core_clear_unhandled_rejection (core, val);
 
     JS_FreeValue (ctx, val);
@@ -544,25 +545,6 @@ gum_quick_vm_eval (GumQuickVm * self,
     return NULL;
   }
   return op.result;
-}
-
-GBytes *
-gum_quick_vm_compile (GumQuickVm * self,
-                    const gchar * source,
-                    const gchar * filename,
-                    GError ** error)
-{
-  const gchar * fname = (filename != NULL) ? filename : "<compile>";
-
-  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && source != NULL, NULL);
-  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed))
-  {
-    g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
-    return NULL;
-  }
-
-  /* Compiles directly on an isolated temporary JSRuntime: safe on any thread, no re-entrancy. */
-  return gum_es_compile_bytecode (fname, source, error);
 }
 
 typedef struct
@@ -1037,8 +1019,8 @@ gum_quick_async_call_on_abandoned (gpointer user_data)
 
 static void
 gum_quick_async_call_on_settled (JSContext * ctx,
-                                 gboolean is_reject,
                                  JSValueConst value,
+                                 gboolean is_reject,
                                  gpointer user_data)
 {
   GumQuickAsyncCallBox * box = user_data;

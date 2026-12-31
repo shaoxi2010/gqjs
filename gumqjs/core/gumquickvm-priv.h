@@ -8,9 +8,20 @@
 #ifndef __GUM_QUICK_VM_PRIV_H__
 #define __GUM_QUICK_VM_PRIV_H__
 
+#include "gumquickasync.h"
 #include "gumquickcore.h"
+#include "gumquickesm.h"
+#include "gumquickloop.h"
+#include "gumquickmem.h"
+#include "gumquickresource.h"
+#include "gumquickvalue.h"
+#include "gumquickvariant.h"
 
 G_BEGIN_DECLS
+
+#define GUM_QUICK_VM_MAGIC 0x4751564Du /* 'GQVM' */
+#define GUM_IS_QUICK_VM(obj) \
+    ((obj) != NULL && ((const GumQuickVm *) (obj))->magic == GUM_QUICK_VM_MAGIC)
 
 typedef struct _GumQuickVmBuiltins GumQuickVmBuiltins;
 typedef struct _GumHandlerBox GumHandlerBox;
@@ -20,9 +31,15 @@ typedef struct _GumQuickUserDataBox GumQuickUserDataBox;
 #define GUM_QUICK_VM_SIGNAL_SLOTS 6
 typedef struct _GumQuickHostEntry GumQuickHostEntry;
 typedef struct _GumQuickBindingEntry GumQuickBindingEntry;
-typedef struct _GumQuickCancelLink GumQuickCancelLink;
 
 typedef void (* GumVmOpFunc) (GumQuickVm * vm, gpointer data);
+
+struct _GumQuickVmAnchor
+{
+  gint weak_refs;   /* atomic: 1 (owned by VM) + N (Promise/Resource/Callback/Source) */
+  GMutex lock;
+  GumQuickVm * vm;  /* non-NULL until close_internal finishes AND ref_count hits 0 */
+};
 
 struct _GumQuickUserDataBox
 {
@@ -36,6 +53,7 @@ struct _GumQuickHostEntry
   gchar * name;
   GumQuickFunc func;
   gpointer user_data;
+  guint16 flags;
 };
 
 struct _GumQuickBindingEntry
@@ -49,22 +67,34 @@ struct _GumQuickBindingEntry
 struct _GumQuickCallback
 {
   gint ref_count;
-  GWeakRef vm_ref;
+  GumQuickVmAnchor * vm_anchor;
   JSValue func;
 };
 
 struct _GumQuickVm
 {
-  GObject parent;
+  guint32 magic;                  /* GUM_QUICK_VM_MAGIC while alive; cleared on free */
+  gint ref_count;                 /* atomic strong reference count */
+  gint unref_closing;             /* atomic one-shot guard for last-unref auto-close */
+  GumQuickVmAnchor * anchor;      /* thread-safe weak reference control block */
 
   GMainContext * js_context;      /* reffed for VM lifetime; safe for quit() */
   gpointer owner_thread;          /* atomic GThread* currently driving js_context */
 
   JSRuntime * rt;
   JSContext * ctx;
-  GumESProgram * program;
   GRecMutex scope_mutex;
+
+  /* Layer-1 Core + Layer-2 fixed runtime service states (inline, zero extra heap alloc). */
   GumQuickCore core;
+  GumQuickMemState mem_state;
+  GumQuickValueState value_state;
+  GumQuickVariantState variant_state;
+  GumQuickEsmState esm_state;
+  GumQuickLoopState loop_state;
+  GumQuickResourceRegistry resource_registry;
+  GumQuickAsyncState async_state;
+
   GumQuickVmBuiltins * builtins;  /* opaque built-in bindings owned by gumquickvm.c */
 
   gint loaded;                    /* atomic: JS context initialized & active */
@@ -77,6 +107,7 @@ struct _GumQuickVm
   gint quit_requested;            /* atomic flag for gum_quick_vm_run / quit */
   gint interrupt_state;           /* atomic: low 2 bits = kind, bit 2 = executing */
   gint exit_notify_pending;       /* atomic: post-unwind exit_handler pending */
+  gint pending_posts;             /* atomic: in-flight gum_quick_vm_post() sources */
 
   GMutex exec_mutex;              /* leaf lock for execution snapshot & seq interrupt */
   gboolean exec_active;
@@ -111,8 +142,11 @@ struct _GumQuickVm
   GHashTable * callbacks;
   GArray * deferred_free_vals;          /* JSValue handles awaiting JS-thread free */
   GPtrArray * pending_sync_sources;     /* reffed GSource* for cross-thread run_sync */
+  GPtrArray * pending_post_sources;     /* reffed GSource* for cross-thread vm_post */
 
   JSClassID host_ctor_class;
+  GHashTable * class_defs;              /* const GumQuickClassDef* -> GumQuickClassReg* */
+  GPtrArray * classes_by_id;            /* indexed by JSClassID -> GDestroyNotify (survives JS_FreeRuntime) */
 
   GumQuickNativeModulePolicy native_module_policy; /* protected by state_mutex */
   GPtrArray * native_module_dirs;                  /* canonical dir paths */
@@ -121,6 +155,14 @@ struct _GumQuickVm
   GHashTable * native_module_exports;              /* gchar* realpath -> JSValue* */
   GHashTable * native_module_aliases;              /* gchar* name -> gchar* realpath */
 };
+
+/* ── Thread-safe VM Weak Reference Anchor (replaces GWeakRef) ────────────── */
+
+G_GNUC_INTERNAL GumQuickVmAnchor * _gum_quick_vm_anchor_ref (
+    GumQuickVmAnchor * anchor);
+G_GNUC_INTERNAL void _gum_quick_vm_anchor_unref (GumQuickVmAnchor * anchor);
+G_GNUC_INTERNAL GumQuickVm * _gum_quick_vm_anchor_get (
+    GumQuickVmAnchor * anchor);
 
 /* ── Internal hooks provided by gumquickvm.c ─────────────────────────────── */
 
@@ -177,6 +219,8 @@ G_GNUC_INTERNAL void _gum_quick_host_register_classes (JSRuntime * rt,
     JSContext * ctx, JSValue global_obj, GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_host_flush_state (GumQuickVm * self);
 G_GNUC_INTERNAL void _gum_quick_host_dispose_bindings (GumQuickVm * self);
+G_GNUC_INTERNAL JSClassID _gum_quick_vm_lookup_class_id (GumQuickVm * self,
+    const GumQuickClassDef * cls);
 G_GNUC_INTERNAL void _gum_quick_user_data_box_free (GumQuickUserDataBox * box);
 G_GNUC_INTERNAL void _gum_quick_binding_entry_free (
     GumQuickBindingEntry * entry);

@@ -8,16 +8,29 @@
 #include "gumquickvm-priv.h"
 
 #include "gumquickasync.h"
+#include "gumquickmacros.h"
 #include "gumquickvalue.h"
 
 #include <gmodule.h>
 #include <stdarg.h>
 #include <string.h>
 
+typedef struct
+{
+  JSClassID class_id;
+  JSValue ctor;
+} GumQuickClassReg;
+
 static void gum_quick_host_entry_finalize (JSRuntime * rt, JSValue val);
+static void gum_quick_host_opaque_finalizer (JSRuntime * rt, JSValue val);
 static JSValue gum_quick_vm_host_ctor_call (JSContext * ctx,
     JSValueConst func_obj, JSValueConst this_val, int argc,
     JSValueConst * argv, int flags);
+static JSValue gum_quick_vm_new_constructor_internal (GumQuickVm * self,
+    const gchar * name, GumQuickFunc ctor, gint length, JSValueConst proto,
+    gpointer user_data);
+static JSValue gum_quick_call_new_instance_internal (GumQuickCall * call,
+    JSClassID class_id);
 
 static const JSClassDef gum_quick_host_ctor_def =
 {
@@ -26,23 +39,46 @@ static const JSClassDef gum_quick_host_ctor_def =
   .call = gum_quick_vm_host_ctor_call,
 };
 
+static void
+gum_quick_host_opaque_finalizer (JSRuntime * rt,
+                                 JSValue val)
+{
+  GumQuickCore * core = JS_GetRuntimeOpaque (rt);
+  JSClassID class_id = JS_GetClassID (val);
+  gpointer opaque = JS_GetOpaque (val, class_id);
+
+  if (opaque == NULL)
+    return;
+
+  JS_SetOpaque (val, NULL);
+
+  if (core != NULL && core->vm != NULL && core->vm->classes_by_id != NULL &&
+      class_id < core->vm->classes_by_id->len)
+  {
+    GDestroyNotify destroy = (GDestroyNotify) g_ptr_array_index (
+        core->vm->classes_by_id, class_id);
+    if (destroy != NULL)
+      destroy (opaque);
+  }
+}
+
 void
 _gum_quick_host_register_classes (JSRuntime * rt,
                                   JSContext * ctx,
                                   JSValue global_obj,
                                   GumQuickVm * self)
 {
-  JSValue func_ctor, func_proto;
+  JSValue func_proto;
+
+  (void) global_obj;
 
   JS_NewClassID (rt, &self->host_ctor_class);
   JS_NewClass (rt, self->host_ctor_class, &gum_quick_host_ctor_def);
-  func_ctor = JS_GetPropertyStr (ctx, global_obj, "Function");
-  func_proto = JS_GetPropertyStr (ctx, func_ctor, "prototype");
+  func_proto = JS_GetFunctionProto (ctx);
   if (JS_IsObject (func_proto))
     JS_SetClassProto (ctx, self->host_ctor_class, func_proto);
   else
     JS_FreeValue (ctx, func_proto);
-  JS_FreeValue (ctx, func_ctor);
 }
 
 void
@@ -134,6 +170,20 @@ _gum_quick_host_flush_state (GumQuickVm * self)
     g_hash_table_remove_all (self->native_module_defs);
   if (self->native_module_aliases != NULL)
     g_hash_table_remove_all (self->native_module_aliases);
+
+  if (self->class_defs != NULL)
+  {
+    GHashTableIter citer;
+    gpointer val;
+    g_hash_table_iter_init (&citer, self->class_defs);
+    while (g_hash_table_iter_next (&citer, NULL, &val))
+    {
+      GumQuickClassReg * reg = val;
+      JS_FreeValue (ctx, reg->ctor);
+      g_slice_free (GumQuickClassReg, reg);
+    }
+    g_hash_table_remove_all (self->class_defs);
+  }
 }
 
 void
@@ -203,21 +253,28 @@ gum_quick_vm_invoke_entry (GumQuickHostEntry * entry,
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
   GumQuickArgs qargs;
-  GumQuickCall call;
+  GumQuickCallFrame frame;
   JSValue result;
 
   _gum_quick_args_init (&qargs, ctx, argc, argv, core);
 
-  call.vm = entry->vm;
-  call.ctx = ctx;
-  call.this_val = this_val;
-  call.argc = argc;
-  call.argv = argv;
-  call._args = &qargs;
+  frame.pub.vm = entry->vm;
+  frame.pub.ctx = ctx;
+  frame.pub.this_val = this_val;
+  frame.pub.argc = argc;
+  frame.pub.argv = argv;
+  frame.args = &qargs;
 
-  result = entry->func (&call, entry->user_data);
+  result = entry->func (&frame.pub, entry->user_data);
 
   _gum_quick_args_destroy (&qargs);
+
+  if (JS_IsException (result) &&
+      (entry->flags & GUM_QUICK_FUNC_FLAG_ASYNC) != 0)
+  {
+    return _gum_quick_promise_reject_current_exception (ctx);
+  }
+
   return result;
 }
 
@@ -257,7 +314,7 @@ gum_quick_vm_host_ctor_call (JSContext * ctx,
                            int flags)
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
-  GumQuickVm * vm = _gum_quick_core_load_module_data (core, "vm");
+  GumQuickVm * vm = (core != NULL) ? core->vm : NULL;
   GumQuickHostEntry * entry;
 
   if (vm == NULL)
@@ -338,36 +395,73 @@ gum_quick_vm_make_func_val (GumQuickVm * self,
                             const gchar * name,
                             GumQuickFunc func,
                             gint length,
+                            guint16 flags,
                             gpointer user_data)
 {
   GumQuickHostEntry * e;
-  JSValue wrapper;
 
   e = g_new0 (GumQuickHostEntry, 1);
   e->vm = self;
   e->name = g_strdup (name);
   e->func = func;
   e->user_data = user_data;
+  e->flags = flags;
 
-  /* Pass name = NULL to avoid JS_NewCClosure's JS_NewAtom ambiguous-finalize path. */
-  wrapper = JS_NewCClosure (ctx, gum_quick_vm_trampoline, NULL,
+  return _gum_quick_new_c_closure (ctx, gum_quick_vm_trampoline, name,
       gum_quick_host_entry_closure_free, length, 0, e);
-  if (JS_IsException (wrapper))
+}
+
+static JSAtom
+gum_quick_name_to_atom (JSContext * ctx,
+                        GumQuickCore * core,
+                        const gchar * name)
+{
+  gsize len;
+
+  if (name == NULL)
+    return JS_ATOM_NULL;
+
+  len = strlen (name);
+  if (len > 9 && g_str_has_prefix (name, "[Symbol.") && name[len - 1] == ']')
   {
-    gum_quick_host_entry_free (e);
-    return JS_EXCEPTION;
+    const gchar * sym_start = name + 8;
+    gsize sym_len = len - 9;
+
+    if (core != NULL)
+    {
+      if (sym_len == 7 && memcmp (sym_start, "dispose", 7) == 0 &&
+          core->sym_dispose_atom != JS_ATOM_NULL)
+        return JS_DupAtom (ctx, core->sym_dispose_atom);
+      if (sym_len == 12 && memcmp (sym_start, "asyncDispose", 12) == 0 &&
+          core->sym_async_dispose_atom != JS_ATOM_NULL)
+        return JS_DupAtom (ctx, core->sym_async_dispose_atom);
+    }
+
+    {
+      gchar * sym_name = g_strndup (sym_start, sym_len);
+      JSValue global = JS_GetGlobalObject (ctx);
+      JSValue sym_ctor = JS_GetPropertyStr (ctx, global, "Symbol");
+      JSValue sym_val = JS_UNDEFINED;
+      JSAtom atom = JS_ATOM_NULL;
+
+      JS_FreeValue (ctx, global);
+      if (JS_IsObject (sym_ctor))
+        sym_val = JS_GetPropertyStr (ctx, sym_ctor, sym_name);
+      if (JS_IsSymbol (sym_val))
+        atom = JS_ValueToAtom (ctx, sym_val);
+
+      JS_FreeValue (ctx, sym_val);
+      JS_FreeValue (ctx, sym_ctor);
+      g_free (sym_name);
+
+      if (JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      if (atom != JS_ATOM_NULL)
+        return atom;
+    }
   }
 
-  if (name != NULL && name[0] != '\0')
-  {
-    JSValue name_val = JS_NewString (ctx, name);
-    if (JS_IsException (name_val) ||
-        JS_DefinePropertyValueStr (ctx, wrapper, "name", name_val,
-            JS_PROP_CONFIGURABLE) < 0)
-      JS_FreeValue (ctx, JS_GetException (ctx));
-  }
-
-  return wrapper;
+  return JS_NewAtom (ctx, name);
 }
 
 static void
@@ -398,22 +492,115 @@ gum_quick_vm_define_funcs_locked (GumQuickVm * self,
   for (const GumQuickFuncDef * f = funcs; f->name != NULL; f++)
   {
     JSValue wrapper;
+    JSAtom atom;
 
     if (f->func == NULL)
       continue;
 
     wrapper = gum_quick_vm_make_func_val (self, ctx, f->name, f->func,
-        f->length, user_data);
+        f->length, f->flags, user_data);
     if (JS_IsException (wrapper))
     {
       JS_FreeValue (ctx, JS_GetException (ctx));
       continue;
     }
-    if (JS_DefinePropertyValueStr (ctx, target, f->name, wrapper,
-        JS_PROP_C_W_E) < 0)
+    atom = gum_quick_name_to_atom (ctx, &self->core, f->name);
+    if (atom == JS_ATOM_NULL)
+    {
+      JS_FreeValue (ctx, wrapper);
+      if (JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      continue;
+    }
+    if (JS_DefinePropertyValue (ctx, target, atom, wrapper, JS_PROP_C_W_E) < 0 &&
+        JS_HasException (ctx))
     {
       JS_FreeValue (ctx, JS_GetException (ctx));
     }
+    JS_FreeAtom (ctx, atom);
+  }
+}
+
+static void
+gum_quick_vm_define_props_locked (GumQuickVm * self,
+                                  JSContext * ctx,
+                                  JSValue target,
+                                  const GumQuickPropDef * props,
+                                  gpointer user_data,
+                                  GDestroyNotify destroy)
+{
+  if (!JS_IsObject (target))
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    return;
+  }
+
+  if (destroy != NULL)
+  {
+    GumQuickUserDataBox * box = g_new (GumQuickUserDataBox, 1);
+    box->data = user_data;
+    box->destroy = destroy;
+    g_mutex_lock (&self->state_mutex);
+    g_ptr_array_add (self->user_data_boxes, box);
+    g_mutex_unlock (&self->state_mutex);
+  }
+
+  for (const GumQuickPropDef * p = props; p->name != NULL; p++)
+  {
+    JSValue getter = JS_UNDEFINED;
+    JSValue setter = JS_UNDEFINED;
+    JSAtom atom;
+    int flags = JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE;
+
+    if (p->getter == NULL && p->setter == NULL)
+      continue;
+
+    if (p->getter != NULL)
+    {
+      gchar * gname = g_strconcat ("get ", p->name, NULL);
+      getter = gum_quick_vm_make_func_val (self, ctx, gname, p->getter, 0,
+          GUM_QUICK_FUNC_FLAG_NONE, user_data);
+      g_free (gname);
+      if (JS_IsException (getter))
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+        continue;
+      }
+      flags |= JS_PROP_HAS_GET;
+    }
+
+    if (p->setter != NULL)
+    {
+      gchar * sname = g_strconcat ("set ", p->name, NULL);
+      setter = gum_quick_vm_make_func_val (self, ctx, sname, p->setter, 1,
+          GUM_QUICK_FUNC_FLAG_NONE, user_data);
+      g_free (sname);
+      if (JS_IsException (setter))
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+        JS_FreeValue (ctx, getter);
+        continue;
+      }
+      flags |= JS_PROP_HAS_SET;
+    }
+
+    atom = gum_quick_name_to_atom (ctx, &self->core, p->name);
+    if (atom == JS_ATOM_NULL)
+    {
+      JS_FreeValue (ctx, getter);
+      JS_FreeValue (ctx, setter);
+      if (JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      continue;
+    }
+
+    if (JS_DefinePropertyGetSet (ctx, target, atom, getter, setter, flags) < 0 &&
+        JS_HasException (ctx))
+    {
+      JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+    JS_FreeAtom (ctx, atom);
   }
 }
 
@@ -482,10 +669,566 @@ gum_quick_vm_register_func (GumQuickVm * self,
                           GDestroyNotify destroy)
 {
   GumQuickFuncDef defs[2] = {
-    { name, func, length },
-    { NULL, NULL, 0 },
+    { name, func, (gint16) length, GUM_QUICK_FUNC_FLAG_NONE },
+    GUM_QUICK_FUNC_END,
   };
   gum_quick_vm_register_module (self, NULL, defs, user_data, destroy);
+}
+
+void
+gum_quick_vm_define_props (GumQuickVm * self,
+                           JSValueConst target,
+                           const GumQuickPropDef * props,
+                           gpointer user_data,
+                           GDestroyNotify destroy)
+{
+  GumQuickCore * core;
+
+  if (!GUM_IS_QUICK_VM (self) || props == NULL ||
+      !_gum_quick_vm_is_live_in_scope (self))
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    return;
+  }
+  core = &self->core;
+  gum_quick_vm_define_props_locked (self, core->ctx, (JSValue) target, props,
+      user_data, destroy);
+}
+
+JSClassID
+_gum_quick_vm_lookup_class_id (GumQuickVm * self,
+                               const GumQuickClassDef * cls)
+{
+  GumQuickClassReg * reg;
+
+  if (self == NULL || cls == NULL || self->class_defs == NULL)
+    return 0;
+
+  reg = g_hash_table_lookup (self->class_defs, cls);
+  return (reg != NULL) ? reg->class_id : 0;
+}
+
+static JSValue
+gum_quick_illegal_ctor (GumQuickCall * call,
+                        gpointer user_data)
+{
+  const GumQuickClassDef * cls = user_data;
+  return gum_quick_call_throw_type (call, "'%s' cannot be constructed directly",
+      (cls != NULL && cls->name != NULL) ? cls->name : "class");
+}
+
+static JSValue
+gum_quick_auto_sync_close (GumQuickCall * call,
+                           gpointer user_data)
+{
+  const GumQuickClassDef * cls = user_data;
+  GumQuickResource * res = NULL;
+  GError * error = NULL;
+
+  if (!gum_quick_call_unwrap_resource (call, cls, FALSE, &res, NULL))
+    return JS_EXCEPTION;
+
+  if (!gum_quick_resource_close_sync (res, &error))
+    return gum_quick_call_throw_error (call, &error);
+
+  return JS_UNDEFINED;
+}
+
+static JSValue
+gum_quick_auto_async_close (GumQuickCall * call,
+                            gpointer user_data)
+{
+  const GumQuickClassDef * cls = user_data;
+  GumQuickResource * res = NULL;
+
+  if (!gum_quick_call_unwrap_resource (call, cls, FALSE, &res, NULL))
+    return JS_EXCEPTION;
+
+  return gum_quick_call_close_resource_async (call, res, JS_UNDEFINED);
+}
+
+static JSClassID
+gum_quick_vm_register_class_internal (GumQuickVm * self,
+                                      const GumQuickClassDef * cls,
+                                      JSValueConst target,
+                                      gpointer user_data,
+                                      GDestroyNotify destroy)
+{
+  GumQuickCore * core;
+  JSContext * ctx;
+  GumQuickClassReg * existing;
+  JSClassID class_id = 0;
+  JSValue proto = JS_UNDEFINED;
+  JSValue ctor;
+  JSClassDef js_def = { 0, };
+  GumQuickClassReg * reg;
+
+  if (!GUM_IS_QUICK_VM (self) || cls == NULL || cls->name == NULL ||
+      !_gum_quick_vm_is_live_in_scope (self))
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    return 0;
+  }
+
+  core = &self->core;
+  ctx = core->ctx;
+
+  existing = g_hash_table_lookup (self->class_defs, cls);
+  if (existing != NULL)
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    if (JS_IsObject (target))
+    {
+      if (JS_DefinePropertyValueStr (ctx, (JSValue) target, cls->name,
+          JS_DupValue (ctx, existing->ctor), JS_PROP_C_W_E) < 0 &&
+          JS_HasException (ctx))
+        JS_FreeValue (ctx, JS_GetException (ctx));
+    }
+    return existing->class_id;
+  }
+
+  js_def.class_name = cls->name;
+  if (cls->resource_ops != NULL)
+  {
+    js_def.finalizer = _gum_quick_resource_finalizer;
+  }
+  else if (cls->opaque_destroy != NULL)
+  {
+    js_def.finalizer = gum_quick_host_opaque_finalizer;
+    js_def.gc_mark = cls->gc_mark;
+  }
+  else
+  {
+    js_def.finalizer = cls->finalizer;
+    js_def.gc_mark = cls->gc_mark;
+  }
+
+  if (cls->parent != NULL)
+  {
+    JSClassID parent_id = gum_quick_vm_register_class_internal (self,
+        cls->parent, JS_UNDEFINED, user_data, NULL);
+    JSValue parent_proto;
+
+    if (parent_id == 0)
+    {
+      if (destroy != NULL)
+        destroy (user_data);
+      return 0;
+    }
+
+    parent_proto = JS_GetClassProto (ctx, parent_id);
+    _gum_quick_create_subclass (ctx, &js_def, parent_id, parent_proto, core,
+        &class_id, &proto);
+    JS_FreeValue (ctx, parent_proto);
+  }
+  else
+  {
+    _gum_quick_create_class (ctx, &js_def, core, &class_id, &proto);
+  }
+
+  if (cls->resource_ops == NULL && cls->opaque_destroy != NULL)
+  {
+    if (self->classes_by_id->len <= class_id)
+      g_ptr_array_set_size (self->classes_by_id, class_id + 1);
+    g_ptr_array_index (self->classes_by_id, class_id) =
+        (gpointer) cls->opaque_destroy;
+  }
+
+  if (destroy != NULL)
+  {
+    GumQuickUserDataBox * box = g_new (GumQuickUserDataBox, 1);
+    box->data = user_data;
+    box->destroy = destroy;
+    g_mutex_lock (&self->state_mutex);
+    g_ptr_array_add (self->user_data_boxes, box);
+    g_mutex_unlock (&self->state_mutex);
+  }
+
+  if (cls->methods != NULL)
+    gum_quick_vm_define_funcs_locked (self, ctx, proto, cls->methods,
+        user_data, NULL);
+  if (cls->props != NULL)
+    gum_quick_vm_define_props_locked (self, ctx, proto, cls->props,
+        user_data, NULL);
+
+  if (cls->resource_ops != NULL)
+  {
+    if ((cls->flags & GUM_QUICK_CLASS_FLAG_AUTO_ASYNC_CLOSE) != 0)
+    {
+      JSValue fn = gum_quick_vm_make_func_val (self, ctx, "close",
+          gum_quick_auto_async_close, 0, GUM_QUICK_FUNC_FLAG_ASYNC,
+          (gpointer) cls);
+      if (!JS_IsException (fn))
+      {
+        if (core->sym_async_dispose_atom != JS_ATOM_NULL)
+        {
+          if (JS_DefinePropertyValue (ctx, proto, core->sym_async_dispose_atom,
+              JS_DupValue (ctx, fn),
+              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
+              JS_HasException (ctx))
+            JS_FreeValue (ctx, JS_GetException (ctx));
+        }
+        if (JS_DefinePropertyValueStr (ctx, proto, "close", fn,
+            JS_PROP_C_W_E) < 0 && JS_HasException (ctx))
+          JS_FreeValue (ctx, JS_GetException (ctx));
+      }
+      else
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      }
+    }
+    else if ((cls->flags & GUM_QUICK_CLASS_FLAG_AUTO_SYNC_CLOSE) != 0)
+    {
+      JSValue fn = gum_quick_vm_make_func_val (self, ctx, "close",
+          gum_quick_auto_sync_close, 0, GUM_QUICK_FUNC_FLAG_NONE,
+          (gpointer) cls);
+      if (!JS_IsException (fn))
+      {
+        if (core->sym_dispose_atom != JS_ATOM_NULL)
+        {
+          if (JS_DefinePropertyValue (ctx, proto, core->sym_dispose_atom,
+              JS_DupValue (ctx, fn),
+              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
+              JS_HasException (ctx))
+            JS_FreeValue (ctx, JS_GetException (ctx));
+        }
+        if (JS_DefinePropertyValueStr (ctx, proto, "close", fn,
+            JS_PROP_C_W_E) < 0 && JS_HasException (ctx))
+          JS_FreeValue (ctx, JS_GetException (ctx));
+      }
+      else
+      {
+        JS_FreeValue (ctx, JS_GetException (ctx));
+      }
+    }
+    else
+    {
+      gboolean is_async = (cls->resource_ops->close_async != NULL);
+      JSAtom sym_atom = is_async ? core->sym_async_dispose_atom
+                                 : core->sym_dispose_atom;
+      if (sym_atom != JS_ATOM_NULL)
+      {
+        JSPropertyDescriptor desc;
+        int has_own = JS_GetOwnProperty (ctx, &desc, proto, sym_atom);
+        if (has_own > 0)
+        {
+          JS_FreeValue (ctx, desc.value);
+          JS_FreeValue (ctx, desc.getter);
+          JS_FreeValue (ctx, desc.setter);
+        }
+        else if (has_own < 0)
+        {
+          if (JS_HasException (ctx))
+            JS_FreeValue (ctx, JS_GetException (ctx));
+        }
+        else
+        {
+          JSValue fn = gum_quick_vm_make_func_val (self, ctx,
+              is_async ? "[Symbol.asyncDispose]" : "[Symbol.dispose]",
+              is_async ? gum_quick_auto_async_close : gum_quick_auto_sync_close,
+              0,
+              is_async ? GUM_QUICK_FUNC_FLAG_ASYNC : GUM_QUICK_FUNC_FLAG_NONE,
+              (gpointer) cls);
+          if (!JS_IsException (fn))
+          {
+            if (JS_DefinePropertyValue (ctx, proto, sym_atom, fn,
+                JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
+                JS_HasException (ctx))
+              JS_FreeValue (ctx, JS_GetException (ctx));
+          }
+          else
+          {
+            JS_FreeValue (ctx, JS_GetException (ctx));
+          }
+        }
+      }
+    }
+  }
+
+  if (cls->ctor != NULL)
+  {
+    ctor = gum_quick_vm_new_constructor_internal (self, cls->name, cls->ctor,
+        cls->ctor_length, proto, user_data);
+  }
+  else
+  {
+    ctor = gum_quick_vm_new_constructor_internal (self, cls->name,
+        gum_quick_illegal_ctor, 0, proto, (gpointer) cls);
+  }
+
+  if (JS_IsException (ctor))
+  {
+    JS_FreeValue (ctx, JS_GetException (ctx));
+    return 0;
+  }
+
+  if (cls->static_funcs != NULL)
+    gum_quick_vm_define_funcs_locked (self, ctx, ctor, cls->static_funcs,
+        user_data, NULL);
+  if (cls->static_props != NULL)
+    gum_quick_vm_define_props_locked (self, ctx, ctor, cls->static_props,
+        user_data, NULL);
+
+  reg = g_slice_new (GumQuickClassReg);
+  reg->class_id = class_id;
+  reg->ctor = JS_DupValue (ctx, ctor);
+  g_hash_table_insert (self->class_defs, (gpointer) cls, reg);
+
+  if (JS_IsObject (target))
+  {
+    if (JS_DefinePropertyValueStr (ctx, (JSValue) target, cls->name, ctor,
+        JS_PROP_C_W_E) < 0 && JS_HasException (ctx))
+      JS_FreeValue (ctx, JS_GetException (ctx));
+  }
+  else
+  {
+    JS_FreeValue (ctx, ctor);
+  }
+
+  return class_id;
+}
+
+gboolean
+gum_quick_vm_register_class (GumQuickVm * self,
+                             const GumQuickClassDef * cls,
+                             JSValueConst target,
+                             gpointer user_data,
+                             GDestroyNotify destroy)
+{
+  return gum_quick_vm_register_class_internal (self, cls, target, user_data,
+      destroy) != 0;
+}
+
+static JSValue
+gum_quick_resource_attach_for_class (GumQuickVm * vm,
+                                     JSValue obj,
+                                     const GumQuickClassDef * cls,
+                                     gpointer handle,
+                                     GumQuickResource * parent,
+                                     GumQuickResource ** out_res)
+{
+  GumQuickResource * res;
+
+  if (JS_IsException (obj))
+  {
+    if (cls->resource_ops != NULL && cls->resource_ops->destroy != NULL)
+      cls->resource_ops->destroy (handle);
+    return JS_EXCEPTION;
+  }
+
+  res = _gum_quick_resource_new (&vm->core, obj, handle, cls->resource_ops,
+      parent, cls->resource_flags);
+  if (out_res != NULL)
+    *out_res = res;
+  return obj;
+}
+
+JSValue
+gum_quick_call_new_resource (GumQuickCall * call,
+                             const GumQuickClassDef * cls,
+                             gpointer handle,
+                             GumQuickResource * parent,
+                             GumQuickResource ** out_res)
+{
+  JSClassID class_id;
+  JSValue obj;
+
+  if (out_res != NULL)
+    *out_res = NULL;
+
+  if (call == NULL || call->vm == NULL || cls == NULL ||
+      cls->resource_ops == NULL)
+  {
+    if (cls != NULL && cls->resource_ops != NULL &&
+        cls->resource_ops->destroy != NULL)
+      cls->resource_ops->destroy (handle);
+    if (call != NULL && call->ctx != NULL)
+      return gum_quick_throw_type (call->ctx, "invalid resource class");
+    return JS_EXCEPTION;
+  }
+
+  class_id = _gum_quick_vm_lookup_class_id (call->vm, cls);
+  if (class_id == 0)
+  {
+    if (cls->resource_ops->destroy != NULL)
+      cls->resource_ops->destroy (handle);
+    return gum_quick_throw (call->ctx,
+        "class '%s' is not registered on this VM",
+        cls->name != NULL ? cls->name : "<unnamed>");
+  }
+
+  obj = gum_quick_call_new_instance_internal (call, class_id);
+  return gum_quick_resource_attach_for_class (call->vm, obj, cls, handle,
+      parent, out_res);
+}
+
+JSValue
+gum_quick_resource_wrap (GumQuickVm * vm,
+                         const GumQuickClassDef * cls,
+                         gpointer handle,
+                         GumQuickResource * parent,
+                         GumQuickResource ** out_res)
+{
+  JSClassID class_id;
+  JSValue obj;
+
+  if (out_res != NULL)
+    *out_res = NULL;
+
+  if (!GUM_IS_QUICK_VM (vm) || vm->ctx == NULL || cls == NULL ||
+      cls->resource_ops == NULL)
+  {
+    if (cls != NULL && cls->resource_ops != NULL &&
+        cls->resource_ops->destroy != NULL)
+      cls->resource_ops->destroy (handle);
+    if (GUM_IS_QUICK_VM (vm) && vm->ctx != NULL)
+      return gum_quick_throw_type (vm->ctx, "invalid resource class");
+    return JS_EXCEPTION;
+  }
+
+  class_id = _gum_quick_vm_lookup_class_id (vm, cls);
+  if (class_id == 0)
+  {
+    if (cls->resource_ops->destroy != NULL)
+      cls->resource_ops->destroy (handle);
+    return gum_quick_throw (vm->ctx,
+        "class '%s' is not registered on this VM",
+        cls->name != NULL ? cls->name : "<unnamed>");
+  }
+
+  obj = JS_NewObjectClass (vm->ctx, class_id);
+  return gum_quick_resource_attach_for_class (vm, obj, cls, handle,
+      parent, out_res);
+}
+
+JSValue
+gum_quick_call_new_object (GumQuickCall * call,
+                           const GumQuickClassDef * cls,
+                           gpointer opaque)
+{
+  JSClassID class_id;
+  JSValue obj;
+
+  if (call == NULL || call->vm == NULL || cls == NULL ||
+      cls->resource_ops != NULL)
+  {
+    if (cls != NULL && cls->resource_ops == NULL &&
+        cls->opaque_destroy != NULL && opaque != NULL)
+      cls->opaque_destroy (opaque);
+    if (call != NULL && call->ctx != NULL)
+      return gum_quick_throw_type (call->ctx, "invalid opaque object class");
+    return JS_EXCEPTION;
+  }
+
+  class_id = _gum_quick_vm_lookup_class_id (call->vm, cls);
+  if (class_id == 0)
+  {
+    if (cls->opaque_destroy != NULL && opaque != NULL)
+      cls->opaque_destroy (opaque);
+    return gum_quick_throw (call->ctx,
+        "class '%s' is not registered on this VM",
+        cls->name != NULL ? cls->name : "<unnamed>");
+  }
+
+  obj = gum_quick_call_new_instance_internal (call, class_id);
+  if (JS_IsException (obj))
+  {
+    if (cls->opaque_destroy != NULL && opaque != NULL)
+      cls->opaque_destroy (opaque);
+    return JS_EXCEPTION;
+  }
+
+  JS_SetOpaque (obj, opaque);
+  return obj;
+}
+
+JSValue
+gum_quick_object_wrap (GumQuickVm * vm,
+                       const GumQuickClassDef * cls,
+                       gpointer opaque)
+{
+  JSClassID class_id;
+  JSValue obj;
+
+  if (!GUM_IS_QUICK_VM (vm) || vm->ctx == NULL || cls == NULL ||
+      cls->resource_ops != NULL)
+  {
+    if (cls != NULL && cls->resource_ops == NULL &&
+        cls->opaque_destroy != NULL && opaque != NULL)
+      cls->opaque_destroy (opaque);
+    if (GUM_IS_QUICK_VM (vm) && vm->ctx != NULL)
+      return gum_quick_throw_type (vm->ctx, "invalid opaque object class");
+    return JS_EXCEPTION;
+  }
+
+  class_id = _gum_quick_vm_lookup_class_id (vm, cls);
+  if (class_id == 0)
+  {
+    if (cls->opaque_destroy != NULL && opaque != NULL)
+      cls->opaque_destroy (opaque);
+    return gum_quick_throw (vm->ctx,
+        "class '%s' is not registered on this VM",
+        cls->name != NULL ? cls->name : "<unnamed>");
+  }
+
+  obj = JS_NewObjectClass (vm->ctx, class_id);
+  if (JS_IsException (obj))
+  {
+    if (cls->opaque_destroy != NULL && opaque != NULL)
+      cls->opaque_destroy (opaque);
+    return JS_EXCEPTION;
+  }
+
+  JS_SetOpaque (obj, opaque);
+  return obj;
+}
+
+gboolean
+gum_quick_object_unwrap (GumQuickVm * vm,
+                         JSValueConst val,
+                         const GumQuickClassDef * cls,
+                         gpointer * out_opaque)
+{
+  JSClassID class_id;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (vm) && cls != NULL &&
+      out_opaque != NULL, FALSE);
+
+  if (!_gum_quick_vm_is_in_scope (vm))
+    return FALSE;
+
+  if (cls->resource_ops != NULL)
+  {
+    gum_quick_throw_type (vm->ctx,
+        "class '%s' is a managed resource; use gum_quick_resource_unwrap()",
+        cls->name != NULL ? cls->name : "<unnamed>");
+    return FALSE;
+  }
+
+  class_id = _gum_quick_vm_lookup_class_id (vm, cls);
+  if (class_id == 0)
+  {
+    gum_quick_throw_type (vm->ctx, "class '%s' is not registered on this VM",
+        cls->name != NULL ? cls->name : "<unnamed>");
+    return FALSE;
+  }
+
+  return _gum_quick_unwrap (vm->ctx, (JSValue) val, class_id, &vm->core,
+      out_opaque);
+}
+
+gboolean
+gum_quick_call_unwrap_object (GumQuickCall * call,
+                              const GumQuickClassDef * cls,
+                              gpointer * out_opaque)
+{
+  g_return_val_if_fail (call != NULL && call->vm != NULL && cls != NULL &&
+      out_opaque != NULL, FALSE);
+
+  return gum_quick_object_unwrap (call->vm, call->this_val, cls, out_opaque);
 }
 
 typedef struct
@@ -580,35 +1323,6 @@ gum_quick_vm_register_binding (GumQuickVm * self,
 }
 
 void
-gum_quick_vm_create_class (GumQuickVm * self,
-                         const JSClassDef * def,
-                         JSClassID * out_class_id,
-                         JSValue * out_proto)
-{
-  GumQuickCore * core;
-
-  g_return_if_fail (GUM_IS_QUICK_VM (self) && _gum_quick_vm_is_live_in_scope (self));
-  core = &self->core;
-  _gum_quick_create_class (core->ctx, def, core, out_class_id, out_proto);
-}
-
-void
-gum_quick_vm_create_subclass (GumQuickVm * self,
-                              const JSClassDef * def,
-                              JSClassID parent_class,
-                              JSValueConst parent_proto,
-                              JSClassID * out_class_id,
-                              JSValue * out_proto)
-{
-  GumQuickCore * core;
-
-  g_return_if_fail (GUM_IS_QUICK_VM (self) && _gum_quick_vm_is_live_in_scope (self));
-  core = &self->core;
-  _gum_quick_create_subclass (core->ctx, def, parent_class,
-      (JSValue) parent_proto, core, out_class_id, out_proto);
-}
-
-void
 gum_quick_vm_define_funcs (GumQuickVm * self,
                            JSValueConst target,
                            const GumQuickFuncDef * funcs,
@@ -629,13 +1343,13 @@ gum_quick_vm_define_funcs (GumQuickVm * self,
       user_data, destroy);
 }
 
-JSValue
-gum_quick_vm_new_constructor (GumQuickVm * self,
-                              const gchar * name,
-                              GumQuickFunc ctor,
-                              gint length,
-                              JSValueConst proto,
-                              gpointer user_data)
+static JSValue
+gum_quick_vm_new_constructor_internal (GumQuickVm * self,
+                                       const gchar * name,
+                                       GumQuickFunc ctor,
+                                       gint length,
+                                       JSValueConst proto,
+                                       gpointer user_data)
 {
   GumQuickCore * core;
   JSContext * ctx;
@@ -676,9 +1390,9 @@ gum_quick_vm_new_constructor (GumQuickVm * self,
   return fn;
 }
 
-JSValue
-gum_quick_call_new_instance (GumQuickCall * call,
-                           JSClassID class_id)
+static JSValue
+gum_quick_call_new_instance_internal (GumQuickCall * call,
+                                      JSClassID class_id)
 {
   JSContext * ctx;
   JSValue proto, obj;
@@ -702,22 +1416,6 @@ gum_quick_call_new_instance (GumQuickCall * call,
   return obj;
 }
 
-gboolean
-gum_quick_vm_unwrap (GumQuickVm * self,
-                   JSValueConst val,
-                   JSClassID class_id,
-                   gpointer * out_instance)
-{
-  GumQuickCore * core;
-
-  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && out_instance != NULL, FALSE);
-  if (!_gum_quick_vm_is_in_scope (self))
-    return FALSE;
-  core = &self->core;
-  return _gum_quick_unwrap (core->ctx, (JSValue) val, class_id, core,
-      out_instance);
-}
-
 
 /* ── Unified GumJS Call Primitives (backed by gumquickvalue.c) ───────────── */
 
@@ -726,13 +1424,14 @@ gum_quick_call_parse_args (GumQuickCall * call,
                          const gchar * format,
                          ...)
 {
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
   va_list ap;
   gboolean ok;
 
-  g_return_val_if_fail (call != NULL && call->_args != NULL, FALSE);
+  g_return_val_if_fail (qargs != NULL, FALSE);
 
   va_start (ap, format);
-  ok = _gum_quick_args_parse_va ((GumQuickArgs *) call->_args, format, ap);
+  ok = _gum_quick_args_parse_va (qargs, format, ap);
   va_end (ap);
 
   return ok;
@@ -742,16 +1441,18 @@ GBytes *
 gum_quick_call_steal_bytes (GumQuickCall * call,
                           GBytes * bytes)
 {
-  g_return_val_if_fail (call != NULL && call->_args != NULL, bytes);
-  return _gum_quick_args_steal_bytes ((GumQuickArgs *) call->_args, bytes);
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
+  g_return_val_if_fail (qargs != NULL, bytes);
+  return _gum_quick_args_steal_bytes (qargs, bytes);
 }
 
 GVariant *
 gum_quick_call_steal_variant (GumQuickCall * call,
                             GVariant * variant)
 {
-  g_return_val_if_fail (call != NULL && call->_args != NULL, variant);
-  return _gum_quick_args_steal_variant ((GumQuickArgs *) call->_args, variant);
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
+  g_return_val_if_fail (qargs != NULL, variant);
+  return _gum_quick_args_steal_variant (qargs, variant);
 }
 
 GumQuickCallback *
@@ -766,7 +1467,7 @@ gum_quick_call_dup_callback (GumQuickCall * call,
 
   cb = g_new0 (GumQuickCallback, 1);
   cb->ref_count = 1;
-  g_weak_ref_init (&cb->vm_ref, call->vm);
+  cb->vm_anchor = _gum_quick_vm_anchor_ref (call->vm->anchor);
   cb->func = JS_DupValue (call->ctx, func);
 
   g_mutex_lock (&call->vm->state_mutex);
@@ -797,11 +1498,51 @@ gum_quick_call_throw (GumQuickCall * call,
 }
 
 JSValue
+gum_quick_call_throw_type (GumQuickCall * call,
+                           const gchar * format,
+                           ...)
+{
+  va_list ap;
+  gchar * msg;
+  JSValue res;
+
+  g_return_val_if_fail (call != NULL && call->ctx != NULL, JS_EXCEPTION);
+
+  va_start (ap, format);
+  msg = g_strdup_vprintf (format, ap);
+  va_end (ap);
+
+  res = gum_quick_throw_type (call->ctx, "%s", msg);
+  g_free (msg);
+  return res;
+}
+
+JSValue
+gum_quick_call_throw_range (GumQuickCall * call,
+                            const gchar * format,
+                            ...)
+{
+  va_list ap;
+  gchar * msg;
+  JSValue res;
+
+  g_return_val_if_fail (call != NULL && call->ctx != NULL, JS_EXCEPTION);
+
+  va_start (ap, format);
+  msg = g_strdup_vprintf (format, ap);
+  va_end (ap);
+
+  res = gum_quick_throw_range (call->ctx, "%s", msg);
+  g_free (msg);
+  return res;
+}
+
+JSValue
 gum_quick_call_throw_error (GumQuickCall * call,
                           GError ** error)
 {
   g_return_val_if_fail (call != NULL && call->ctx != NULL, JS_EXCEPTION);
-  return _gum_quick_throw_error (call->ctx, error);
+  return gum_quick_throw_error (call->ctx, error);
 }
 
 JSValue
@@ -889,7 +1630,7 @@ gum_quick_callback_unref (GumQuickCallback * self)
   if (!g_atomic_int_dec_and_test (&self->ref_count))
     return;
 
-  GumQuickVm * vm = g_weak_ref_get (&self->vm_ref);
+  GumQuickVm * vm = _gum_quick_vm_anchor_get (self->vm_anchor);
   if (vm != NULL)
   {
     gboolean need_drain = FALSE;
@@ -915,10 +1656,10 @@ gum_quick_callback_unref (GumQuickCallback * self)
         _gum_quick_vm_post_job (vm, gum_quick_drain_deferred_op, NULL, NULL);
     }
 
-    g_object_unref (vm);
+    gum_quick_vm_unref (vm);
   }
 
-  g_weak_ref_clear (&self->vm_ref);
+  g_clear_pointer (&self->vm_anchor, _gum_quick_vm_anchor_unref);
   g_free (self);
 }
 
@@ -931,14 +1672,14 @@ gum_quick_callback_is_valid (GumQuickCallback * self)
   if (self == NULL)
     return FALSE;
 
-  vm = g_weak_ref_get (&self->vm_ref);
+  vm = _gum_quick_vm_anchor_get (self->vm_anchor);
   if (vm != NULL)
   {
     g_mutex_lock (&vm->state_mutex);
     valid = _gum_quick_vm_is_live (vm) &&
         g_hash_table_contains (vm->callbacks, self);
     g_mutex_unlock (&vm->state_mutex);
-    g_object_unref (vm);
+    gum_quick_vm_unref (vm);
   }
   return valid;
 }
@@ -963,7 +1704,7 @@ gum_quick_callback_call (GumQuickCallback * self,
     return NULL;
   }
 
-  vm = g_weak_ref_get (&self->vm_ref);
+  vm = _gum_quick_vm_anchor_get (self->vm_anchor);
   if (vm == NULL)
   {
     if (args != NULL)
@@ -977,7 +1718,7 @@ gum_quick_callback_call (GumQuickCallback * self,
   }
 
   res = _gum_quick_vm_call_internal (vm, NULL, self, args, error);
-  g_object_unref (vm);
+  gum_quick_vm_unref (vm);
   return res;
 }
 
@@ -1023,10 +1764,10 @@ gum_quick_callback_call_async (GumQuickCallback * self,
     return;
   }
 
-  vm = g_weak_ref_get (&self->vm_ref);
+  vm = _gum_quick_vm_anchor_get (self->vm_anchor);
   _gum_quick_vm_call_async_internal (vm, NULL, self, args, callback, user_data,
       destroy);
-  g_clear_object (&vm);
+  g_clear_pointer (&vm, gum_quick_vm_unref);
 }
 
 /* ── Native Loadable .so Modules (4-phase Context-Aware) ─────────────────── */
@@ -1477,11 +2218,12 @@ gum_quick_open_native_module_def (const gchar * canon_path,
     return NULL;
   }
 
-  if (def->name == NULL || def->name[0] == '\0' || def->init == NULL)
+  if (def->name == NULL || def->name[0] == '\0' ||
+      (def->init == NULL && def->funcs == NULL && def->classes == NULL))
   {
     g_module_close (module);
     g_set_error (error, GUM_ERROR, GUM_ERROR_INVALID_DATA,
-        "Native module '%s' descriptor missing required name or init",
+        "Native module '%s' descriptor missing required name or exports/init",
         canon_path);
     return NULL;
   }
@@ -1550,7 +2292,7 @@ gum_quick_instantiate_native_module (GumQuickVm * self,
     return JS_EXCEPTION;
   }
 
-  if (!def->init (self, ctx, exports, &user_data, &init_err))
+  if (def->init != NULL && !def->init (self, ctx, exports, &user_data, &init_err))
   {
     JS_FreeValue (ctx, exports);
     if (init_err != NULL)
@@ -1590,6 +2332,8 @@ gum_quick_instantiate_native_module (GumQuickVm * self,
     return JS_DupValue (ctx, *existing);
   }
 
+  /* Track binding BEFORE registering declarative classes so user_data is never
+   * leaked if a class registration fails (disposed/finalized at VM stages 3/4). */
   if (def->flush != NULL || def->dispose != NULL ||
       def->finalize != NULL || def->has_pending_activity != NULL)
   {
@@ -1605,6 +2349,33 @@ gum_quick_instantiate_native_module (GumQuickVm * self,
     g_ptr_array_add (self->bindings, added_binding);
     g_mutex_unlock (&self->state_mutex);
   }
+
+  /* Materialize declarative classes and functions onto @exports. */
+  if (def->classes != NULL)
+  {
+    for (const GumQuickClassDef * const * c = def->classes; *c != NULL; c++)
+    {
+      if (!gum_quick_vm_register_class (self, *c, exports, user_data, NULL))
+      {
+        JS_FreeValue (ctx, exports);
+        if (added_binding != NULL)
+        {
+          g_mutex_lock (&self->state_mutex);
+          added_binding->flushed = TRUE;
+          g_mutex_unlock (&self->state_mutex);
+          if (def->flush != NULL)
+            def->flush (self, ctx, user_data);
+        }
+        g_set_error (error, GUM_ERROR, GUM_ERROR_FAILED,
+            "Native module '%s' failed to register class '%s'",
+            def->name, (*c)->name != NULL ? (*c)->name : "<unnamed>");
+        return JS_EXCEPTION;
+      }
+    }
+  }
+  if (def->funcs != NULL)
+    gum_quick_vm_define_funcs_locked (self, ctx, exports, def->funcs,
+        user_data, NULL);
 
   {
     JSValue * stored = g_slice_new (JSValue);
@@ -1666,6 +2437,53 @@ gum_quick_rollback_native_module (GumQuickVm * self,
   }
 }
 
+static void
+gum_quick_collect_module_export_names (const GumQuickModuleDef * def,
+                                       GPtrArray * out_names)
+{
+  GHashTable * seen = g_hash_table_new (g_str_hash, g_str_equal);
+
+  g_hash_table_add (seen, (gpointer) "default");
+
+  if (def->funcs != NULL)
+  {
+    for (const GumQuickFuncDef * f = def->funcs; f->name != NULL; f++)
+    {
+      if (f->func != NULL && !g_hash_table_contains (seen, f->name))
+      {
+        g_hash_table_add (seen, (gpointer) f->name);
+        g_ptr_array_add (out_names, (gpointer) f->name);
+      }
+    }
+  }
+
+  if (def->classes != NULL)
+  {
+    for (const GumQuickClassDef * const * c = def->classes; *c != NULL; c++)
+    {
+      if ((*c)->name != NULL && !g_hash_table_contains (seen, (*c)->name))
+      {
+        g_hash_table_add (seen, (gpointer) (*c)->name);
+        g_ptr_array_add (out_names, (gpointer) (*c)->name);
+      }
+    }
+  }
+
+  if (def->extra_exports != NULL)
+  {
+    for (const gchar * const * p = def->extra_exports; *p != NULL; p++)
+    {
+      if (!g_hash_table_contains (seen, *p))
+      {
+        g_hash_table_add (seen, (gpointer) *p);
+        g_ptr_array_add (out_names, (gpointer) *p);
+      }
+    }
+  }
+
+  g_hash_table_unref (seen);
+}
+
 static int
 gum_quick_native_module_js_init (JSContext * ctx,
                                  JSModuleDef * m)
@@ -1677,6 +2495,7 @@ gum_quick_native_module_js_init (JSContext * ctx,
   gboolean fresh = FALSE;
   GumQuickBindingEntry * binding = NULL;
   JSValue exports;
+  GPtrArray * names;
 
   if (vm == NULL)
   {
@@ -1696,29 +2515,32 @@ gum_quick_native_module_js_init (JSContext * ctx,
   if (JS_IsException (exports))
   {
     if (!JS_HasException (ctx))
-      _gum_quick_throw_error (ctx, &err);
+      gum_quick_throw_error (ctx, &err);
     else
       g_clear_error (&err);
     return -1;
   }
 
-  if (reg->def->export_names != NULL)
+  names = g_ptr_array_new ();
+  gum_quick_collect_module_export_names (reg->def, names);
+
+  for (guint i = 0; i < names->len; i++)
   {
-    for (const gchar * const * p = reg->def->export_names; *p != NULL; p++)
+    const gchar * name = g_ptr_array_index (names, i);
+    JSValue prop = JS_GetPropertyStr (ctx, exports, name);
+    if (JS_IsException (prop))
     {
-      JSValue prop;
+      g_ptr_array_unref (names);
+      goto export_fail;
+    }
 
-      if (g_strcmp0 (*p, "default") == 0)
-        continue;
-
-      prop = JS_GetPropertyStr (ctx, exports, *p);
-      if (JS_IsException (prop))
-        goto export_fail;
-
-      if (JS_SetModuleExport (ctx, m, *p, prop) < 0)
-        goto export_fail;
+    if (JS_SetModuleExport (ctx, m, name, prop) < 0)
+    {
+      g_ptr_array_unref (names);
+      goto export_fail;
     }
   }
+  g_ptr_array_unref (names);
 
   if (JS_SetModuleExport (ctx, m, "default", exports) < 0)
   {
@@ -1796,7 +2618,7 @@ _gum_quick_host_load_native_esm (GumQuickVm * self,
   canon = gum_quick_canonicalize_existing_path (module_name);
   if (canon == NULL)
   {
-    _gum_quick_throw (ctx, "could not load native module '%s': file not found",
+    gum_quick_throw (ctx, "could not load native module '%s': file not found",
         module_name);
     return NULL;
   }
@@ -1805,7 +2627,7 @@ _gum_quick_host_load_native_esm (GumQuickVm * self,
   if (!is_preloaded && !gum_quick_is_path_allowed_by_policy (self, canon, &err))
   {
     g_free (canon);
-    _gum_quick_throw_error (ctx, &err);
+    gum_quick_throw_error (ctx, &err);
     return NULL;
   }
 
@@ -1813,7 +2635,7 @@ _gum_quick_host_load_native_esm (GumQuickVm * self,
   if (def == NULL)
   {
     g_free (canon);
-    _gum_quick_throw_error (ctx, &err);
+    gum_quick_throw_error (ctx, &err);
     return NULL;
   }
 
@@ -1830,18 +2652,20 @@ _gum_quick_host_load_native_esm (GumQuickVm * self,
     return NULL;
   }
 
-  if (def->export_names != NULL)
   {
-    for (const gchar * const * p = def->export_names; *p != NULL; p++)
+    GPtrArray * names = g_ptr_array_new ();
+    gum_quick_collect_module_export_names (def, names);
+    for (guint i = 0; i < names->len; i++)
     {
-      if (g_strcmp0 (*p, "default") == 0)
-        continue;
-      if (JS_AddModuleExport (ctx, m, *p) < 0)
+      const gchar * ename = g_ptr_array_index (names, i);
+      if (JS_AddModuleExport (ctx, m, ename) < 0)
       {
+        g_ptr_array_unref (names);
         g_free (canon);
         return NULL;
       }
     }
+    g_ptr_array_unref (names);
   }
 
   reg = g_new0 (GumQuickNativeReg, 1);

@@ -5,7 +5,7 @@
  * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
  */
 
-#include "gumquickvm.h"
+#include "gumquick.h"
 
 #include "gumquickvm-priv.h"
 #include "gumquickchecksum.h"
@@ -78,10 +78,8 @@ struct _GumQuickVmBuiltins
   GumQuickOs os;
 };
 
-G_DEFINE_TYPE (GumQuickVm, gum_quick_vm, G_TYPE_OBJECT)
-
-static void gum_quick_vm_dispose (GObject * object);
-static void gum_quick_vm_finalize (GObject * object);
+static GumQuickVm * gum_quick_vm_alloc (void);
+static void gum_quick_vm_finalize_fields (GumQuickVm * self);
 static void gum_quick_vm_destroy_js_context (GumQuickVm * self);
 static void gum_quick_vm_do_start_unload (GumQuickVm * self, gpointer unused);
 static void gum_quick_vm_do_deferred_close (GumQuickVm * self, gpointer unused);
@@ -94,6 +92,124 @@ static void gum_quick_vm_emit_error (const GumQuickErrorInfo * info,
     gpointer user_data);
 static int gum_quick_vm_interrupt_handler (JSContext * ctx, void * opaque);
 
+/* ── Thread-safe VM Weak Reference Anchor & Pure-Opaque Refcounting ──────── */
+
+static GumQuickVmAnchor *
+gum_quick_vm_anchor_new (GumQuickVm * vm)
+{
+  GumQuickVmAnchor * anchor = g_slice_new0 (GumQuickVmAnchor);
+  anchor->weak_refs = 1;
+  g_mutex_init (&anchor->lock);
+  anchor->vm = vm;
+  return anchor;
+}
+
+GumQuickVmAnchor *
+_gum_quick_vm_anchor_ref (GumQuickVmAnchor * anchor)
+{
+  g_return_val_if_fail (anchor != NULL, NULL);
+  g_atomic_int_inc (&anchor->weak_refs);
+  return anchor;
+}
+
+void
+_gum_quick_vm_anchor_unref (GumQuickVmAnchor * anchor)
+{
+  if (anchor == NULL)
+    return;
+  if (!g_atomic_int_dec_and_test (&anchor->weak_refs))
+    return;
+  g_mutex_clear (&anchor->lock);
+  g_slice_free (GumQuickVmAnchor, anchor);
+}
+
+GumQuickVm *
+_gum_quick_vm_anchor_get (GumQuickVmAnchor * anchor)
+{
+  GumQuickVm * vm = NULL;
+
+  if (anchor == NULL)
+    return NULL;
+
+  g_mutex_lock (&anchor->lock);
+  if (anchor->vm != NULL)
+  {
+    g_atomic_int_inc (&anchor->vm->ref_count);
+    vm = anchor->vm;
+  }
+  g_mutex_unlock (&anchor->lock);
+
+  return vm;
+}
+
+static gboolean
+gum_quick_vm_dec_if_gt_one (GumQuickVm * self)
+{
+  gint cur;
+
+  do
+  {
+    cur = g_atomic_int_get (&self->ref_count);
+    if (cur <= 1)
+      return FALSE;
+  }
+  while (!g_atomic_int_compare_and_exchange (&self->ref_count, cur, cur - 1));
+
+  return TRUE;
+}
+
+GumQuickVm *
+_gum_quick_vm_try_ref_for_scope (GumQuickVm * self)
+{
+  if (self == NULL || self->anchor == NULL)
+    return NULL;
+  return _gum_quick_vm_anchor_get (self->anchor);
+}
+
+GumQuickVm *
+gum_quick_vm_ref (GumQuickVm * self)
+{
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
+  g_atomic_int_inc (&self->ref_count);
+  return self;
+}
+
+void
+gum_quick_vm_unref (GumQuickVm * self)
+{
+  if (self == NULL)
+    return;
+
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
+
+  if (gum_quick_vm_dec_if_gt_one (self))
+    return;
+
+  /* Keep ref_count == 1 and anchor->vm != NULL while close_internal() drains
+   * in-flight async/close callbacks so _gum_quick_vm_anchor_get() succeeds. */
+  if (!g_atomic_int_get (&self->closed) &&
+      g_atomic_int_compare_and_exchange (&self->unref_closing, FALSE, TRUE))
+  {
+    gum_quick_vm_close_internal (self);
+  }
+
+  /* Final 1 -> 0 transition under anchor->lock (zero-window lock-coupled). */
+  g_mutex_lock (&self->anchor->lock);
+  if (gum_quick_vm_dec_if_gt_one (self))
+  {
+    if (!g_atomic_int_get (&self->closed))
+      g_atomic_int_set (&self->unref_closing, FALSE);
+    g_mutex_unlock (&self->anchor->lock);
+    return;
+  }
+
+  g_atomic_int_set (&self->ref_count, 0);
+  self->anchor->vm = NULL;
+  g_mutex_unlock (&self->anchor->lock);
+
+  gum_quick_vm_finalize_fields (self);
+}
+
 /* ── Thread-affinity & cross-thread dispatch onto VM's bound GMainContext ── */
 
 typedef struct
@@ -104,6 +220,16 @@ typedef struct
   gpointer data;
   GDestroyNotify destroy;
 } GumVmAsyncJob;
+
+typedef struct
+{
+  GumQuickVm * vm;
+  GMainContext * js_ctx;
+  GSource * source;
+  GumQuickPostFunc func;
+  gpointer user_data;
+  GDestroyNotify destroy;
+} GumVmPostJob;
 
 typedef struct
 {
@@ -219,7 +345,7 @@ gum_quick_vm_async_job_free (GumVmAsyncJob * job)
   if (job->destroy != NULL)
     job->destroy (job->data);
   g_clear_pointer (&job->js_ctx, g_main_context_unref);
-  g_object_unref (job->vm);
+  gum_quick_vm_unref (job->vm);
   g_free (job);
 }
 
@@ -244,7 +370,7 @@ _gum_quick_vm_post_job (GumQuickVm * self,
 
   js_ctx = g_main_context_ref (self->js_context);
   job = g_new (GumVmAsyncJob, 1);
-  job->vm = g_object_ref (self);
+  job->vm = gum_quick_vm_ref (self);
   job->js_ctx = js_ctx;
   job->func = func;
   job->data = data;
@@ -261,6 +387,104 @@ _gum_quick_vm_post_job (GumQuickVm * self,
   g_main_context_wakeup (self->js_context);
 }
 
+static gboolean
+gum_quick_vm_run_post_job (GumVmPostJob * job)
+{
+  GumQuickVm * vm = job->vm;
+
+  if (g_main_context_is_owner (job->js_ctx))
+    g_atomic_pointer_set (&vm->owner_thread, g_thread_self ());
+  g_main_context_push_thread_default (job->js_ctx);
+
+  if (_gum_quick_vm_is_live (vm) && vm->ctx != NULL && !vm->core.flushing)
+  {
+    GumQuickScope scope;
+
+    _gum_quick_scope_enter (&scope, &vm->core);
+    if (_gum_quick_vm_is_live (vm) && !vm->core.flushing)
+    {
+      job->func (vm, vm->core.ctx, job->user_data);
+      if (JS_HasException (vm->core.ctx))
+        _gum_quick_scope_catch_and_emit (&scope);
+    }
+    _gum_quick_scope_leave (&scope);
+  }
+
+  g_main_context_pop_thread_default (job->js_ctx);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+gum_quick_vm_post_job_free (GumVmPostJob * job)
+{
+  g_mutex_lock (&job->vm->state_mutex);
+  if (job->source != NULL)
+  {
+    g_ptr_array_remove_fast (job->vm->pending_post_sources, job->source);
+    job->source = NULL;
+  }
+  g_mutex_unlock (&job->vm->state_mutex);
+
+  g_atomic_int_add (&job->vm->pending_posts, -1);
+
+  if (job->destroy != NULL)
+    job->destroy (job->user_data);
+  g_clear_pointer (&job->js_ctx, g_main_context_unref);
+  gum_quick_vm_unref (job->vm);
+  g_free (job);
+}
+
+gboolean
+gum_quick_vm_post (GumQuickVm * self,
+                   GumQuickPostFunc func,
+                   gpointer user_data,
+                   GDestroyNotify destroy)
+{
+  GMainContext * js_ctx;
+  GumVmPostJob * job;
+  GSource * src;
+
+  if (!GUM_IS_QUICK_VM (self) || func == NULL)
+  {
+    if (destroy != NULL)
+      destroy (user_data);
+    return FALSE;
+  }
+
+  g_mutex_lock (&self->state_mutex);
+  if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed) ||
+      self->js_context == NULL)
+  {
+    g_mutex_unlock (&self->state_mutex);
+    if (destroy != NULL)
+      destroy (user_data);
+    return FALSE;
+  }
+
+  js_ctx = g_main_context_ref (self->js_context);
+  job = g_new0 (GumVmPostJob, 1);
+  job->vm = gum_quick_vm_ref (self);
+  job->js_ctx = js_ctx;
+  job->func = func;
+  job->user_data = user_data;
+  job->destroy = destroy;
+
+  g_atomic_int_inc (&self->pending_posts);
+
+  src = g_idle_source_new ();
+  g_source_set_priority (src, G_PRIORITY_DEFAULT);
+  job->source = src;
+  g_source_set_callback (src, (GSourceFunc) gum_quick_vm_run_post_job, job,
+      (GDestroyNotify) gum_quick_vm_post_job_free);
+  g_ptr_array_add (self->pending_post_sources, g_source_ref (src));
+  g_source_attach (src, js_ctx);
+  g_main_context_wakeup (js_ctx);
+  g_mutex_unlock (&self->state_mutex);
+
+  g_source_unref (src);
+  return TRUE;
+}
+
 static void
 gum_quick_vm_sync_job_unref (GumVmSyncJob * job)
 {
@@ -269,7 +493,7 @@ gum_quick_vm_sync_job_unref (GumVmSyncJob * job)
   g_cond_clear (&job->cond);
   g_mutex_clear (&job->mutex);
   g_clear_pointer (&job->js_ctx, g_main_context_unref);
-  g_object_unref (job->vm);
+  gum_quick_vm_unref (job->vm);
   g_free (job);
 }
 
@@ -363,7 +587,7 @@ _gum_quick_vm_run_sync (GumQuickVm * self,
 
   job = g_new0 (GumVmSyncJob, 1);
   job->ref_count = 2; /* caller + GSource destroy notify */
-  job->vm = g_object_ref (self);
+  job->vm = gum_quick_vm_ref (self);
   job->js_ctx = js_ctx;
   job->func = func;
   job->data = data;
@@ -392,20 +616,17 @@ _gum_quick_vm_run_sync (GumQuickVm * self,
   return executed;
 }
 
-/* ── GumQuickVm GObject lifecycle ──────────────────────────────────────────── */
+/* ── GumQuickVm allocation & initialization ──────────────────────────────── */
 
-static void
-gum_quick_vm_class_init (GumQuickVmClass * klass)
+static GumQuickVm *
+gum_quick_vm_alloc (void)
 {
-  GObjectClass * object_class = G_OBJECT_CLASS (klass);
+  GumQuickVm * self = g_new0 (GumQuickVm, 1);
 
-  object_class->dispose = gum_quick_vm_dispose;
-  object_class->finalize = gum_quick_vm_finalize;
-}
+  self->magic = GUM_QUICK_VM_MAGIC;
+  self->ref_count = 1;
+  self->anchor = gum_quick_vm_anchor_new (self);
 
-static void
-gum_quick_vm_init (GumQuickVm * self)
-{
   g_rec_mutex_init (&self->scope_mutex);
   g_mutex_init (&self->exec_mutex);
   g_mutex_init (&self->unload_mutex);
@@ -423,6 +644,8 @@ gum_quick_vm_init (GumQuickVm * self)
   self->deferred_free_vals = g_array_new (FALSE, FALSE, sizeof (JSValue));
   self->pending_sync_sources = g_ptr_array_new_with_free_func (
       (GDestroyNotify) g_source_unref);
+  self->pending_post_sources = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) g_source_unref);
   self->env_overrides = g_hash_table_new_full (g_str_hash, g_str_equal,
       g_free, g_free);
   self->native_module_policy = GUM_QUICK_NATIVE_MODULES_DISABLED;
@@ -435,6 +658,10 @@ gum_quick_vm_init (GumQuickVm * self)
       g_free, NULL);
   self->native_module_aliases = g_hash_table_new_full (g_str_hash, g_str_equal,
       g_free, g_free);
+  self->class_defs = g_hash_table_new (NULL, NULL);
+  self->classes_by_id = g_ptr_array_new ();
+
+  return self;
 }
 
 static GumHandlerBox *
@@ -523,7 +750,7 @@ gum_quick_vm_emit_log (GumQuickLogLevel level,
 
   if (box != NULL)
   {
-    box->fn.log (level, text, box->data);
+    box->fn.log (self, level, text, box->data);
     gum_handler_box_unref (box);
   }
 }
@@ -541,7 +768,7 @@ gum_quick_vm_emit_error (const GumQuickErrorInfo * info,
 
   if (box != NULL)
   {
-    box->fn.error (info, box->data);
+    box->fn.error (self, info, box->data);
     gum_handler_box_unref (box);
   }
 }
@@ -686,6 +913,16 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
     _gum_quick_file_dispose (&self->builtins->file);
     _gum_quick_stream_dispose (&self->builtins->stream);
     _gum_quick_checksum_dispose (&self->builtins->checksum);
+
+    /* Layer-2 dispose in strict DAG order: Loop -> Async (before Resource so
+     * pending tickets release while res->core != NULL) -> Resource -> Value
+     * -> Esm -> Mem -> Core. */
+    _gum_quick_loop_dispose (&self->loop_state);
+    _gum_quick_async_dispose (core);
+    _gum_quick_resources_dispose (core);
+    _gum_quick_value_dispose (&self->value_state, core->ctx);
+    _gum_quick_esm_dispose (&self->esm_state);
+    _gum_quick_mem_dispose (&self->mem_state, core->ctx);
     _gum_quick_core_dispose (core);
 
     _gum_quick_scope_leave (&scope);
@@ -696,10 +933,7 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
 
     g_rec_mutex_lock (&self->scope_mutex);
     core->current_scope = &scope;
-    core->runtime_destroying = TRUE;
-
-    gum_es_program_free (self->program);
-    self->program = NULL;
+    self->mem_state.runtime_destroying = TRUE;
 
     JS_FreeContext (self->ctx);
     self->ctx = NULL;
@@ -729,6 +963,12 @@ gum_quick_vm_destroy_js_context (GumQuickVm * self)
   _gum_quick_file_finalize (&self->builtins->file);
   _gum_quick_stream_finalize (&self->builtins->stream);
   _gum_quick_checksum_finalize (&self->builtins->checksum);
+
+  _gum_quick_async_finalize (&self->async_state);
+  _gum_quick_resources_finalize (&self->resource_registry);
+  _gum_quick_loop_finalize (&self->loop_state);
+  _gum_quick_value_finalize (&self->value_state);
+  _gum_quick_esm_finalize (&self->esm_state);
   _gum_quick_core_finalize (core);
 }
 
@@ -755,6 +995,9 @@ gum_quick_vm_try_unload (GumQuickVm * self)
 
   _gum_quick_scope_enter (&scope, &self->core);
 
+  /* Step 0: mark flushing BEFORE host/builtins flush so callbacks see flushing state. */
+  self->core.flushing = TRUE;
+
   _gum_quick_host_flush_state (self);
 
   _gum_quick_os_flush (&self->builtins->os);
@@ -765,7 +1008,12 @@ gum_quick_vm_try_unload (GumQuickVm * self)
   _gum_quick_socket_flush (&self->builtins->socket);
   _gum_quick_file_flush (&self->builtins->file);
   _gum_quick_stream_flush (&self->builtins->stream);
-  _gum_quick_core_flush (&self->core, NULL, NULL, NULL);
+
+  _gum_quick_loop_flush (&self->loop_state);
+  _gum_quick_resources_flush (&self->core);
+  _gum_quick_async_flush (&self->core);
+  _gum_quick_esm_flush (&self->esm_state);
+  _gum_quick_core_flush_finish (&self->core, NULL, NULL, NULL);
 
   _gum_quick_scope_leave (&scope);
 
@@ -779,8 +1027,8 @@ gum_quick_vm_try_unload (GumQuickVm * self)
   else if (self->core.flush_notify == NULL)
   {
     self->core.flush_notify = (GumQuickFlushNotify) gum_quick_vm_try_unload;
-    self->core.flush_data = g_object_ref (self);
-    self->core.flush_data_destroy = g_object_unref;
+    self->core.flush_data = gum_quick_vm_ref (self);
+    self->core.flush_data_destroy = (GDestroyNotify) gum_quick_vm_unref;
   }
   g_rec_mutex_unlock (&self->scope_mutex);
 
@@ -871,6 +1119,7 @@ gum_quick_vm_finish_close (GumQuickVm * self,
 {
   GMainContext * js_ctx = NULL;
   GPtrArray * sync_sources_to_cancel = NULL;
+  GPtrArray * post_sources_to_cancel = NULL;
   GPtrArray * bindings_to_free;
   GPtrArray * user_data_to_free;
 
@@ -921,6 +1170,12 @@ gum_quick_vm_finish_close (GumQuickVm * self,
     self->pending_sync_sources = g_ptr_array_new_with_free_func (
         (GDestroyNotify) g_source_unref);
   }
+  if (self->pending_post_sources->len > 0)
+  {
+    post_sources_to_cancel = self->pending_post_sources;
+    self->pending_post_sources = g_ptr_array_new_with_free_func (
+        (GDestroyNotify) g_source_unref);
+  }
   g_mutex_unlock (&self->state_mutex);
 
   if (js_ctx != NULL)
@@ -931,6 +1186,12 @@ gum_quick_vm_finish_close (GumQuickVm * self,
     for (guint i = 0; i < sync_sources_to_cancel->len; i++)
       g_source_destroy (g_ptr_array_index (sync_sources_to_cancel, i));
     g_ptr_array_unref (sync_sources_to_cancel);
+  }
+  if (post_sources_to_cancel != NULL)
+  {
+    for (guint i = 0; i < post_sources_to_cancel->len; i++)
+      g_source_destroy (g_ptr_array_index (post_sources_to_cancel, i));
+    g_ptr_array_unref (post_sources_to_cancel);
   }
 
   if (on_js && js_ctx != NULL)
@@ -1035,27 +1296,18 @@ gum_quick_vm_close_internal (GumQuickVm * self)
 }
 
 static void
-gum_quick_vm_dispose (GObject * object)
+gum_quick_vm_finalize_fields (GumQuickVm * self)
 {
-  GumQuickVm * self = GUM_QUICK_VM (object);
-
-  gum_quick_vm_close_internal (self);
-
-  G_OBJECT_CLASS (gum_quick_vm_parent_class)->dispose (object);
-}
-
-static void
-gum_quick_vm_finalize (GObject * object)
-{
-  GumQuickVm * self = GUM_QUICK_VM (object);
-
   g_clear_pointer (&self->deferred_free_vals, g_array_unref);
   g_clear_pointer (&self->pending_sync_sources, g_ptr_array_unref);
+  g_clear_pointer (&self->pending_post_sources, g_ptr_array_unref);
   g_clear_pointer (&self->native_module_dirs, g_ptr_array_unref);
   g_clear_pointer (&self->module_dir_aliases, g_ptr_array_unref);
   g_clear_pointer (&self->native_module_defs, g_hash_table_unref);
   g_clear_pointer (&self->native_module_exports, g_hash_table_unref);
   g_clear_pointer (&self->native_module_aliases, g_hash_table_unref);
+  g_clear_pointer (&self->class_defs, g_hash_table_unref);
+  g_clear_pointer (&self->classes_by_id, g_ptr_array_unref);
   g_clear_pointer (&self->callbacks, g_hash_table_unref);
   g_clear_pointer (&self->bindings, g_ptr_array_unref);
   g_clear_pointer (&self->user_data_boxes, g_ptr_array_unref);
@@ -1078,8 +1330,9 @@ gum_quick_vm_finalize (GObject * object)
   g_mutex_clear (&self->unload_mutex);
   g_mutex_clear (&self->exec_mutex);
   g_rec_mutex_clear (&self->scope_mutex);
-
-  G_OBJECT_CLASS (gum_quick_vm_parent_class)->finalize (object);
+  g_clear_pointer (&self->anchor, _gum_quick_vm_anchor_unref);
+  self->magic = 0;
+  g_free (self);
 }
 
 typedef struct
@@ -1109,14 +1362,19 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   GumQuickCore * core = &self->core;
   JSRuntime * rt;
   JSContext * ctx;
-  GumESProgram * program;
   JSValue global_obj;
   GumQuickScope init_scope = GUM_QUICK_SCOPE_INIT (core);
   GumQuickScope scope;
 
   const GumQuickVmOptions * opts = op->options;
 
-  rt = JS_NewRuntime ();
+  if (!_gum_quick_mem_init (&self->mem_state, opts, &op->error))
+  {
+    op->ok = FALSE;
+    return;
+  }
+
+  rt = _gum_quick_mem_new_runtime (&self->mem_state);
   if (rt == NULL)
   {
     g_set_error_literal (&op->error, GUM_ERROR, GUM_ERROR_FAILED,
@@ -1126,18 +1384,8 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   }
   JS_SetRuntimeOpaque (rt, core);
   _gum_quick_runtime_apply_debug_flags (rt);
-  core->memory_limit = (opts != NULL) ? opts->memory_limit_bytes : 0;
-  core->base_gc_threshold = (opts != NULL && opts->gc_threshold_bytes > 0)
-      ? opts->gc_threshold_bytes
-      : (gsize) (256 * 1024);
-  core->external_bytes = 0;
-  core->external_gc_threshold = core->base_gc_threshold;
-  core->in_external_gc = FALSE;
-  core->runtime_destroying = FALSE;
   if (opts != NULL)
   {
-    if (opts->memory_limit_bytes > 0)
-      JS_SetMemoryLimit (rt, opts->memory_limit_bytes);
     if (opts->max_stack_size_bytes > 0)
       JS_SetMaxStackSize (rt, opts->max_stack_size_bytes);
     if (opts->gc_threshold_bytes > 0)
@@ -1162,20 +1410,37 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   }
   JS_SetContextOpaque (ctx, core);
 
-  program = gum_es_program_new_runtime (ctx);
-
   self->rt = rt;
   self->ctx = ctx;
-  self->program = program;
+
+  /* Bind the 7 Layer-2 fixed runtime services inline inside GumQuickVm. */
+  core->mem       = &self->mem_state;
+  core->value     = &self->value_state;
+  core->variant   = &self->variant_state;
+  core->esm       = &self->esm_state;
+  core->loop      = &self->loop_state;
+  core->resources = &self->resource_registry;
+  core->async     = &self->async_state;
 
   global_obj = JS_GetGlobalObject (ctx);
 
-  _gum_quick_core_init (core, self, ctx, global_obj, &self->scope_mutex,
-      program, gum_quick_vm_emit_log, gum_quick_vm_emit_error, self,
-      self->js_context);
+  /* Layer-1 Core foundation init. */
+  _gum_quick_core_init (core, self, self->anchor, ctx, global_obj,
+      &self->scope_mutex, gum_quick_vm_emit_log, gum_quick_vm_emit_error,
+      self, self->js_context);
 
   core->current_scope = &init_scope;
 
+  /* Layer-2 fixed runtime services init (bottom-up DAG order). */
+  _gum_quick_mem_init_transfer_wrapper (ctx, &self->mem_state, global_obj);
+  _gum_quick_value_init (&self->value_state, ctx, global_obj);
+  _gum_quick_variant_init (&self->variant_state, core, global_obj);
+  _gum_quick_esm_init (&self->esm_state, core, ctx);
+  _gum_quick_loop_init (&self->loop_state, core, ctx, global_obj);
+  _gum_quick_resources_init (&self->resource_registry);
+  _gum_quick_async_init (&self->async_state, core, ctx, global_obj);
+
+  /* Layer-3 built-in bindings init. */
   _gum_quick_checksum_init (&self->builtins->checksum, global_obj, core);
   _gum_quick_stream_init (&self->builtins->stream, global_obj, core);
   _gum_quick_file_init (&self->builtins->file, global_obj, core);
@@ -1191,8 +1456,6 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   _gum_quick_os_init (&self->builtins->os, global_obj, &self->builtins->stream,
       &self->builtins->socket, core);
 
-  _gum_quick_core_store_module_data (core, "vm", self);
-
   _gum_quick_host_register_classes (rt, ctx, global_obj, self);
   JS_FreeValue (ctx, global_obj);
 
@@ -1201,7 +1464,30 @@ gum_quick_vm_do_init_context (GumQuickVm * self,
   JS_SetInterruptHandler (rt, gum_quick_vm_interrupt_handler, self);
 
   _gum_quick_scope_enter (&scope, core);
-  op->ok = gum_es_program_load_runtime (program, ctx, &op->error);
+  {
+    JSValue prim = JS_NewObject (ctx);
+    if (JS_IsException (prim))
+    {
+      JSValue exc = JS_GetException (ctx);
+      const char * msg = JS_ToCString (ctx, exc);
+      g_set_error (&op->error, GUM_ERROR, GUM_ERROR_FAILED, "%s",
+          (msg != NULL) ? msg : "failed to allocate bootstrap object");
+      if (msg != NULL)
+        JS_FreeCString (ctx, msg);
+      JS_FreeValue (ctx, exc);
+      op->ok = FALSE;
+    }
+    else
+    {
+      _gum_quick_core_populate_bootstrap (core, ctx, prim);
+      _gum_quick_loop_populate_bootstrap (&self->loop_state, ctx, prim);
+      _gum_quick_async_populate_bootstrap (&self->async_state, ctx, prim);
+      _gum_quick_esm_populate_bootstrap (&self->esm_state, ctx, prim);
+      op->ok = _gum_quick_esm_load_runtime (&self->esm_state, ctx, prim,
+          &op->error);
+      JS_FreeValue (ctx, prim);
+    }
+  }
   _gum_quick_scope_leave (&scope);
 
   if (op->ok)
@@ -1254,7 +1540,7 @@ gum_quick_vm_new_with_options (GMainContext * context,
   GumInitContextOp init_op = { .options = options };
   gboolean acquired = FALSE;
 
-  self = g_object_new (GUM_TYPE_QUICK_VM, NULL);
+  self = gum_quick_vm_alloc ();
   self->js_context = (context != NULL)
       ? g_main_context_ref (context)
       : g_main_context_ref_thread_default ();
@@ -1281,7 +1567,7 @@ gum_quick_vm_new_with_options (GMainContext * context,
     else
       g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
           "Failed to initialize GumQuickVm");
-    g_object_unref (self);
+    gum_quick_vm_unref (self);
     return NULL;
   }
 
@@ -1462,8 +1748,11 @@ gum_quick_vm_close (GumQuickVm * self)
   if (self == NULL)
     return;
 
+  g_return_if_fail (GUM_IS_QUICK_VM (self));
+
+  gum_quick_vm_ref (self);
   gum_quick_vm_close_internal (self);
-  g_object_unref (self);
+  gum_quick_vm_unref (self);
 }
 
 GMainContext *
@@ -1513,14 +1802,10 @@ gum_quick_vm_has_pending_activity (GumQuickVm * self)
 
     if (core->usage_count > 0 ||
         core->user_pin_count > 0 ||
-        core->active_keepalive_timers > 0 ||
-        core->keepalive_resources > 0 ||
-        !g_queue_is_empty (&core->closing_resources) ||
-        _gum_quick_dbus_has_pending_activity (&self->builtins->dbus) ||
-        _gum_quick_file_monitor_has_pending_activity (&self->builtins->file_monitor) ||
-        _gum_quick_os_has_pending_activity (&self->builtins->os) ||
-        (self->rt != NULL && JS_IsJobPending (self->rt)) ||
-        !g_queue_is_empty (&core->deferred_tick_callbacks))
+        core->keepalive_count > 0 ||
+        _gum_quick_resources_has_closing (&self->resource_registry) ||
+        g_atomic_int_get (&self->pending_posts) > 0 ||
+        (self->rt != NULL && JS_IsJobPending (self->rt)))
     {
       active = TRUE;
     }
@@ -1753,7 +2038,7 @@ gum_quick_vm_run (GumQuickVm * self,
   if (g_atomic_int_get (&self->closed) || self->js_context == NULL)
     return;
 
-  g_object_ref (self);
+  gum_quick_vm_ref (self);
   g_atomic_pointer_set (&self->owner_thread, g_thread_self ());
   ctx = g_main_context_ref (self->js_context);
 
@@ -1782,7 +2067,7 @@ gum_quick_vm_run (GumQuickVm * self,
   /* Clear quit_requested only when this run() consumed it (never lose a racing quit). */
   if (exited_by_quit && !g_atomic_int_get (&self->closed))
     g_atomic_int_compare_and_exchange (&self->quit_requested, TRUE, FALSE);
-  g_object_unref (self);
+  gum_quick_vm_unref (self);
 }
 
 void
@@ -2170,34 +2455,33 @@ gum_quick_vm_get_js_runtime (GumQuickVm * self)
   return self->rt;
 }
 
-gpointer
-gum_quick_vm_enter_scope (GumQuickVm * self)
+GumQuickScope *
+gum_quick_scope_enter (GumQuickVm * vm)
 {
   GumQuickScope * scope;
 
-  g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
-  if (!_gum_quick_vm_is_on_js_thread (self))
+  g_return_val_if_fail (GUM_IS_QUICK_VM (vm), NULL);
+  if (!_gum_quick_vm_is_on_js_thread (vm))
     return NULL;
 
-  g_rec_mutex_lock (&self->scope_mutex);
-  if (!_gum_quick_vm_is_live (self) || self->ctx == NULL || self->rt == NULL)
+  g_rec_mutex_lock (&vm->scope_mutex);
+  if (!_gum_quick_vm_is_live (vm) || vm->ctx == NULL || vm->rt == NULL)
   {
-    g_rec_mutex_unlock (&self->scope_mutex);
+    g_rec_mutex_unlock (&vm->scope_mutex);
     return NULL;
   }
   scope = g_new0 (GumQuickScope, 1);
-  _gum_quick_scope_enter (scope, &self->core);
-  g_rec_mutex_unlock (&self->scope_mutex);
+  _gum_quick_scope_enter (scope, &vm->core);
+  g_rec_mutex_unlock (&vm->scope_mutex);
   return scope;
 }
 
 void
-gum_quick_vm_leave_scope (GumQuickVm * self,
-                        gpointer scope_handle)
+gum_quick_scope_leave (GumQuickScope * scope)
 {
-  GumQuickScope * scope = (GumQuickScope *) scope_handle;
+  if (scope == NULL)
+    return;
 
-  g_return_if_fail (GUM_IS_QUICK_VM (self) && scope != NULL);
   _gum_quick_scope_leave (scope);
   g_free (scope);
 }
