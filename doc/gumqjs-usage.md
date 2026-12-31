@@ -40,7 +40,7 @@ meson install -C build --destdir=/path/to/staging
 
 安装产物包括：
 - 共享库：`libgumqjs.so.0`（soversion `0`）
-- 公开头文件：`<prefix>/include/gumqjs/{gumquick.h,gumquickvm.h,gumdefs.h,quickjs.h}`
+- 公开头文件：`<prefix>/include/gumqjs/{gumquick.h,gumquick-vm.h,gumquick-addon.h,gumdefs.h,quickjs.h}`
 - `pkg-config` 描述文件：`gumqjs.pc`（宿主公开依赖仅需 `glib-2.0`、`gobject-2.0`、`gio-2.0`，同时导出 `datadir`/`moddir`/`abi_version`/`multiarch`/`soabi`/`ext_suffix` 变量）
 - 命令行工具：`<prefix>/bin/gqjs`（默认也将 `<prefix>/share/gumqjs` 追加到原生 `.so` 模块搜索目录）
 - 独立可选纯 JS 模块：`<prefix>/share/gumqjs/{cli.js,dbus.js,systemd.js}`（支持裸导入 `import { Cli } from 'gumqjs/cli.js'`、`import { DBusProxy } from 'gumqjs/dbus.js'` 与 `import { sdNotify } from 'gumqjs/systemd.js'`，开发期可通过 `GQJS_JS_DIR` 覆盖搜索目录）
@@ -121,7 +121,7 @@ executable('my_host', 'host.c',
 )
 ```
 
-只需包含一个总头文件（自动包含 `gumquickvm.h`、`gumdefs.h` 与 `quickjs.h`）：
+只需包含一个总头文件（自动聚合 `gumquick-vm.h`、`gumquick-addon.h`、`gumdefs.h` 与 `quickjs.h`）：
 ```c
 #include <gumquick.h>
 ```
@@ -136,9 +136,13 @@ executable('my_host', 'host.c',
 | :--- | :--- | :--- |
 | `gum_quick_vm_new(NULL, &err)` | 当前线程上下文（`g_main_context_ref_thread_default()`） | CLI、GTK / Qt 主线程（自动命中 `g_main_context_default()`）、**Qt `QThread`**（自动命中 `QEventDispatcherGlib` 推入的线程上下文，无需获取 Qt 内部指针） |
 | `gum_quick_vm_new(ctx, &err)` | 调用方创建传入的 `GMainContext *`（如 `g_main_context_new()` 或 `g_main_loop_get_context(loop)`） | 守护进程自定义 `GMainLoop`、单线程多 VM 共享循环、或多线程工作池（每工作线程独立 `GMainContext` 互不干扰） |
-| `gum_quick_vm_new_with_options(ctx, &opts, &err)` | 同上，并应用 `GumQuickVmOptions` 配额与安全选项 | `memory_limit_bytes`（`0` = 不限，含已记账外部堆 `ArrayBuffer`）、`max_stack_size_bytes`（`0` = QuickJS 默认 256 KiB）、`gc_threshold_bytes`（`0` = QuickJS 默认）、`disallow_code_generation`（`TRUE` 时启用 `JS_SetDynamicCodeHooks` 禁止 `eval()`/`Function()` 字符串编译并抛 `EvalError`） |
+| `gum_quick_vm_new_with_options(ctx, &opts, &err)` | 同上，并应用 `GumQuickVmOptions` 配额、分配器与安全选项 | `memory_limit_bytes`（`0` = 不限，统一覆盖 JS 堆 + 已记账外部 `ArrayBuffer`）、`max_stack_size_bytes`（`0` = QuickJS 默认 256 KiB）、`gc_threshold_bytes`（`0` = QuickJS 默认）、`disallow_code_generation`（`TRUE` 时启用 `JS_SetDynamicCodeHooks` 禁止 `eval()`/`Function()` 字符串编译并抛 `EvalError`）、`allocator` / `allocator_opaque`（可选底层 `JSMallocFunctions`，经 `JS_NewRuntime3` 挂载并自动纳入 `O(1)` 内存统计） |
 
-**循环驱动、线程所有权与控制接口**：
+**循环驱动、事件源托管、内存监控、线程所有权与控制接口**：
+- `gum_quick_vm_ref(vm)` / `gum_quick_vm_unref(vm)`：**纯不透明 C 句柄引用计数**（不再继承 `GObject`，`unref` 接受 `NULL`，`g_autoptr(GumQuickVm)` 自动调用 `gum_quick_vm_unref`；当最后一份引用归零且未显式关闭时自动执行 `gum_quick_vm_close(vm)` 并通过零窗口 `GumQuickVmAnchor` 锁耦合排空在途异步任务后再释放内存）。
+- `gum_quick_vm_post(vm, func, user_data, destroy)`：**线程安全**向 VM 绑定的 `GMainContext` 投递一次性回调 `void (*func)(GumQuickVm *vm, JSContext *ctx, gpointer ud)`，在 VM 所属线程进入 `GumQuickScope` 后执行（若 VM 正在关闭或已卸载则安全返回 `FALSE` 并立即调 `destroy`）。
+- `gum_quick_source_attach(vm, gsource, cancellable, callback, user_data, destroy)` / `gum_quick_source_{ref,unref,get_vm,set_keep_alive,destroy}`（支持 `g_autoptr(GumQuickSource)`，均 NULL-safe）：托管任意 GLib/GIO `GSource`（`g_timeout_source_new` / `g_unix_fd_source_new` / `g_socket_create_source` 等），消费传入的 `GSource *` 引用，触发时自动在 VM 线程进入 `GumQuickScope` 调用 `gboolean (*callback)(GumQuickSource *source, JSContext *ctx, gpointer ud)`，默认保活事件循环（可 `set_keep_alive(src, FALSE)`），支持可选 `GCancellable` 与 VM flush 自动销毁。
+- `gum_quick_vm_get_memory_usage(vm, &usage)`：`O(1)` 非遍历获取当前 VM 内存快照（`js_malloc_bytes`/`js_malloc_count`/`js_peak_bytes`/`external_bytes`/`external_count`/`total_bytes`/`peak_total_bytes`/`memory_limit_bytes`）；配合 `gum_quick_array_buffer_new_external(ctx, data, len, destroy, ud, flags)`（`GUM_QUICK_AB_FLAG_{ACCOUNTED,READONLY,PINNED}`，入参即无条件接管所有权，配额超限/OOM 时自动调 `destroy`）实现零拷贝受控外部缓冲。
 - `gum_quick_vm_gc(vm)`：在 VM 所属线程触发一次完整 QuickJS 垃圾回收（不隐式调用 `malloc_trim(0)`）。
 - `gum_quick_vm_is_executing(vm, &enter_mono_us, &exec_seq)` / `gum_quick_vm_interrupt_if_seq(vm, expected_seq)`：线程安全获取当前是否处于活跃 JS 执行切片、切片进入时间（微秒单调时钟）与单调递增切片序号，配合 `interrupt_if_seq` 实现两阶段看门狗软打断且不误伤下一切片。
 - `gum_quick_vm_set_exit_handler(vm, cb, ud, destroy)`：注册 `Process.exit()` 事件回调（最外层 JS Scope 退栈解锁后在 VM 线程同步触发，勿在回调内同步调用 `gum_quick_vm_close()`）。
@@ -149,12 +153,12 @@ executable('my_host', 'host.c',
 - `gum_quick_vm_pump(vm, may_block)`：推进一次事件循环迭代（适合自定义外层循环或帧循环）。
 - `gum_quick_vm_is_owner_thread(vm)` / `gum_quick_vm_bind_current_thread(vm)`：查询或转移 VM 的所属线程（例如主线程初始化并加载脚本，再交给宿主工作线程调用 `bind_current_thread` + `run`）。
 - `gum_quick_vm_interrupt(vm)` / `gum_quick_vm_terminate(vm)`：从任意线程安全打断死循环或强停脚本。
-- `gum_quick_vm_set_log_handler(...)` / `gum_quick_vm_set_error_handler(...)`：类型化日志与错误回调（含 `message`/`stack`/`file_name`/`line_number`/`column_number`）。
+- `gum_quick_vm_set_log_handler(...)` / `gum_quick_vm_set_error_handler(...)`：类型化日志与错误回调（首位参数均带触发事件的 `GumQuickVm *vm`，错误含 `message`/`stack`/`file_name`/`line_number`/`column_number`）。
 - **脚本参数与宿主安全退出码**（`libgumqjs` 内部**永不调用 libc `exit()`**）：
   - `gum_quick_vm_set_args(vm, argc, argv)` / `gum_quick_vm_set_script_path(vm, path)`：为该 VM 注入 `Process.getArgs()` 与 `Process.getScriptPath()`（`gum_quick_vm_dofile()` 会自动设置规范化后的绝对路径）。
   - `gum_quick_vm_get_exit_code(vm, &has_exited)`：读取脚本通过 `Process.exit(code)` 或 `Process.setExitCode(code)` 设置的退出码；当 JS 调用 `Process.exit(code)` 时仅干净停止该 VM（自动触发 `gum_quick_vm_quit(vm)` 且不污染错误回调），绝不会杀死宿主进程。
 - `gum_quick_vm_has_signal_handler(vm, signum, &dispatch_count)`：线程安全查询 JS 当前是否通过 `Os.Unix.onSignal()` 监听指定 Unix 信号（及累计派发次数）；配合 `gum_quick_vm_set_external_signal()` / `gum_quick_vm_deliver_signal()` 可由宿主单源信号线程无竞态地向 VM 投递信号并在无活跃 JS 监听器时触发默认处理（`gqjs` CLI 即采用该机制）。
-- `gum_quick_vm_close(vm)`：触发四阶段卸载（取消并排空 `DRAIN_ON_FLUSH` 异步任务与 `closing_resources`、回收 `JSRuntime`、触发 `GDestroyNotify`）并**消费调用方持有的那份 `GObject` 引用**（内部执行 `g_object_unref(vm)`，调用后不得再释放或访问 `vm`）。
+- `gum_quick_vm_close(vm)`：幂等触发四阶段卸载（取消并排空 `DRAIN_ON_FLUSH` 异步任务与 `closing_resources`、回收 `JSRuntime`、触发 `GDestroyNotify`）；**采用 `transfer none` 语义，不消费调用方的 `GumQuickVm` 引用**（可与 `g_autoptr(GumQuickVm)` 自然搭配，或显式跟一句 `gum_quick_vm_unref(vm)`；若未显式调用，最后一份 `gum_quick_vm_unref(vm)` 也会自动补调并完成排空）。
 
 ---
 
@@ -186,9 +190,9 @@ static JSValue hal_on_change (GumQuickCall * call, gpointer ud) {
 }
 
 static const GumQuickFuncDef k_hal[] = {
-  { "setBrightness", hal_set_brightness, 1 },
-  { "onChange",      hal_on_change,      1 },
-  { NULL, NULL, 0 }
+  GUM_QUICK_FUNC ("setBrightness", hal_set_brightness, 1),
+  GUM_QUICK_FUNC ("onChange",      hal_on_change,      1),
+  GUM_QUICK_FUNC_END,
 };
 
 gum_quick_vm_register_module (vm, "HmiPanel", k_hal, &app, NULL);
@@ -204,15 +208,18 @@ gum_quick_vm_register_module (vm, "HmiPanel", k_hal, &app, NULL);
 | `z` / `Z` | `gssize *` / `gsize *` | 有限整数 `number` / `BigInt`（`Z` 要求非负） | 长度/偏移 |
 | `n` / `t` | `gdouble *` / `gboolean *` | `n`：`number`/`BigInt`；`t`：**严格 `boolean`** | 浮点 / 布尔 |
 | `s` / `s?` | `const char **` | 严格 `string`（拒绝嵌入 `\0`；`?` 允许 `null`） | 自动释放 |
+| `y` / `y?` | `GumQuickBytesView *` | 零拷贝只读视图（`ArrayBuffer`/`TypedArray`/`DataView`）；`new ArrayBuffer(0)` 归一为 `data=""` + `size=0`，`y?` 传 `null`/`undefined` 得 `data=NULL` | 全部参数求值后再提取指针，防重入 `ab.transfer()` UAF；仅限当前同步 C 帧借用 |
 | `B` / `B~` / `B?` | `GBytes **` | `ArrayBuffer`/`TypedArray`/`DataView`/`number[]`（`~` 额外接受 UTF-8 `string`；`?` 允许 `null`） | 自动释放 |
 | `G` / `G?` | `GVariant **` | 任意可转 `GVariant` 的 JS 值（`?` 允许 `null`/`undefined` 得 `NULL`） | 自动释放 |
 | `O` / `A` / `V` / `v` | `JSValue *` | `O` 非空对象、`A` 数组、`V` 对象或字符串（加 `?` 均允许 `null`）；**`v` 任意值（含 `null`/`undefined`，可选 `options` 推荐用 `v`）** | 借用引用，勿释放 |
 | `F` / `F?` / `F{a,b?}` | `JSValue *` | `Function`（`F{a,b?}` 从配置对象提取命名回调函数） | 跨调用保存请用 `dup_callback` |
 | `\|` | *(分隔符)* | 之后参数全部可选；显式传 `undefined` 时保留调用方初始化的默认值 | — |
 
+- `gum_quick_call_parse_options(call, options_val, &plain_opts)`：校验 `undefined`/`null`/`AbortSignal`/纯选项对象，将取消态暂存在 `call` 栈帧中（早退报错自动清理；随后调用任意 Promise/GIO/Thread API 自动消费一次不重调 getter），并输出可供公开 `gum_quick_opt_{bool,int,uint,string,func}(ctx, obj, name, &out)`（内置非对象参数守卫）读取的 `plain_opts`。
+- `gum_quick_js_to_strv()` / `gum_quick_strv_to_js()`：`GStrv <-> JS string[]` 双向转换辅助。
 - `gum_quick_call_dup_callback(call, fn)`：包装生命周期安全的 `GumQuickCallback *`。
-- `gum_quick_call_throw(call, fmt, ...)` / `gum_quick_call_throw_error(call, &gerror)`：抛出 JS `Error`（后者接管并清空 `*gerror`，自动附加结构化 `err.code` / `err.domain` / `err.dbusName`）。
-- `gum_quick_call_reject_exception(call)`：将当前 `call->ctx` 上的待处理异常转换为 rejected `Promise`（同时保留 `Process.exit()` 等不可捕获异常），供异步 C 函数统一满足 JS 异步契约。
+- `gum_quick_throw(ctx, fmt, ...)` / `gum_quick_throw_type(ctx, fmt, ...)` / `gum_quick_throw_range(ctx, fmt, ...)` / `gum_quick_throw_error(ctx, &gerror)`（及 `GumQuickCall` 便捷别名 `gum_quick_call_throw*`）：抛出不限长度 UTF-8 语义化 JS `Error`（`throw_error` 接管并清空 `*gerror`，自动附加结构化 `err.code` / `err.domain` / `err.dbusName`）。
+- `GUM_QUICK_ASYNC_FUNC(name, fn, len)`（置 `GUM_QUICK_FUNC_FLAG_ASYNC`）：跳板层自动将函数内抛出的 `JS_EXCEPTION`（不可捕获退出异常除外）转为 rejected `Promise`，异步方法内可直接 `return JS_EXCEPTION` 而无需到处手写 `gum_quick_call_reject_exception(call)`。
 - **结构化 `GError` -> JS `Error` 自动映射**（`gum_quick_call_throw_error`、`gum_quick_promise_reject`、`gum_quick_resource_finish_close`、`gum_quick_call_run_in_thread` 的 `*error` 均走同一规则）：
   - `err.message`：来自 `GError.message`；`err.domain`：来自 `g_quark_to_string(error->domain)`（如 `"g-io-error-quark"`）；
   - `err.code`：常见 `G_IO_ERROR_*` 自动映射为标准 POSIX/Node 风格错误码（如 `NOT_FOUND` -> `'ENOENT'`、`PERMISSION_DENIED` -> `'EACCES'`、`EXISTS` -> `'EEXIST'`、`INVALID_ARGUMENT` / `INVALID_DATA` -> `'EINVAL'`、`CANCELLED` -> `'ECANCELED'`、`TIMED_OUT` -> `'ETIMEDOUT'`、`WOULD_BLOCK` -> `'EAGAIN'`、`BUSY` -> `'EBUSY'`、`CLOSED` -> `'EBADF'`、`CONNECTION_REFUSED` -> `'ECONNREFUSED'`）；
@@ -225,10 +232,12 @@ gum_quick_vm_register_module (vm, "HmiPanel", k_hal, &app, NULL);
 
 当你的原生 C 类需要 **父子严格析构顺序**（如父连接/数据库必须等子流/子语句先释放）、**关闭前排空在途异步操作**（如 `await dev.close()` 等待读写/线程任务结束后再关句柄）、**事件循环保活** 或 **串行队列** 时，直接托管给公开的 `GumQuickResource`（与内置 `IOStream`/`Socket`/`Subprocess`/`SqliteDatabase` 共享同一套实现），无需手写 `closed` 标志、`finalizer`、引用计数或 `addon_flush`。
 
-#### 3.4.1 核心设计（三轴正交）
-1. **C 原子 `ref_count`（与 JS wrapper 生命周期解耦）**：JS 对象仅持一份指向 `GumQuickResource` 的引用，并通过统一 `JSClassDef.finalizer = gum_quick_resource_finalizer` 回收；子资源在构造期直接持父资源 1 份 C 引用（无 JS 引用环、无需 `.gc_mark`），在任意 GC 顺序或 `JS_FreeRuntime` 阶段都严格保证**子先于父释放**。
-2. **业务状态机 `GumQuickResourceState`（`OPEN -> CLOSING -> CLOSED`）**：`OPEN` 时接受新操作；进入 `CLOSING` 后立即拒收新操作、取消串行队列中未开始任务、触发单次 `on_cancel` 与 `GCancellable` 并向子树级联；仅在 `pending == 0` 时真正关闭底层句柄。
-3. **排空计数 `pending`**：仅统计绑定到本资源的活跃 `GumQuickPromise` 以及处于关闭中的子资源票据，驱动 `CLOSING -> CLOSED` 在 $O(1)$ 内完成。
+#### 3.4.1 核心设计（三轴正交）与轻量纯 C 类
+1. **轻量纯 C 句柄类（无需父子/异步排空时）**：直接在 `GumQuickClassDef` 设置 `.opaque_destroy = my_free`（自动装配共享 $O(1)$ 析构器，无需手写 `JSClassDef.finalizer`），配合 `gum_quick_call_new_object` / `gum_quick_object_wrap`（OOM 时自动调 `opaque_destroy` 防泄漏）与 `gum_quick_call_unwrap_object` / `gum_quick_object_unwrap` 即可完成封装。
+2. **重型托管类（`GumQuickResource` 三轴正交）**：
+   - **C 原子 `ref_count`（与 JS wrapper 生命周期解耦）**：JS 对象仅持一份指向 `GumQuickResource` 的引用，声明式 `GumQuickClassDef.resource_ops != NULL` 时框架自动装配内部资源析构器；子资源在构造期直接持父资源 1 份 C 引用（无 JS 引用环、无需 `.gc_mark`），在任意 GC 顺序或 `JS_FreeRuntime` 阶段都严格保证**子先于父释放**。
+   - **业务状态机 `GumQuickResourceState`（`OPEN -> CLOSING -> CLOSED`）**：`OPEN` 时接受新操作；进入 `CLOSING` 后立即拒收新操作、取消串行队列中未开始任务、触发单次 `on_cancel` 与 `GCancellable` 并向子树级联；仅在 `pending == 0` 时真正关闭底层句柄。
+   - **排空计数 `pending`**：仅统计绑定到本资源的活跃 `GumQuickPromise` 以及处于关闭中的子资源票据，驱动 `CLOSING -> CLOSED` 在 $O(1)$ 内完成。
 
 #### 3.4.2 `GumQuickResourceOps` 与标志位
 
@@ -247,26 +256,25 @@ typedef struct _GumQuickResourceOps {
 | `GUM_QUICK_RESOURCE_FLAG_NONE` | 默认：父子各自执行自身关闭回调，且子关闭完成后才关父 | `SqliteDatabase -> SqliteStatement`、独立异步父子句柄 |
 | `GUM_QUICK_RESOURCE_FLAG_PARENT_CLOSES_CHILDREN` | 父关闭句柄内部会连带关闭子句柄：父先排空全部子操作，不单独调子 `close_*`，父关完直接标子为 `CLOSED` | `GIOStream -> GInputStream / GOutputStream` |
 | `GUM_QUICK_RESOURCE_FLAG_KEEP_ALIVE` | 资源处于 `OPEN` 态期间自动保活 VM 事件循环（`close` 或 VM `flush` 时自动释放） | 长期监听型原生对象 / 设备订阅句柄 |
-| `GUM_QUICK_RESOURCE_FLAG_SERIALIZED` | 挂载到本资源的 `gum_quick_call_run_in_thread()` 任务自动按 FIFO 串行派发（零额外互斥锁） | 非线程安全的外设/串口/SPI/加密芯片/数据库句柄 |
+| `GUM_QUICK_RESOURCE_FLAG_SERIALIZED` | 挂载到本资源的 `gum_quick_call_submit_async()`、`gum_quick_call_submit_gio()` 与 `gum_quick_call_run_in_thread()` 任务自动按 FIFO 串行派发（零额外互斥锁，支持队中即时取消） | 非线程安全的外设/流/串口/SPI/加密芯片/数据库句柄 |
 
 #### 3.4.3 完整 API 签名与所有权契约
 
 | 函数签名 | 线程安全 | 所有权与关键契约 |
 | :--- | :---: | :--- |
-| `GumQuickResource * gum_quick_resource_new (GumQuickVm *vm, JSValue wrapper, gpointer handle, const GumQuickResourceOps *ops, GumQuickResource *parent, guint32 flags)` | 仅 JS 线程 | **返回值是借用指针（`transfer none`）**：初始 `ref_count = 1` 已托管给 `wrapper` 的 opaque 槽位，**切勿直接 `unref`**（需另存时先 `ref`）；配套类必须设 `.finalizer = gum_quick_resource_finalizer` |
-| `void gum_quick_resource_finalizer (JSRuntime *rt, JSValue val)` | QuickJS GC | 直接填入 `JSClassDef.finalizer`，不要手写释放 `handle` 的 finalizer |
-| `GumQuickResource * gum_quick_resource_ref (GumQuickResource *self)` / `void gum_quick_resource_unref (GumQuickResource *self)` | **任意线程** | C 原子引用计数；非 JS 线程释放最后引用且 VM 仍活时自动投递回 JS 线程销毁 |
+| `JSValue gum_quick_call_new_resource (GumQuickCall *call, const GumQuickClassDef *cls, gpointer handle, GumQuickResource *parent, GumQuickResource **out_res)` / `JSValue gum_quick_resource_wrap (GumQuickVm *vm, const GumQuickClassDef *cls, gpointer handle, GumQuickResource *parent, GumQuickResource **out_res)` | 仅 JS 线程 | **统一入口（配合声明式 `GumQuickClassDef`）**：前者在构造器内分配支持 ES6 子类继承的实例，后者在工厂/GIO 回调中包装实例；**入参即无条件接管 `handle` 所有权**（OOM 时自动调 `cls->resource_ops->destroy(handle)` 防泄漏） |
+| `GumQuickResource * gum_quick_resource_ref (GumQuickResource *self)` / `void gum_quick_resource_unref (GumQuickResource *self)` | **任意线程** | C 原子引用计数（`unref` NULL-safe，支持 `g_autoptr(GumQuickResource)`）；非 JS 线程释放最后引用且 VM 仍活时自动投递回 JS 线程销毁 |
 | `gpointer gum_quick_resource_get_handle (const GumQuickResource *self)` | 任意线程 | 返回绑定句柄（在 `ref_count > 0` 期间有效） |
 | `gboolean gum_quick_resource_is_open (const GumQuickResource *self)` | 仅 JS 线程 | 仅在 `state == OPEN` 且 VM 未 `flushing` 时返回 `TRUE` |
 | `GCancellable * gum_quick_resource_get_cancellable (GumQuickResource *self)` | 仅 JS 线程 | 返回**借用** `GCancellable *`（懒创建；跨线程使用请自行 `g_object_ref`）；`close()` 或 VM flush 时自动 cancel |
-| `gboolean gum_quick_call_unwrap_resource (GumQuickCall *call, JSClassID class_id, gboolean require_open, GumQuickResource **out_res, gpointer *out_handle)` | 仅 JS 线程 | 解包 `call->this_val`；`require_open = TRUE` 且资源已关闭或 VM 正在 flush 时自动抛 `"resource is closed"`。**注意：托管类严禁改用 `gum_quick_vm_unwrap()`**（opaque 存的是 `GumQuickResource *` 而非裸 `handle`） |
+| `gboolean gum_quick_call_unwrap_resource (GumQuickCall *call, const GumQuickClassDef *cls, gboolean require_open, GumQuickResource **out_res, gpointer *out_handle)` / `gboolean gum_quick_resource_unwrap (GumQuickVm *vm, JSValueConst val, const GumQuickClassDef *cls, gboolean require_open, GumQuickResource **out_res, gpointer *out_handle)` | 仅 JS 线程 | 按声明式 `const GumQuickClassDef *` 解包 `call->this_val` 或任意 `JSValueConst val`；`require_open = TRUE` 且资源已关闭或 VM 正在 flush 时自动抛 `"resource is closed"` |
 | `gboolean gum_quick_resource_close_sync (GumQuickResource *self, GError **error)` | 仅 JS 线程 | 纯同步子树立即自底向上关闭（幂等）；若子树存在未决异步任务、`serial_queue` 未空或任一需独立关闭节点定义了 `close_async`，**不修改状态**并置 `G_IO_ERROR_PENDING` 返回 `FALSE` |
 | `JSValue gum_quick_call_close_resource_async (GumQuickCall *call, GumQuickResource *self, JSValue closed_value)` | 仅 JS 线程 | 返回 `Promise` 并**消费 `closed_value` 所有权**（切勿再 `JS_FreeValue`）；空闲纯同步树走零分配快路径；并发重复 `close()` 自动合并 waiter；已 `CLOSED` 时直接 resolve `closed_value` |
 | `void gum_quick_resource_finish_close (GumQuickResource *self, const GError *error)` | **任意线程** | 结束 `ops->close_async`（内部拷贝 `error`，调用方仍须 `g_clear_error`）；内置原子 CAS 幂等保护，重复调用无害 |
 
 #### 3.4.4 常见边界规则与范例
 
-- **在已关闭父资源下创建子资源**：`gum_quick_resource_new(..., parent, ...)` 会立即生成 `CLOSED` 态子资源（保证 `conn.close(); conn.output.write(...)` 返回受控拒绝而非崩溃）；如果你的工厂方法（如 `db.prepare()`）希望在父关闭时当场抛错，先用 `gum_quick_call_unwrap_resource(..., require_open = TRUE, ...)` 校验父对象即可。
+- **在已关闭父资源下创建子资源**：`gum_quick_resource_wrap(..., parent, ...)` 会立即生成 `CLOSED` 态子资源（保证 `conn.close(); conn.output.write(...)` 返回受控拒绝而非崩溃）；如果你的工厂方法（如 `db.prepare()`）希望在父关闭时当场抛错，先用 `gum_quick_call_unwrap_resource(..., require_open = TRUE, ...)` 校验父对象即可。
 - **未显式 `close()` 的兜底**：纯同步资源若直到 GC（含 `gum_quick_vm_close()` 卸载期）仍未显式 `close()`，`GumQuickResource` 会自动按**先子后父**顺序补调 `ops->close_sync` 再调 `ops->destroy`。
 
 **范例 A：同步父子树 / 串行资源**（如设备与通道、数据库与语句）：
@@ -288,22 +296,18 @@ static const GumQuickResourceOps k_dev_ops = {
   .close_sync = dev_close_sync,
   .destroy = dev_destroy,
 };
-static const JSClassDef k_dev_class = {
-  .class_name = "MyDevice",
-  .finalizer = gum_quick_resource_finalizer,
+static const GumQuickClassDef k_dev_class = {
+  .name = "MyDevice",
+  .ctor = dev_ctor,
+  .ctor_length = 1,
+  .flags = GUM_QUICK_CLASS_FLAG_AUTO_ASYNC_CLOSE, /* 自动安装 close() + [Symbol.asyncDispose]() */
+  .resource_ops = &k_dev_ops,
+  .resource_flags = GUM_QUICK_RESOURCE_FLAG_SERIALIZED,
+  .methods = k_dev_methods,
 };
 
-/* 构造父资源（返回值借用，勿 unref）；创建子资源时把 parent_res 传入第 5 参即可 */
-gum_quick_resource_new (call->vm, obj, dev, &k_dev_ops, NULL,
-    GUM_QUICK_RESOURCE_FLAG_SERIALIZED);
-
-/* JS close() 方法：同步或异步排空均可统一走 close_resource_async */
-static JSValue dev_close (GumQuickCall * call, gpointer ud) {
-  GumQuickResource * res = NULL;
-  if (!gum_quick_call_unwrap_resource (call, cls_id, FALSE, &res, NULL))
-    return gum_quick_call_reject_exception (call);
-  return gum_quick_call_close_resource_async (call, res, JS_UNDEFINED);
-}
+/* 在 ctor 内一句完成 ES6 子类感知分配 + 资源绑定（OOM 自动调 destroy） */
+return gum_quick_call_new_resource (call, &k_dev_class, dev, NULL, NULL);
 ```
 
 **范例 B：异步关闭 `close_async` + `gum_quick_resource_finish_close()`**（含失败上报）：
@@ -342,22 +346,24 @@ static const GumQuickResourceOps k_stream_ops = {
 
 | 异步形态 | 推荐入口 | 执行线程 | 自动保活 & Flush 行为 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. 回调 / 外部线程驱动** | `gum_quick_call_new_promise[_cancellable\|_full]` | 由调用方决定（**任意线程**直接调 `resolve`/`reject`，无需套 `GTask`） | 未绑定资源时默认 flush 立即脱钩（可传 `DRAIN_ON_FLUSH`）；**绑定 `resource` 时强制 `DRAIN_ON_FLUSH`** | GIO `*_async`、第三方自带回调线程的异步 SDK、Qt 信号槽、已有自建 `pthread`/`GThread` |
-| **2. `GSource` 事件源托管** | `gum_quick_call_new_promise_full` + `gum_quick_promise_attach_source` | VM 的 `js_context` 线程（零额外线程） | 自动挂接高优先级 `GCancellableSource`，取消/超时/flush 自动 `g_source_destroy` 并 reject | 定时器、`GPollableInputStream`、`g_unix_fd_source_new` 等非阻塞 GLib 事件源 |
-| **3. 阻塞 C 线程池（`GTask`）** | `gum_quick_call_run_in_thread` | `work_fn` 在 GLib `GTask` 线程池；`finish_fn` & `task_data_destroy` 严格在 `js_context` 线程 | **始终强制 `DRAIN_ON_FLUSH`**；配合 `FLAG_SERIALIZED` 自动按 FIFO 串行排队，队中取消不进入工作线程 | 纯同步阻塞 C 库（ioctl、I2C/SPI、压缩/编解码、重计算、无异步接口的阻塞库） |
+| **1. 回调 / 外部线程驱动** | `gum_quick_call_new_promise(call, &opts, &p)` / `submit_async` | 由调用方决定（**任意线程**直接调 `resolve`/`reject`，无需套 `GTask`） | 未绑定资源时默认 flush 立即脱钩（可传 `DRAIN_ON_FLUSH`）；**绑定 `resource` 时强制 `DRAIN_ON_FLUSH`**；`submit_async` 接入泛化 `FLAG_SERIALIZED` FIFO 队列 | 第三方自带回调线程的异步 SDK、Qt 信号槽、自建 `pthread`/`GThread` |
+| **2. 一等 GIO 异步桥** | `gum_quick_call_new_gio_promise` / `gum_quick_call_submit_gio` + `gum_quick_promise_gio_callback` | GIO 异步派发回 VM `js_context` 线程 | **始终强制 `DRAIN_ON_FLUSH`**；`submit_gio` 自动走资源 `FLAG_SERIALIZED` 串行队列；内置 `finish_fn` / 可选 `abort_fn` 与 `throw_error_with_prop` | 所有 `g_*_async` / `g_*_finish` GIO 接口（文件、流、Socket、D-Bus、子进程） |
+| **3. `GSource` 事件源托管** | `gum_quick_call_new_promise` + `gum_quick_promise_watch_source` | VM 的 `js_context` 线程（零额外线程） | 通过 `GClosure` 统一支持全部标准 GLib/GIO `GSource`，双 `transfer full` 消费 `p` 与 `src`，取消/超时/flush 自动 `g_source_destroy` 并 reject | 定时器、`GSocketSource`、`GPollableInputStream`、`g_unix_fd_source_new` |
+| **4. 阻塞 C 线程池（`GTask`）** | `gum_quick_call_run_in_thread` | `work_fn` 在 GLib `GTask` 线程池；`finish_fn` & `task_data_destroy` 严格在 `js_context` 线程 | 构建于 Layer 0 `submit_async` 之上，**始终强制 `DRAIN_ON_FLUSH`**；配合 `FLAG_SERIALIZED` 自动按 FIFO 串行排队，队中取消不进入工作线程 | 纯同步阻塞 C 库（ioctl、I2C/SPI、压缩/编解码、重计算） |
 
 #### 3.5.1 完整 API 签名与所有权契约
 
 | 函数签名 | 线程安全 | 所有权与关键契约 |
 | :--- | :---: | :--- |
-| `JSValue gum_quick_call_new_promise (GumQuickCall *call, GumQuickPromise **out_promise)` | 仅 JS 线程 | 最简无选项版；失败时置 `*out_promise = NULL` 并返回 `JS_EXCEPTION`；成功时 `*out_promise` 为 `(transfer full)`（须 `unref`） |
-| `JSValue gum_quick_call_new_cancellable_promise (GumQuickCall *call, JSValueConst options, GumQuickPromise **out_promise, GCancellable **out_cancellable)` | 仅 JS 线程 | 解析 `{ signal, timeout }`；成功时 `*out_promise` 与可选 `*out_cancellable` 均为 `(transfer full)`；失败（参数错/预中止/卸载）置空并返回**已 rejected 的 `Promise`** |
-| `JSValue gum_quick_call_new_promise_full (GumQuickCall *call, GumQuickResource *resource, JSValueConst options, guint32 flags, GumQuickPromise **out_promise)` | 仅 JS 线程 | 完整统一构造器；支持绑定 `resource`（自动继承取消信号、递增 `pending` 并强制 `DRAIN_ON_FLUSH`）+ 解析 `options` + `flags`；**失败判据必须是 `if (p == NULL) return js_promise;`** |
-| `JSValue gum_quick_call_run_in_thread (GumQuickCall *call, GumQuickResource *resource, JSValueConst options, gpointer task_data, GDestroyNotify task_data_destroy, GumQuickAsyncWorkFunc work_fn, GumQuickAsyncFinishFunc finish_fn)` | 仅 JS 线程 | 7 参 GLib `GTask` 短接口；立即接管 `task_data` 所有权（即使创建期失败也会立即调 `task_data_destroy` 不泄漏）；`finish_fn` 可为 `NULL`（成功时 resolve `undefined`） |
-| `GumQuickPromise * gum_quick_promise_ref (GumQuickPromise *self)` / `void gum_quick_promise_unref (GumQuickPromise *self)` | **任意线程** | 增减 `user_refs`；未 settle 前归零会自动走 Abandoned 安全 reject |
-| `GCancellable * gum_quick_promise_get_cancellable (GumQuickPromise *self)` / `GumQuickResource * gum_quick_promise_get_resource (const GumQuickPromise *self)` | 仅 JS 线程* | 返回**借用指针**（*跨线程使用前在 JS 线程先 `g_object_ref` / `gum_quick_resource_ref`） |
+| `JSValue gum_quick_call_new_promise (GumQuickCall *call, const GumQuickPromiseOptions *options, GumQuickPromise **out_promise)` | 仅 JS 线程 | **三合一统一构造器**（`options == NULL` 为默认裸 Promise；`options->js_options` 为 `const JSValueConst *` 指针避免 C99 零初始化陷阱，支持自动消费 `parse_options()` 暂存态与 `default_timeout_ms` 兜底）；**失败判据统一写 `if (p == NULL) return js_promise;`** |
+| `JSValue gum_quick_call_submit_async (GumQuickCall *call, const GumQuickPromiseOptions *options, gpointer op_data, GDestroyNotify op_data_destroy, GumQuickAsyncStartFunc start_fn)` | 仅 JS 线程 | Layer 0 泛化异步提交：绑定 `FLAG_SERIALIZED` 资源时自动 FIFO 排队 + 队中即时取消，空闲时零队列节点直调 `start_fn(promise, handle, op_data)`（接管 `promise` 1 份 `user_ref`） |
+| `JSValue gum_quick_call_new_gio_promise (...)` / `JSValue gum_quick_call_submit_gio (...)` + `void gum_quick_promise_gio_callback (...)` | 仅 JS 线程发起 | Layer 1 一等 GIO 桥（强制 `DRAIN_ON_FLUSH`）：`new_gio_promise` 用于 90% 无排队直发 `g_*_async(..., gum_quick_promise_gio_callback, p)`；`submit_gio` 自动接入资源串行队列；`finish_fn` 仅在 VM 存活时进入 `GumQuickScope` 执行，可选 `abort_fn` 供 VM 卸载时安全关闭句柄 |
+| `JSValue gum_quick_promise_throw_error_with_prop (GumQuickPromise *p, JSContext *ctx, GError **error, const gchar *prop_name, JSValue prop_val)` | 仅 JS 线程 | 在 `finish_fn` 中抛出带半程负载（如 `partialData`/`partialSize`）的结构化错误（始终消费 `prop_val`）；命中超时或 `AbortSignal` 时构造全新 `TimeoutError`/`AbortError` + `{ cause: signal.reason }` 挂载 `prop_name`，绝不篡改共享 `signal.reason` |
+| `JSValue gum_quick_call_run_in_thread (GumQuickCall *call, const GumQuickPromiseOptions *options, gpointer task_data, GDestroyNotify task_data_destroy, GumQuickAsyncWorkFunc work_fn, GumQuickAsyncFinishFunc finish_fn)` | 仅 JS 线程 | 6 参 GLib `GTask` 统一接口（接收 `GumQuickPromiseOptions` 与 `new_promise`/`submit_async` 完全一致，构建于 `submit_async` 之上，强制 `DRAIN_ON_FLUSH`）；立即接管 `task_data` 所有权（即使创建期失败也会立即调 `task_data_destroy` 不泄漏）；`finish_fn` 可为 `NULL`（成功时 resolve `undefined`） |
+| `GumQuickPromise * gum_quick_promise_ref (GumQuickPromise *self)` / `void gum_quick_promise_unref (GumQuickPromise *self)` | **任意线程** | 增减 `user_refs`（`unref` NULL-safe，支持 `g_autoptr(GumQuickPromise)`）；未 settle 前归零会自动走 Abandoned 安全 reject |
+| `GumQuickVm * gum_quick_promise_get_vm (const GumQuickPromise *self)` / `GCancellable * gum_quick_promise_get_cancellable (GumQuickPromise *self)` / `GumQuickResource * gum_quick_promise_get_resource (const GumQuickPromise *self)` | 仅 JS 线程* | 返回**借用指针**（*跨线程使用前在 JS 线程先 `gum_quick_vm_ref` / `g_object_ref` / `gum_quick_resource_ref`） |
 | `void gum_quick_promise_set_user_data (GumQuickPromise *self, gpointer user_data, GDestroyNotify destroy)` / `gpointer gum_quick_promise_get_user_data (const GumQuickPromise *self)` | JS 线程设置 | 挂接单份任务上下文；settle 时在微任务运行前自动销毁（`DETACHED` 时延后至全部 `mem_refs` 归零释放） |
-| `void gum_quick_promise_attach_source (GumQuickPromise *self, GSource *source)` | 仅 JS 线程 | 将 `source` 附着到 VM 的 `js_context` 并挂高优先级取消源；不消费调用方 `source` 引用（调用后正常 `g_source_unref(source)`） |
+| `void gum_quick_promise_watch_source (GumQuickPromise *self, GSource *source, GumQuickPromiseSourceFunc func, gpointer user_data, GDestroyNotify user_data_destroy)` | 仅 JS 线程 | 基于 `GumQuickSource` 将 `source` 附着到 VM 的 `js_context` 并绑定 `gboolean (*func)(GumQuickPromise *p, JSContext *ctx, gpointer ud)`；**同时消费 `self` 与 `source` 两份引用（双 `transfer full`）**，取消/超时/flush 自动销毁并清理 `user_data` |
 | `void gum_quick_promise_resolve (GumQuickPromise *self, GVariant *value)` | **任意线程** | 遵循 GLib 惯例：若 `value` 为 floating ref 会消费它，非 floating ref 不消费；`NULL` resolve 为 `undefined` |
 | `void gum_quick_promise_resolve_bytes (GumQuickPromise *self, GBytes *value)` | **任意线程** | 内部 `g_bytes_ref`，调用方保留 `value` 所有权 |
 | `void gum_quick_promise_reject (GumQuickPromise *self, const GError *error)` | **任意线程** | 内部 `g_error_copy`，调用方保留 `error` 所有权；跨线程完整保留 `err.code` / `err.domain` / `err.dbusName` |
@@ -376,31 +382,31 @@ static const GumQuickResourceOps k_stream_ops = {
   - 参数解析或前置检查在创建 Promise 前失败：调用 `return gum_quick_call_reject_exception(call);`（把已抛异常转成 rejected `Promise` 返回，不让异步方法同步 throw）。
 - **`GTask`（`gum_quick_call_run_in_thread`）路径**：
   - 在 `work_fn` 中失败：`g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "..."); return FALSE;`（若返回 `FALSE` 但未填 `*error`，框架自动兜底 `GUM_ERROR_FAILED` `"async work failed"`）；
-  - 在 `finish_fn` 中失败：设置 `*error` 后返回 `JS_UNDEFINED`，或直接用 `JS_Throw*` / `gum_quick_call_throw` 返回 `JS_EXCEPTION`，两者都会自动转为 rejected `Promise`。
+  - 在 `finish_fn` 中失败：直接调 `gum_quick_throw*` / `gum_quick_throw_error(ctx, &err)` / `gum_quick_promise_throw_error_with_prop(...)` 返回 `JS_EXCEPTION`，自动转为 rejected `Promise`。
 
 **2. Promise 自身失败与异常边界（全场景）**
 
 | 阶段 | 触发条件 | 实际行为（无需担心泄漏或挂死） |
 | :--- | :--- | :--- |
-| **创建期** | 绑定的 `resource` 已 `CLOSING`/`CLOSED` | `new_promise_full` / `run_in_thread` 置 `*out_promise = NULL`，**直接返回已 rejected 的 `Promise`（`"resource is closed"`）**；`run_in_thread` 同步调 `task_data_destroy` |
-| **创建期** | VM 正在卸载 / 已关闭 | `new_promise_full` / `new_cancellable_promise` / `run_in_thread` 返回已 rejected 的 `Promise`（`"VM is unloading"`）；`new_promise` 返回 `JS_EXCEPTION` |
+| **创建期** | 绑定的 `resource` 已 `CLOSING`/`CLOSED` | `new_promise` / `submit_*` / `run_in_thread` 置 `*out_promise = NULL`，**直接返回已 rejected 的 `Promise`（`"resource is closed"`）**；同步调 `op_data_destroy`/`task_data_destroy` |
+| **创建期** | VM 正在卸载 / 已关闭 | `new_promise` / `submit_*` / `run_in_thread` 均置 `*out_promise = NULL` 并返回已 rejected 的 `Promise`（`"VM is unloading"`） |
 | **创建期** | `options` 非法（如 `{ timeout: -1 }`、传函数）或 `AbortSignal` 已预中止 | 短路不分配对象，置 `*out_promise = NULL`，返回已 rejected 的 `Promise`（`TypeError`/`RangeError` 或原始 `signal.reason`） |
 | **创建期** | QuickJS OOM | 置 `*out_promise = NULL`，返回 `JS_EXCEPTION` |
 | **运行期** | **遗弃（Abandoned）**：`user_refs` 归零却从未调 `resolve`/`reject` | 自动投递回 JS 线程以 `"async host function abandoned Promise without resolving"`（或 `signal.reason`）**自动 reject**，并释放 `resource->pending` 与 `core` pin，**`await` 绝不挂死** |
 | **结算期** | `resolve` 转 JS 值时抛异常（如 OOM） | `do_settle` 自动捕获 `JS_IsException` 并转走 `reject_fn` |
 | **结算期** | 重复 / 竞争 / 迟到 `resolve` 或 `reject` | `PENDING -> SETTLING` 原子 CAS 保证**仅首次生效**；后续调用是安全 no-op（floating `GVariant` / `JSValue` 均被安全释放） |
 | **结算期** | 非 JS 线程误调 `resolve_js` / `reject_js` | 触发 `g_critical` 拦截而不破坏 `JSContext`（后续 `unref` 走 Abandoned 安全 reject） |
-| **卸载期** | `gum_quick_vm_close()` 期间仍有未决 Promise | 非排空裸 Promise/`attach_source` 立即 `DETACHED` 脱钩；`DRAIN_ON_FLUSH` 等待 C 回调/`work_fn` 排空并释放 `user_data`/`task_data`，**卸载期间不再执行 `finish_fn` 或任何用户 `.then`/`.catch`** |
+| **卸载期** | `gum_quick_vm_close()` 期间仍有未决 Promise | 非排空裸 Promise/`watch_source` 立即 `DETACHED` 脱钩；`DRAIN_ON_FLUSH` 等待 C 回调/`work_fn` 排空并释放 `user_data`/`task_data`，**卸载期间不再执行 `finish_fn` 或任何用户 `.then`/`.catch`** |
 | **JS 侧** | 调用方未 `.catch()` 任何 rejected Promise | 微任务排空后由 QuickJS Rejection Tracker 路由至 `gum_quick_vm_set_error_handler()`（CLI 打印堆栈并返回退出码 `1`） |
 
-> **C 侧头号防呆红线**：调用 `gum_quick_call_new_promise_full()` 或 `gum_quick_call_new_cancellable_promise()` 时，判断早退**必须写 `if (promise == NULL) return js_promise;`**，不要用 `JS_IsException(js_promise)`——因为资源关闭、参数错误与预中止返回的是**合法的 rejected `Promise` 对象**而不是 `JS_EXCEPTION`。
+> **C 侧头号防呆红线**：调用 `gum_quick_call_new_promise()` 或 `gum_quick_call_new_gio_promise()` 时，判断早退**必须写 `if (promise == NULL) return js_promise;`**，不要用 `JS_IsException(js_promise)`——因为资源关闭、参数错误与预中止返回的是**合法的 rejected `Promise` 对象**而不是 `JS_EXCEPTION`。
 
-**3. `GTask`（`run_in_thread`）三回调调用保证与 `finish_fn` 的 `error` 用途**
+**3. `GTask`（`run_in_thread`）三回调调用保证与 `finish_fn` 语义**
 
-| 回调 | 执行线程 | 调用保证 | 职责与 `error` 语义 |
+| 回调 | 执行线程 | 调用保证 | 职责与报错语义 |
 | :--- | :---: | :--- | :--- |
 | `work_fn(handle, task_data, cancellable, error)` | GLib 线程池 | 仅在未被提前取消时调用 | 执行纯 C 阻塞操作（严禁触碰 `JSContext`）；失败或感知取消时设置 `*error` 并 `return FALSE` |
-| `finish_fn(ctx, handle, task_data, error)` | VM `js_context` 线程 | **仅在 `work_fn` 返回 `TRUE` 且 VM 仍存活时调用**；若 `work_fn` 失败、被取消或 VM 正在卸载则**绝不调用** | 把成功的 C 结果转为 `JSValue`（或写回 JS 线程独占字段）。其 `GError **error` 是**输出参数（进入时恒为 `NULL`，并非传入 `work_fn` 的错误）**：供 `finish_fn` 在 JS 线程做后处理/校验/调用 GLib API 失败时直接输出结构化 `GError` 转为 rejected `Promise`（优先级高于返回值）；也可直接 `JS_Throw*` 返回 `JS_EXCEPTION` |
+| `finish_fn(promise, ctx, handle, task_data)` | VM `js_context` 线程 | **仅在 `work_fn` 返回 `TRUE` 且 VM 仍存活时调用**；若 `work_fn` 失败、被取消或 VM 正在卸载则**绝不调用** | 把成功的 C 结果转为 `JSValue`（或写回 JS 线程独占字段）。若后处理/校验失败，直接调 `gum_quick_throw*` / `gum_quick_throw_error(ctx, &err)` 返回 `JS_EXCEPTION` 即可自动转为 rejected `Promise` |
 | `task_data_destroy(task_data)` | VM `js_context` 线程 | **100% 保证调用且仅调一次**（成功、失败、取消、队中取消、创建期失败、VM 卸载全部保证） | **所有 `task_data` 内存与临时资源释放必须放这里**，绝不要依赖 `finish_fn` 释放 |
 
 **4. `GTask` 被 `AbortSignal` / `{ timeout }` / `resource.close()` 取消的 4 阶段行为**
@@ -411,11 +417,11 @@ static const GumQuickResourceOps k_stream_ops = {
 
 #### 3.5.3 完整范例：成功 + 业务失败 + 取消
 
-**路径 2：`GSource` 托管短接口（`gum_quick_promise_attach_source`，含成功与结构化 `GError` 失败）**
+**路径 3：`GSource` 托管短接口（`gum_quick_promise_watch_source`，含成功与结构化 `GError` 失败）**
 ```c
-static gboolean on_sensor_ready (gpointer ud) {
-  GumQuickPromise * p = ud;
-  const gchar * ch = gum_quick_promise_get_user_data (p);
+static gboolean on_sensor_ready (GumQuickPromise * p, JSContext * ctx, gpointer ud) {
+  const gchar * ch = ud;
+  (void) ctx;
 
   /* 业务失败：跨线程/同线程均可直接传结构化 GError（JS 收到 err.code === 'ENOENT'） */
   if (ch[0] == '\0' || g_strcmp0 (ch, "offline") == 0) {
@@ -436,22 +442,17 @@ static JSValue read_sensor_async (GumQuickCall * call, gpointer ud) {
   guint delay_ms = 5;
   JSValueConst opts = JS_UNDEFINED;
   if (!gum_quick_call_parse_args (call, "s|uv", &ch, &delay_ms, &opts))
-    return gum_quick_call_reject_exception (call);
+    return JS_EXCEPTION; /* 搭配 GUM_QUICK_ASYNC_FUNC 自动转 rejected Promise */
 
+  const GumQuickPromiseOptions popts = { .js_options = &opts };
   GumQuickPromise * p = NULL;
-  JSValue js_p = gum_quick_call_new_promise_full (call, NULL, opts,
-      GUM_QUICK_PROMISE_FLAG_NONE, &p);
+  JSValue js_p = gum_quick_call_new_promise (call, &popts, &p);
   if (p == NULL) /* 必须判 p == NULL（已含参数错 / 预中止 / VM 卸载的 rejected Promise） */
     return js_p;
 
-  gum_quick_promise_set_user_data (p, g_strdup (ch), g_free);
-
-  GSource * src = g_timeout_source_new (delay_ms);
-  /* 关键契约：将 p 的初始引用交给 GSource destroy notify 托管 */
-  g_source_set_callback (src, on_sensor_ready, p,
-      (GDestroyNotify) gum_quick_promise_unref);
-  gum_quick_promise_attach_source (p, src);
-  g_source_unref (src);
+  /* 双 transfer full：同时接管 p 与 GSource 引用，取消/超时/flush 自动销毁并 g_free */
+  gum_quick_promise_watch_source (p, g_timeout_source_new (delay_ms),
+      on_sensor_ready, g_strdup (ch), g_free);
   return js_p;
 }
 ```
@@ -486,16 +487,17 @@ static gboolean sample_work (gpointer handle, gpointer task_data,
 }
 
 /* 2. 仅在 work_fn 返 TRUE 且 VM 存活时在 js_context 线程调用；
- *    设 *error 返 JS_UNDEFINED（或 JS_Throw* 返 JS_EXCEPTION）均使 Promise 失败 */
-static JSValue sample_finish (JSContext * ctx, gpointer handle,
-                              gpointer task_data, GError ** error) {
+ *    直接调 gum_quick_throw* 返 JS_EXCEPTION 即可使 Promise 失败 */
+static JSValue sample_finish (GumQuickPromise * promise, JSContext * ctx,
+                              gpointer handle, gpointer task_data) {
   DeviceChannel * ch = handle;
   SampleWork * w = task_data;
+  (void) promise;
 
   if (w->sample > 1000.0) {
-    g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+    GError * err = g_error_new (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
         "sample %g exceeds channel limit 1000", w->sample);
-    return JS_UNDEFINED; /* *error 非空时返回值被忽略，Promise 算失败 */
+    return gum_quick_throw_error (ctx, &err);
   }
 
   ch->sum += w->sample;
@@ -509,16 +511,18 @@ static JSValue channel_sample_async (GumQuickCall * call, gpointer ud) {
   gdouble sample = 0.0;
   guint delay_ms = 5;
   JSValueConst opts = JS_UNDEFINED;
+  (void) ud;
 
-  if (!gum_quick_call_unwrap_resource (call, cls_id, TRUE, &res, NULL))
-    return gum_quick_call_reject_exception (call);
+  if (!gum_quick_call_unwrap_resource (call, &k_channel_class, TRUE, &res, NULL))
+    return JS_EXCEPTION;
   if (!gum_quick_call_parse_args (call, "n|uv", &sample, &delay_ms, &opts))
-    return gum_quick_call_reject_exception (call);
+    return JS_EXCEPTION;
 
   SampleWork * w = g_new0 (SampleWork, 1);
   w->sample = sample;
   w->delay_ms = delay_ms;
-  return gum_quick_call_run_in_thread (call, res, opts, w, g_free,
+  const GumQuickPromiseOptions popts = { .resource = res, .js_options = &opts };
+  return gum_quick_call_run_in_thread (call, &popts, w, g_free,
       sample_work, sample_finish);
 }
 ```
@@ -535,19 +539,9 @@ static JSValue channel_sample_async (GumQuickCall * call, gpointer ud) {
 static gboolean channel_binding_init (GumQuickVm * vm, JSContext * ctx,
                                       JSValue global_obj, gpointer ud,
                                       GError ** error) {
-  ChannelBinding * b = ud;
-  JSValue proto = JS_UNDEFINED;
-
-  /* 1. 为本 JSRuntime 分配独立 JSClassID 与原型（proto 为借用引用，勿 JS_FreeValue） */
-  gum_quick_vm_create_class (vm, &k_channel_def, &b->class_id, &proto);
-  /* 2. 直接用统一 GumQuickFuncDef 挂接原型方法（方法内可用 unwrap 或 unwrap_resource） */
-  gum_quick_vm_define_funcs (vm, proto, k_channel_methods, b, NULL);
-  /* 3. 用 GumQuickFunc 创建真正的 JS 构造器（强制 new，配合 gum_quick_call_new_instance 支持 ES6 子类继承） */
-  JSValue ctor = gum_quick_vm_new_constructor (vm, "TelemetryChannel",
-      channel_ctor, 1, proto, b);
-  JS_DefinePropertyValueStr (ctx, global_obj, "TelemetryChannel", ctor,
-      JS_PROP_C_W_E);
-  return TRUE;
+  (void) ctx; (void) error;
+  /* 声明式一键注册：自动分配 per-VM JSClassID、挂接方法/属性与构造器，支持 parent 继承、opaque_destroy 与 AUTO_*_CLOSE */
+  return gum_quick_vm_register_class (vm, &k_channel_class, global_obj, ud, NULL);
 }
 
 static const GumQuickBindingDef k_channel_binding = {
@@ -568,20 +562,30 @@ gum_quick_vm_register_binding (vm, &k_channel_binding, &binding, &err);
 
 ### 3.7 原生可加载 `.so` 模块（`GumQuickModuleDef`）
 
-对标 Node.js N-API 的 Context-Aware Addon 模型，支持将驱动/外设/业务 C 扩展分散编译为独立 `.so` 并按需加载；模块与 `GumQuickBindingDef` 共享完全对称的四阶段生命周期（`init` -> `flush` -> `dispose` -> `finalize` + `has_pending_activity`），每 VM 独立持有 `user_data`，支持多 VM 隔离与自动卸载排空。借助公开的 `GumQuickResource` + `gum_quick_promise_attach_source()` + `gum_quick_call_run_in_thread()`，大多数 `.so` 模块只需提供 `init` 与 `finalize` 即可自动获得完整取消、保活与停机排空能力（见 [`examples/01_native_addon.c`](../examples/01_native_addon.c)）：
+对标 Node.js N-API 的 Context-Aware Addon 模型，支持将驱动/外设/业务 C 扩展分散编译为独立 `.so` 并按需加载；模块与 `GumQuickBindingDef` 共享完全对称的四阶段生命周期（`init` -> `flush` -> `dispose` -> `finalize` + `has_pending_activity`），每 VM 独立持有 `user_data`，支持多 VM 隔离与自动卸载排空。借助声明式 `GumQuickModuleDef`（`funcs`/`classes`/`extra_exports`）+ `GumQuickClassDef` + `gum_quick_promise_watch_source()` + `gum_quick_call_run_in_thread()`，无额外模块状态的 `.so` 扩展甚至**连 `init` 与 `AddonState` 都不必手写**（见 [`examples/01_native_addon.c`](../examples/01_native_addon.c)）：
 
 ```c
 #include <gumquick.h>
 
-static gboolean my_init (GumQuickVm * vm, JSContext * ctx, JSValue exports,
-                         gpointer * out_user_data, GError ** error) {
-  gum_quick_vm_define_funcs (vm, exports, k_funcs, NULL, NULL);
-  *out_user_data = NULL;
-  return TRUE;
-}
+static const GumQuickFuncDef k_funcs[] = {
+  GUM_QUICK_FUNC ("add", addon_add, 2),
+  GUM_QUICK_ASYNC_FUNC ("readSensorAsync", addon_read_sensor_async, 1),
+  GUM_QUICK_FUNC_END,
+};
 
-/* 简写宏（仅需 init）；完整四阶段与具名导出请用 GUM_QUICK_MODULE_DEFINE(k_def) */
-GUM_QUICK_MODULE (my_addon, my_init)
+static const GumQuickClassDef * const k_classes[] = {
+  &k_channel_class,
+  NULL,
+};
+
+static const GumQuickModuleDef k_my_addon_def = {
+  .abi_version = GUM_QUICK_MODULE_ABI_VERSION,
+  .name = "my_addon",
+  .funcs = k_funcs,
+  .classes = k_classes,
+};
+
+GUM_QUICK_MODULE_DEFINE (k_my_addon_def)
 ```
 
 独立编译（零 `node-gyp`，推荐按 Python PEP 3149 风格带上 `ext_suffix` 以支持同目录多架构共存）：
@@ -612,15 +616,16 @@ gcc -shared -fPIC my_addon.c $(pkg-config --cflags --libs gumqjs) \
 
 - **执行与字节码**：
   - `gum_quick_vm_exec(vm, src, filename, &err)` / `gum_quick_vm_eval(vm, src, filename, &err)` / `gum_quick_vm_dofile(vm, path, &err)`
-  - `gum_quick_vm_compile(vm, src, filename, &err)` / `gum_quick_compile_bytecode(src, filename, &err)` -> `GBytes *`（后者无需先创建 VM，`gqjs compile` 直接调用）；`gum_quick_vm_load_bytes(vm, bytecode, &err)`（AOT 预编译/热重载）
+  - `gum_quick_compile_bytecode(src, filename, &err)` -> `GBytes *`（无需先创建 VM，`gqjs compile` 与宿主直接调用）；`gum_quick_vm_load_bytes(vm, bytecode, &err)`（AOT 预编译/热重载）
 - **全局变量与直调函数**：
   - `gum_quick_vm_set_global(vm, "App.config.fps", g_variant_new_int32(60), &err)` / `gum_quick_vm_get_global(...)`
   - `gum_quick_vm_call(vm, "counter.add", args, &err)` / `gum_quick_vm_call_va(vm, "counter.add", &err, "(ii)", 10, 5)`（点分路径自动绑定 `this`）
   - `gum_quick_vm_call_async(vm, "counter.fetchAsync", args, ready_cb, ud, destroy)`（自动 `await` JS `async` 函数返回的 `Promise`，完成回调投递回调用线程的线程默认 `GMainContext`；若 Promise 永不 settle 而被 GC 或 VM 关闭，亦保证异步以错误回调通知调用方）
 - **生命周期安全回调句柄**：
   - `gum_quick_callback_call[_va|_async](cb, ...)` / `gum_quick_callback_is_valid(cb)` / `gum_quick_callback_unref(cb)`（即使在 `gum_quick_vm_close(vm)` 之后 unref 或调用也不会 UAF）
-- **直接访问 QuickJS**：
-  - `gum_quick_vm_get_js_context(vm)` / `gum_quick_vm_get_js_runtime(vm)` + `gum_quick_vm_enter_scope(vm)` / `leave_scope(vm)`
+- **直接访问 QuickJS 与托管事件源**：
+  - `gum_quick_vm_get_js_context(vm)` / `gum_quick_vm_get_js_runtime(vm)` + 纯不透明 `g_autoptr(GumQuickScope) scope = gum_quick_scope_enter(vm)` / `gum_quick_scope_leave(scope)`（NULL-safe，若 VM 正在关闭或已卸载返回 `NULL`）
+  - `gum_quick_vm_post(vm, func, ud, destroy)`（任意线程投递一次性 JS-scope 回调）与 `gum_quick_source_attach(...)`（托管任意 `GSource`）
 
 ---
 

@@ -40,8 +40,8 @@
 
 | 模块 | `[async]`（返回 `Promise`，需 `await`） | `[callback]`（事件/定时回调） | `[sync]`（同步直接返回） |
 | :--- | :--- | :--- | :--- |
-| **全局基础 / 取消与计时** | **`sleep(ms, opts?)`** | `setTimeout`、`setInterval`、`setImmediate`、`queueMicrotask`、`Script.nextTick` | `clearTimeout`、`clearInterval`、`clearImmediate`、`console.*`、`performance.now/timeOrigin`、`AbortController`/`AbortSignal`、`gc`、`TextEncoder`/`TextDecoder`（可选独立模块：`js/cli.js`） |
-| **`Script` / ESM** | **`Script.load(name, src)`**、**动态 `import()`** | `Script.nextTick` | `Script.evaluate`、`pin`/`unpin`、静态磁盘 `import`（含 `file://`）、`import.meta.{url,dirname,filename}` |
+| **全局基础 / 取消与计时** | **`sleep(ms, opts?)`** | `setTimeout`、`setInterval`、`setImmediate`、`queueMicrotask` | `clearTimeout`、`clearInterval`、`clearImmediate`、`console.*`、`performance.now/timeOrigin`、`AbortController`/`AbortSignal`、`gc`、`TextEncoder`/`TextDecoder`（可选独立模块：`js/cli.js`） |
+| **`Script` / ESM** | **`Script.load(name, src)`**、**动态 `import()`** | — | `Script.evaluate`、`pin`/`unpin`、静态磁盘 `import`（含 `file://`）、`import.meta.{url,dirname,filename}` |
 | **`File`** | **`File.readContents(path, opts?)`**、**`File.replaceContents(path, data, opts?)`**、**`File.openRead(path, opts?)`**、**`File.openWrite(path, opts?)`** | — | `File.readAllBytes`/`readAllText`/`writeAllBytes`/`writeAllText`、`new File()` 全部同步分块/随机流方法 |
 | **`Fs`** | — | **`Fs.watch(path, cb, opts?)`**（返回 `FileMonitor`，调 `.cancel()` / `.setRateLimit()`） | `Fs.exists`/`stat`/`statfs`/`listDir`/`openDir`/`Fs.Dir`/`mkdir`/`mkdtemp`/`rmdir`/`unlink`/`remove`/`rename`/`copyFile`/`chmod`/`symlink`/`readLink` |
 | **`KeyFile`** | **`kf.save(path, opts?)`** | — | `new KeyFile`、`loadFromFile`/`loadFromData`/`toData`/`saveSync`/`getStartGroup`/`setListSeparator`/`removeComment` 及全部 `get*`/`set*`/`has*`/`remove*` |
@@ -55,7 +55,7 @@
 | **`Os.Unix`** | **`Os.Unix.Socket.listen`/`connect`/`bind`**（及 `Os.Unix.InputStream`/`OutputStream` 异步流） | **`Os.Unix.onSignal(sig, cb, opts?)`**（返回 `SignalWatcher`，调 `.cancel()` 停止） | `getUid`/`getEuid`/`getGid`/`getEgid`、`isTty(fd)`、`kill(pid[, sig])`、`mmap(path[, { readonly }])`、`Os.Unix.Socket.{type,localAddress,peerAddress}(fd)`、`new Os.Unix.InputStream(fd, opts?)`/`OutputStream(fd, opts?)` |
 | **`System` / `Path` / `Crypto` / `Checksum`** | — | — | **全部 `[sync]`**（含 `Crypto.hmac`/`Crypto.Hmac`/`Crypto.timingSafeEqual`、`Path.{normalize,resolve,extname}`；Base64/Hex 用原生 `Uint8Array` API） |
 | **`SqliteDatabase`** | — | — | **全部 `[sync]`**（`open`/`openInline`/`busyTimeout`/`exec`/`prepare`/`dump`/`close`、`stmt.*` 含 `stmt.close()`） |
-| **C 宿主扩展** | 宿主调用 `gum_quick_call_new_promise()` / `gum_quick_call_new_cancellable_promise()` 返回的任意函数 | 宿主保存 `GumQuickCallback` 触发的回调 | 宿主普通 `GumQuickFunc` 返回值 |
+| **C 宿主扩展** | 宿主调用 `gum_quick_call_new_promise()` / `submit_async()` / `new_gio_promise()` / `submit_gio()` / `run_in_thread()` 返回的任意函数 | 宿主保存 `GumQuickCallback` 触发的回调 | 宿主普通 `GumQuickFunc` 返回值 |
 
 > **结构化错误约定（类 Node.js）**：所有经 GLib / GIO / POSIX `errno` 与 GDBus 产生的异常对象均自动挂载结构化元信息，可直接程序化分支处理而无需正则匹配错误文本：
 > - **`err.code`**：标准化大写错误码（如 `'ENOENT'`、`'EACCES'`、`'EEXIST'`、`'EISDIR'`、`'ENOTDIR'`、`'ENOTEMPTY'`、`'ENOSPC'`、`'EADDRINUSE'`、`'ECONNREFUSED'`、`'ETIMEDOUT'`、`'ECANCELED'`、`'ENOTFOUND'`、`'KEY_NOT_FOUND'`、`'GROUP_NOT_FOUND'`、`'PARSE'` 等）；
@@ -96,7 +96,7 @@ console.timeEnd('init');
 - `[callback]` `setTimeout(fn, delay = 0, ...args): number` / `[sync]` `clearTimeout(id): void`
 - `[callback]` `setInterval(fn, delay, ...args): number` / `[sync]` `clearInterval(id): void`
 - `[callback]` `setImmediate(fn, ...args): number` / `[sync]` `clearImmediate(id): void`
-- `[callback]` `queueMicrotask(fn)` / `Script.nextTick(fn, ...args)` — 微任务与本轮末尾调度
+- `[callback]` `queueMicrotask(fn)` — 标准 ECMAScript 微任务队列调度（直连 QuickJS 原生 `JS_EnqueueJob`）
 - `[sync]` `performance.now(): number` / `performance.timeOrigin: number` — 高精度单调毫秒计时
 - **`AbortController`** / **`AbortSignal`**（极简原生实现，无 DOM 依赖，默认错误为带 `name: 'AbortError' | 'TimeoutError'` 与 `code: 'ABORT_ERR' | 'TIMEOUT_ERR'` 的标准 `Error`）：
   - `controller.signal`、`controller.abort(reason?)`
@@ -199,7 +199,6 @@ console.log(cli.values, cli.namedPositionals);
 | `Script.extSuffix` | `[sync]` | `string` | 原生模块多架构后缀（如 `'.gqjs-abi1-x86_64-linux-gnu.so'`） |
 | `Script.evaluate(name, source)` | `[sync]` | `(string, string) => any` | 以严格全局模式即时编译并执行一段 JS，返回末表达式值；语法错时抛含文件名与行号的错误 |
 | `Script.load(name, source)` | **`[async]`** | `(string, string) => Promise<ModuleNamespace>` | 动态注册并加载一个 ES Module（支持 `export` 与顶层 `await`），随后其他模块也可 `import(name)`；同名重复加载会抛错 |
-| `Script.nextTick(cb, ...args)` | `[callback]` | `(Function, ...any) => void` | 投递下一次 tick 回调 |
 | `Script.pin()` / `Script.unpin()` | `[sync]` | `() => void` | 手动增减活跃保活计数以保持事件循环存活/允许退出（**必须成对调用**，未 pin 时调用 `unpin()` 会抛错） |
 
 > **提示**：监听对象垃圾回收请使用 QuickJS-NG 原生 ES2021 `FinalizationRegistry` 与 `WeakRef`。
@@ -876,6 +875,6 @@ db.close();
 
 | 类别 | 现状说明 |
 | :--- | :--- |
-| **保留并精炼的核心绑定** | `Script.{evaluate,load,nextTick,pin,unpin}`、`File`、`IOStream`/`InputStream`/`OutputStream`、`Socket`/`SocketListener`/`SocketConnection`、`Checksum`、`SqliteDatabase`、`console`、`gc`、`setTimeout`/`setInterval`/`setImmediate` |
+| **保留并精炼的核心绑定** | `Script.{evaluate,load,pin,unpin}`、`File`、`IOStream`/`InputStream`/`OutputStream`、`Socket`/`SocketListener`/`SocketConnection`、`Checksum`、`SqliteDatabase`、`console`、`gc`、`setTimeout`/`setInterval`/`setImmediate`/`queueMicrotask` |
 | **GumQJS 新增（面向 GLib/GIO 通用层与系统化 OS 组件）** | `AbortController`/`AbortSignal`（全异步单次 `{ signal, timeout }`）、`using`/`await using` 资源协议、JSON 模块导入属性（`with { type: 'json' }`）、独立 ES 模块 `js/{cli,dbus,systemd}.js`、`TextEncoder`/`TextDecoder`、`sleep(ms, opts?)`、本地磁盘相对 ES Module `import`（含 `file://`）+ `import.meta.{url,dirname,filename}`、`#!/usr/bin/env gqjs` Shebang 直跑、`Fs`（19 项文件系统 API + `Fs.Dir` + `Fs.openDir` + `Fs.watch`）、`Path`（纯 GLib 跨平台路径规范化 + `normalize`/`resolve`/`extname` + XDG 目录）、`Process`（`Process.env` Proxy + per-VM 隔离环境变量与进程名 + `getPid`/`getTid`/`getCwd`/`chdir`/`getArgs`/`getScriptPath`/`exit`/`setExitCode`/`getExitCode`/`getStdin`/`getStdout`/`getStderr`）、`Os.Unix`（`getUid`~`getEgid`/`isTty`/`onSignal`/`kill`/`mmap(path[, { readonly }])`/`Socket`/`InputStream`/`OutputStream`）、`System`（宿主机信息/时钟/`which`/`formatSize`）、`Crypto`（`randomUUID`/`randomBytes`/`getRandomValues`/`hash`/`hmac`/`Hmac`/`timingSafeEqual`；Base64/Hex 复用原生 `Uint8Array`）、`KeyFile`、`Xml`（基于 `GMarkup` 的解析/流式/序列化）、`Subprocess.{exec,spawn,shellQuote,parseArgv}`（纯 GIO 跨平台，含 `{cwd,env,clearEnv,stdin,stdout,stderr,killOnDrop,maxBuffer}` 管道流）、`Socket.bind` (`DatagramSocket`) 与 GIO TLS（含 ALPN）、`DBus`/`DBusConnection`（含 `DBus.currentInvocation`）、`File.{readContents,replaceContents,openRead,openWrite}`、以及面向 C 宿主的显式循环/多线程 `GumQuickVm` + `GumQuickFuncDef` + 四阶段 `GumQuickBindingDef` |
 | **刻意移除（不再属于本项目范围）** | 旧杂烩 `GLib` 全局对象、全部动态插桩与裸内存/FFI 对象（`Frida`、`rpc`、`send`、`recv`、`Thread`、`Interceptor`、`Stalker`、`CModule`、`Kernel`、`ObjC`、`Java`、`Swift`、`Worker`、`DebugSymbol`、`ApiResolver`、`Instruction`、`Memory`、`Module`、`NativePointer`/`ptr`/`NULL`、`NativeFunction`、`SystemFunction`、`NativeCallback`、`ArrayBuffer.{wrap,unwrap}`、`OutputStream.writeMemoryRegion`），以及可由现代 ES 标准替代的历史包装（`Int64`/`UInt64` -> `BigInt`、`Script.{bindWeak,unbindWeak}` -> `WeakRef`/`FinalizationRegistry`、`SourceMap`/`hexdump`）；原生 C 能力统一由宿主经 `GumQuickVm` 安全授予 |

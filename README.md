@@ -51,8 +51,8 @@
   - **单一构造器，零隐藏后台线程**（完全对齐 GLib 惯例）：
     - `gum_quick_vm_new(NULL, &err)`：自动寄生当前线程上下文（`g_main_context_ref_thread_default()`），在 GTK / Qt 主线程自动命中 `g_main_context_default()`，在 Qt `QThread` 中自动命中 `QEventDispatcherGlib` 推入的线程上下文；
     - `gum_quick_vm_new(ctx, &err)`：绑定调用方创建传入的 `GMainContext *`（如 `g_main_context_new()` 或 `g_main_loop_get_context(loop)`），支持同线程多 VM 共享或每工作线程隔离循环。
-  - **与内部 `bindings/` 完全共享同一套底座原语**：`GumQuickFuncDef` 一套统一表同时支持同步、原生 QuickJS、`GumQuickCallback` 与统一 **`GumQuickPromise`**（涵盖回调、`gum_quick_promise_attach_source()` `GSource` 托管与 `gum_quick_call_run_in_thread()` GLib `GTask` 线程池）；公开 **`GumQuickResource`** 托管父子析构顺序、三态排空关闭、保活与 `FLAG_SERIALIZED` 串行队列；`gum_quick_call_parse_args` 复用完整 GumJS 格式语法（含 `'G'` `GVariant`）；共享 `gumquickvariant` 编组引擎；支持完整四阶段 **`GumQuickBindingDef` / `GumQuickModuleDef`** 编写一等原生 C 类！
-  - **跨线程路由安全**：任意非所属线程调用 `exec`/`eval`/`compile`/`call`/`call_async`/`promise_resolve`/`quit`，自动安全路由到该 VM 绑定的 `owner_thread` 执行。
+  - **纯不透明句柄 + 与内部 `bindings/` 完全共享同一套底座原语**：`GumQuickVm`、`GumQuickScope`、`GumQuickSource`、`GumQuickCallback`、`GumQuickResource`、`GumQuickPromise` 全部为纯不透明 C 句柄（均支持 `g_autoptr` 与 NULL-safe `unref`/`leave`）；声明式 **`GumQuickClassDef` / `GumQuickModuleDef`** 与 **`GumQuickFuncDef`** 一套统一表同时支持同步、`GUM_QUICK_FUNC_FLAG_ASYNC`、轻量 C 句柄（`opaque_destroy` + `new/wrap/unwrap_object`）、原生 QuickJS、`GumQuickCallback`、托管事件源 **`GumQuickSource`** 与三合一 **`GumQuickPromise`**（回调、`gum_quick_promise_watch_source()`、一等 GIO 桥 `new_gio_promise()`/`submit_gio()` 与 `gum_quick_call_run_in_thread()` GLib `GTask` 线程池）；公开 **`GumQuickResource`** 托管父子析构顺序、三态排空关闭、保活与泛化 `FLAG_SERIALIZED` 串行队列；`gum_quick_call_parse_args` 复用完整 GumJS 格式语法（含 `'y'` 零拷贝 `GumQuickBytesView` 与 `'G'` `GVariant`）；内建 `O(1)` 统一内存配额服务（`gum_quick_vm_get_memory_usage` + `gum_quick_array_buffer_new_external(ctx, ...)`）；支持完整四阶段 **`GumQuickBindingDef` / `GumQuickModuleDef`** 编写一等原生 C 类！
+  - **跨线程路由安全**：任意非所属线程调用 `exec`/`eval`/`compile`/`call`/`call_async`/`post`/`promise_resolve`/`quit`，自动安全路由到该 VM 绑定的 `owner_thread` 执行。
 
 ---
 
@@ -126,15 +126,15 @@ static JSValue hal_scale(GumQuickCall *call, gpointer ud) {
 }
 
 static const GumQuickFuncDef k_hal[] = {
-    { "scale", hal_scale, 1 },
-    { NULL, NULL, 0 }
+    GUM_QUICK_FUNC("scale", hal_scale, 1),
+    GUM_QUICK_FUNC_END,
 };
 
 int main(void) {
     GError *err = NULL;
 
     /* 1. 创建 VM（NULL 绑定当前线程上下文；也可传入 g_main_context_new() 隔离循环） */
-    GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
+    g_autoptr(GumQuickVm) vm = gum_quick_vm_new(NULL, &err);
     g_assert_no_error(err);
 
     /* 2. 注册统一宿主模块表（同时支持同步、异步 Promise 与原生 JSValue） */
@@ -149,7 +149,7 @@ int main(void) {
     printf("compute(10, 4) = %d\n", g_variant_get_int32(res)); /* 42 */
     g_variant_unref(res);
 
-    /* 4. 干净卸载并释放全部资源 */
+    /* 4. 干净卸载并排空全部异步资源（幂等 transfer none，可与 g_autoptr 搭配） */
     gum_quick_vm_close(vm);
     return 0;
 }
@@ -168,7 +168,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 
 | 示例文件 | 展示的核心优势 |
 | :--- | :--- |
-| [`examples/01_native_addon.c`](examples/01_native_addon.c) + [`01_native_addon.js`](examples/01_native_addon.js) | **Context-Aware 原生 `.so` 模块（`GumQuickModuleDef`）**：零 `libffi` 编写独立 `.so` 扩展（同步函数、`gum_quick_promise_attach_source()` 可取消异步 `readSensorAsync`、基于公开 `GumQuickResource` + `FLAG_SERIALIZED` + `gum_quick_call_run_in_thread()` 的 ES6 可继承原生类 `DeviceChannel`，零手写 `flush`/`has_pending_activity`），JS 直接 `import addon, { add, DeviceChannel } from 'native_addon'` |
+| [`examples/01_native_addon.c`](examples/01_native_addon.c) + [`01_native_addon.js`](examples/01_native_addon.js) | **声明式原生 `.so` 模块（`GumQuickModuleDef` + `GumQuickClassDef`）**：零 `libffi`、零样板 `AddonState`/`init` 编写独立 `.so` 扩展（同步函数、`gum_quick_promise_watch_source()` 可取消异步 `readSensorAsync`、基于声明式 `GumQuickClassDef` + `AUTO_ASYNC_CLOSE` + `FLAG_SERIALIZED` + `gum_quick_call_run_in_thread()` 的 ES6 可继承原生类 `DeviceChannel`），JS 直接 `import addon, { add, DeviceChannel } from 'native_addon'` |
 | [`examples/03_embed_host_class.c`](examples/03_embed_host_class.c) | C 宿主显式绑定 `GMainLoop` + 统一 `GumQuickFuncDef`（同步/回调/异步 Promise）+ **四阶段 `GumQuickBindingDef` 原生 C 类**（`new TelemetryChannel`）+ 字节码预编译热加载 |
 | [`examples/04_embed_multithread.c`](examples/04_embed_multithread.c) | **多线程并发独立 VM**：每工作线程私有 VM、`bind_current_thread` 线程移交、主线程跨线程 `call` / `call_async` / `promise_resolve` / `quit` |
 | [`examples/05_linux_agent.js`](examples/05_linux_agent.js) | 一站式 Linux 边缘代理：串联 `KeyFile`、`Fs.watch` 热重载、`File.replaceContents` 原子快照、`SqliteDatabase`、`Os.Unix.Socket` Unix 域异步 RPC、`Subprocess.exec`、`Os.Unix.onSignal`、`Crypto`/`Uint8Array` Base64/`Fs.Dir` |
@@ -184,7 +184,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 .
 ├── gumqjs/
 │   ├── quickjs/          # 引擎底座：未修改上游 quickjs-ng v0.19.0（MIT，严禁打补丁）
-│   ├── core/             # 核心运行时：GumQuickVm 生命周期与跨线程路由、求值/调用、宿主扩展桥与原生 .so 模块加载、ESM/Shebang/字节码、共享 Core/Value/Variant/Resource/Async
+│   ├── core/             # 核心三层 DAG 运行时：Layer 1 GumQuickCore 底座；Layer 2 Mem/Value/Variant/ESM/Loop(GumQuickSource)/Resource/Async(GumQuickPromise)；Layer 3 纯不透明 GumQuickVm/Scope 与宿主桥/原生 .so 加载
 │   └── runtime/          # 内建 JS 运行时胶水：AbortController/AbortSignal、定时器与迭代器薄封装、console、error-handler
 ├── js/                   # 独立可选纯 JS ES 模块（cli.js、dbus.js、systemd.js，不注入 globalThis，由脚本按需 import）
 ├── bindings/
@@ -207,7 +207,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 | 组件 | 核心作用 | 依赖与边界约束 |
 | :--- | :--- | :--- |
 | **`gumqjs/quickjs/`** | 提供纯标准 ES2023+ / ESM / Bytecode 执行引擎 | **100% 零补丁上游快照**（见 `UPSTREAM.md` 校验和），确保后续升级零冲突 |
-| **`gumqjs/core/`** | 1) `gumquickvm.{h,c}` / `gumquickeval.c` / `gumquickhost.c` 暴露外部 C 宿主唯一公开 API，分别负责 VM 生命周期与线程路由、脚本求值与 C→JS 调用、以及宿主扩展桥与原生 `.so` 模块加载（`GumQuickModuleDef`）<br>2) `gumquickesm.{h,c}` 负责磁盘 ESM/顶层 `await`/`#!`/`gumqjs/*` 裸模块与单文件字节码加载<br>3) `gumquickcore`/`value`/`variant`/`resource`/`async` 提供 Scope、定时器与纯 C `sleep`、共享参数解析与零拷贝缓冲区视图、GVariant 编组、公开三轴正交 **`GumQuickResource`** 生命周期管理器（父子严格析构/同步与异步排空关闭/保活/串行队列），以及统一 **`GumQuickPromise`** 异步引擎（回调/`GSource` 托管/GLib `GTask` 线程池 + 纯净取消链） | 所有内部 Binding 与外部宿主 / `.so` **完全复用同一套公开原语**；Linux 通过 `libgumqjs.map` 仅导出 `gumquick.h` 与 `quickjs.h` 公开符号 |
+| **`gumqjs/core/`** | 严格三层自底向上无环 DAG：<br>1) **Layer 1（`gumquickcore.{h,c}`）**：纯粹 QuickJS 引擎底座（`rt`/`ctx`/`js_context`/`mutex`、`GumQuickScope`、`usage_count` 卸载排空锁、统一 `keepalive_count` 空闲保活计数、`%Error%`/`Symbol.dispose` 缓存、未捕获异常/拒绝与 `module_data`），零反向依赖上层模块<br>2) **Layer 2（独立固定运行时服务）**：`gumquickmem`（`JS_NewRuntime3` `O(1)` 统一内存配额与只读/Pinned 外部 `ArrayBuffer`）、`gumquickvalue`（栈内联清理、延后零拷贝 `'y'` 视图、公开 `gum_quick_opt_*` 与 `gum_quick_throw*`）、`gumquickvariant`（`GVariant` 编组与全局 `Variant`）、`gumquickesm`（磁盘 ESM/TLA/`#!`/`gumqjs/*`/字节码）、`gumquickloop`（微任务泵、JS 定时器与托管 `GumQuickSource`）、`gumquickresource`（公开三轴正交 `GumQuickResource` + `serial_cancel_hook`）、`gumquickasync`（`AbortSignal`、纯 C `sleep` 与三合一 `GumQuickPromise`，原生内置 `{ signal, timeout }`、一等 GIO 桥、`GTask` 线程池及基于 `GumQuickSource` 的 `watch_source`）<br>3) **Layer 3（`gumquick-{vm,addon}.h` + `gumquickvm.c`/`gumquickeval.c`/`gumquickhost.c`）**：纯不透明 `GumQuickVm`（`GumQuickVmAnchor` 零窗口锁耦合释放、`ref`/`unref`/`close`/`post`）、`GumQuickScope`、声明式 `GumQuickClassDef`（`opaque_destroy`/`new/wrap/unwrap_object`/`resource_unwrap`）与原生 `.so` 模块桥 | 所有内部 Binding 与外部宿主 / `.so` **完全复用同一套公开原语**；Linux 通过 `libgumqjs.map` 仅导出 `gumquick.h` 与 `quickjs.h` 公开符号 |
 | **`gumqjs/runtime/`** | 编译期经 GLib `GResource`（`gnome.compile_resources`，zlib 压缩）静态嵌入 `libgumqjs`（~8 KB） | **只放核心运行时必需的薄封装**（`AbortController`/`AbortSignal`、定时器规范化、迭代器、`console`、堆栈美化），**不放异步 Promise 壳、热路径编解码、底层 I/O 或可选应用工具** |
 | **`js/`** | 独立可选纯 JS ES 模块（安装至 `<datadir>/gumqjs/`，支持裸导入 `gumqjs/cli.js`、`gumqjs/dbus.js`、`gumqjs/systemd.js`） | 不耦合核心运行时与 `globalThis`，由脚本按需 `import` |
 | **`bindings/glib/`** | `gumquickglib.{h,c}` 仅做子系统生命周期转发；`process`/`system`/`path`/`encoding`/`keyfile`/`xml`/`subprocess`/`checksum` 按功能域各自独立成文件 | 依赖 GLib/GIO；热路径（如 64 位 SWAR `TextEncoder`/`TextDecoder`、`GMarkup` XML 解析/序列化）全纯 C 实现 |
@@ -225,7 +225,7 @@ gcc host.c $(pkg-config --cflags --libs gumqjs) -o host
 
 1. **C 热路径 + JS 薄包装，职责不越界**：
    - 凡涉及字节流热路径、系统调用、硬件/内核原语或 C 对象托管的功能（如 `TextEncoder`/`TextDecoder`、`File`/`Fs`/`Socket`/`Subprocess`/`DBus`），一律在 `bindings/` 用纯 C 实现；
-   - 所有异步 C 接口（无论是内置 `bindings/` 还是外部 C 宿主 / `.so`）统一基于公开 **`GumQuickPromise`**（回调、`gum_quick_promise_attach_source()` 与 GLib `GTask` `gum_quick_call_run_in_thread()`）直接返回原生 `Promise` 并复用同一套 `AbortSignal` 1:1 `GCancellable` 取消广播链（`{ timeout }` 作为语法糖自动合成可释放的内部 `AbortSignal`）；`gumqjs/runtime/` 仅保留核心必需薄运行时（`AbortController`/`AbortSignal`、定时器规范化、`console`、错误格式化），应用层纯 JS 工具（如 `js/cli.js`）以独立 ES 模块按需导入。
+   - 所有异步 C 接口（无论是内置 `bindings/` 还是外部 C 宿主 / `.so`）统一基于公开 **`GumQuickPromise`**（回调、基于 `GumQuickSource` 的 `gum_quick_promise_watch_source()`、一等 GIO 桥 `new_gio_promise()`/`submit_gio()` 与 GLib `GTask` `gum_quick_call_run_in_thread()`）直接返回原生 `Promise`，并原生内置 16B 纯 C `AbortSignal` 1:1 `GCancellable` 与 `{ timeout }` 取消截止机制；`gumqjs/runtime/` 仅保留 4 份独立 IIFE 引导的薄运行时脚本（`error-handler.js`、`abort.js`、`console.js`、`core.js`），应用层纯 JS 工具（如 `js/cli.js`）以独立 ES 模块按需导入。
 2. **内外共享一套 GumJS 原语，避免抽象割裂**：
    - 外部 C 宿主 / `.so`（`GumQuickFuncDef` / `GumQuickCall` / `GumQuickResource` / `GumQuickPromise` / `GumQuickBindingDef` / `GumQuickModuleDef`）与内置 `bindings/` 共享完全相同的生命周期管理、异步/线程池引擎、参数解析语法（`gumquickvalue.c`）、`GVariant <-> JS` 编组引擎（`gumquickvariant.c`）与四阶段生命周期（`init` -> `flush` -> `dispose` -> `finalize`）。
 3. **JS 表面按功能域命名，绝不泄漏底层 C 库名**：

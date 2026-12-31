@@ -8,18 +8,17 @@
 | :--- | :--- | :--- |
 | [项目总览 (README)](../README.md) | 所有用户 | 项目简介、核心优势、构建安装、7 组示例矩阵、快速上手、许可与致谢 |
 | [JavaScript API 参考手册](./js-api-reference.md) | 脚本开发者 | **按功能域组织的完整 JS 手册**（含 `[async]`/`[sync]`/`[callback]` 速查、`using`/`await using`、`AbortController`/`TextEncoder`/`TextDecoder`/`sleep`/磁盘 ESM & JSON 模块/`Fs`/`File`/`Path`/`Process`/`Os.Unix`/`System`/`Subprocess`/`KeyFile`/`Xml`/`Variant`/`Crypto`/`Checksum`/`Socket`/`Stream`/`DBus`/`SqliteDatabase` 与独立模块 `js/{cli,dbus,systemd}.js`） |
-| [GumQJS 使用与外部集成指南](./gumqjs-usage.md) | 宿主应用、`.so` 与 CLI 开发者 | 构建安装（含 `-Dsqlite`）、`gqjs` CLI、单一 `gum_quick_vm_new(ctx, &err)` 循环接入、统一 `GumQuickCall`/`GumQuickFuncDef`、公开 **`GumQuickResource` 生命周期管理器**、统一 **`GumQuickPromise`（回调/`GSource`/GLib `GTask` 线程池与 `FLAG_SERIALIZED`）**、四阶段 `GumQuickBindingDef`、原生 `.so` 模块（`GumQuickModuleDef`）、多线程并发 VM 与 `GVariant` 映射 |
-| [Binding 编程规划与实现详解](./bindings-guide.md) | 运行时与绑定开发者 | Binding 目录分层、生命周期四阶段、宏与共享参数解析/GVariant 引擎、三轴正交公开资源生命周期管理器（`GumQuickResource`）与统一异步/`GSource`/`GTask` 引擎（`GumQuickPromise`/`GumQuickCancelLink`）、新增 Binding 检查清单，以及全部 15 个模块实现剖析 |
+| [GumQJS 使用与外部集成指南](./gumqjs-usage.md) | 宿主应用、`.so` 与 CLI 开发者 | 构建安装（含 `-Dsqlite`）、`gqjs` CLI、纯不透明 `GumQuickVm`/`GumQuickScope`/`GumQuickSource` 与 `gum_quick_vm_post()`、统一 `GumQuickCall`/`GumQuickFuncDef`/`GumQuickClassDef`（含 `opaque_destroy`）、公开 **`GumQuickResource`**、统一 **`GumQuickPromise`（回调/`GSource`/GIO/`GTask` 与 `FLAG_SERIALIZED`）**、四阶段 `GumQuickBindingDef`、原生 `.so` 模块（`GumQuickModuleDef`）、多线程并发 VM 与 `GVariant` 映射 |
+| [Binding 编程规划与实现详解](./bindings-guide.md) | 运行时与绑定开发者 | `gumqjs/core/` 严格三层 DAG、Binding 目录分层、生命周期四阶段、宏与共享参数解析/GVariant 引擎、事件循环 `GumQuickLoop`（`GumQuickSource`）、三轴正交公开资源生命周期管理器（`GumQuickResource`）与统一异步引擎（`GumQuickPromise`）、新增 Binding 检查清单，以及全部 15 个模块实现剖析 |
 
 ## 项目整体架构
 
 ```mermaid
 flowchart TD
-    CLI["tools/gqjs.c (gqjs CLI)"] --> PublicAPI["gumquick.h / GumQuickVm (显式循环/多线程 + 符号边界 libgumqjs.map)"]
+    CLI["tools/gqjs.c (gqjs CLI)"] --> PublicAPI["Layer 3: gumquick.h / 纯不透明 GumQuickVm + Scope + 宿主桥 (.so) + 符号边界 libgumqjs.map"]
     HostApp["外部 C/C++ 宿主应用"] --> PublicAPI
-    PublicAPI --> VMBridge["GumQuickCall / GumQuickFuncDef / GumQuickResource / GumQuickPromise (+GSource/GTask) / BindingDef / ModuleDef (.so)"]
-    PublicAPI --> ESM["GumQuickESM (磁盘 ESM / 顶层 await / Shebang / gumqjs/* / 字节码)"]
-    PublicAPI --> Core["GumQuickCore + GumQuickValue + GumQuickVariant + GumQuickResource + GumQuickAsync"]
+    PublicAPI --> Services["Layer 2: Mem / Value / Variant / ESM / Loop(GumQuickSource) / Resource / Async(GumQuickPromise)"]
+    Services --> Core["Layer 1: GumQuickCore (纯 QuickJS 底座: rt/ctx/Scope/usage/keepalive/异常/module_data)"]
     Core --> QJS["gumqjs/quickjs (上游 quickjs-ng v0.19.0, 零补丁)"]
     Core --> RuntimeJS["gumqjs/runtime/*.js (GLib GResource 压缩内嵌)"]
     PublicAPI --> Bindings["原生功能绑定 bindings/"]
@@ -36,7 +35,7 @@ flowchart TD
 | 目录 / 文件 | 职责 |
 | :--- | :--- |
 | `gumqjs/quickjs/` | 未修改的上游 `quickjs-ng v0.19.0`（见 `UPSTREAM.md`） |
-| `gumqjs/core/` | 引擎核心：`GumQuickVm` 公开 API 与四阶段生命周期、`gumquickeval`、`gumquickhost`（宿主桥与原生 `.so` 模块）、`gumquickesm`（磁盘 ESM/TLA/`#!`/`gumqjs/*`/字节码）、共享 `gumquickcore`/`gumquickvalue`/`gumquickvariant`/`gumquickresource`（公开三轴正交资源生命周期管理器）/`gumquickasync`（统一 `GumQuickPromise`、`GSource` 托管、GLib `GTask` 线程池与 `FLAG_SERIALIZED` 串行队列） |
+| `gumqjs/core/` | 严格三层 DAG 引擎核心：**Layer 1** `gumquickcore`（纯 QuickJS 底座：Scope/`usage_count`/`keepalive_count`/异常/`module_data`）；**Layer 2** 独立服务 `gumquickmem`（`JS_NewRuntime3` `O(1)` 内存服务）、`gumquickvalue`（延后零拷贝 `BytesView`、公开 `opt_*`/`throw*`）、`gumquickvariant`、`gumquickesm`、`gumquickloop`（微任务泵/JS 定时器/托管 `GumQuickSource`）、`gumquickresource`（公开三轴正交 `GumQuickResource`）、`gumquickasync`（`AbortSignal`/`sleep`/三合一 `GumQuickPromise`/GIO 桥/`GTask`）；**Layer 3** `gumquick-{vm,addon}.h` + `gumquickvm`/`eval`/`host`（纯不透明 `GumQuickVm`/`Scope`、`gum_quick_vm_post`、声明式 `GumQuickClassDef` 与原生 `.so` 模块） |
 | `gumqjs/runtime/` | 极简内建 JS 运行时层（`AbortController`/`AbortSignal` 1:1 `GCancellable` 桥接、定时器延迟规范化、`console`、错误堆栈格式化） |
 | `js/` | 独立可选纯 JS ES 模块（`js/cli.js`、`js/dbus.js`、`js/systemd.js`，安装至 `<prefix>/share/gumqjs/`，不注入 `globalThis`，支持 `gumqjs/*.js` 裸导入） |
 | `bindings/glib/` | `Process`、`System`、`Path`、`Crypto`、`TextEncoder`/`TextDecoder`、`KeyFile`、`Xml`、`Subprocess`、`Checksum` |
