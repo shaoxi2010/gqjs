@@ -628,9 +628,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_on_signal)
   if (core->flushing)
     return _gum_quick_throw_literal (ctx, "VM is unloading");
 
+  GUMJS_MAKE_CALL (call);
+
   if (!_gum_quick_args_parse (args, "vF|O?", &sig_val, &callback, &opts_val))
     return JS_EXCEPTION;
-  if (!gum_quick_opt_bool (ctx, opts_val, "once", &once))
+  if (!gum_quick_call_opt_bool (call, opts_val, "once", &once))
     return JS_EXCEPTION;
 
   if (!parse_unix_signal (ctx, sig_val, &signum))

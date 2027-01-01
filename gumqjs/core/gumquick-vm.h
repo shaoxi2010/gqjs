@@ -3,6 +3,18 @@
  *
  * GumQJS / gqjs — VM lifecycle, event loop, memory monitoring & host embedding
  * Licence: wxWindows Library Licence, Version 3.1 (see LICENSE and NOTICE)
+ *
+ * Public ABI ownership contract (shared by gumquick-vm.h & gumquick-addon.h):
+ *  1. Handle methods never consume @self (transfer none) — safe with g_autoptr.
+ *  2. Closure (user_data, destroy) & take_* args are taken unconditionally
+ *     (even on failure/closed VM); 4-phase Binding/Module finalize runs only
+ *     after init() succeeds.
+ *  3. GVariant* inputs are (transfer floating) (ref_sink + unref); non-floating
+ *     ownership transfer is marked explicitly with take_* / GError**.
+ *  4. GumQuickCall* outputs (parse_args, parse_options, call_opt_*) are
+ *     frame-borrowed and auto-freed on return; escape via steal / dup.
+ *  5. JSValueConst is borrowed; JSValue is owned/consumed. (transfer full)
+ *     pointer returns carry G_GNUC_WARN_UNUSED_RESULT.
  */
 
 #ifndef __GUM_QUICK_VM_H__
@@ -63,7 +75,9 @@ typedef void (* GumQuickPostFunc) (GumQuickVm * vm, JSContext * ctx,
 typedef gboolean (* GumQuickSourceFunc) (GumQuickSource * source,
     JSContext * ctx, gpointer user_data);
 
-/* Completion callback for C -> JS async calls. */
+/* Completion callback for C -> JS async calls.
+ * @result and @error are (transfer none) borrowed for the callback invocation
+ * only (@result is NULL when JS resolved undefined/null or on error). */
 typedef void (* GumQuickAsyncCallReady) (GVariant * result, const GError * error,
     gpointer user_data);
 
@@ -101,9 +115,11 @@ typedef struct
  *    g_main_context_ref_thread_default().
  *  - Pass an explicit GMainContext* to isolate or share a custom event loop.
  */
-GUM_API GumQuickVm * gum_quick_vm_new (GMainContext * context, GError ** error);
+GUM_API GumQuickVm * gum_quick_vm_new (GMainContext * context,
+    GError ** error) G_GNUC_WARN_UNUSED_RESULT;
 GUM_API GumQuickVm * gum_quick_vm_new_with_options (GMainContext * context,
-    const GumQuickVmOptions * options, GError ** error);
+    const GumQuickVmOptions * options,
+    GError ** error) G_GNUC_WARN_UNUSED_RESULT;
 
 GUM_API GumQuickVm * gum_quick_vm_ref (GumQuickVm * self);
 /* Release a strong reference (NULL-safe no-op). Dropping the final reference
@@ -127,7 +143,8 @@ GUM_API void gum_quick_vm_get_memory_usage (GumQuickVm * self,
 
 /* ── Event-Loop Driving, Thread Dispatch & Managed Long-Lived Sources ────── */
 
-GUM_API GMainContext * gum_quick_vm_get_context (GumQuickVm * self);
+/* Returns the VM's bound GMainContext (transfer none; NULL once closed). */
+GUM_API GMainContext * gum_quick_vm_get_main_context (GumQuickVm * self);
 GUM_API gboolean gum_quick_vm_is_owner_thread (GumQuickVm * self);
 GUM_API void gum_quick_vm_bind_current_thread (GumQuickVm * self);
 
@@ -150,15 +167,25 @@ GUM_API gboolean gum_quick_vm_post (GumQuickVm * self, GumQuickPostFunc func,
 
 /* Attach an arbitrary GLib/GIO GSource* (transfer full) to the VM's event loop
  * with automatic GClosure dispatch, GumQuickScope entry, keep-alive tracking
- * (default TRUE), optional GCancellable auto-destroy, and VM-flush cleanup.
- * Always takes ownership of @source and @user_data (destroys both on failure).
- * Returns a caller ref (initial ref_count = 2; supports fire-and-forget g_autoptr). */
+ * (default TRUE), optional GCancellable* (transfer none) auto-destroy, and
+ * VM-flush cleanup. Always takes ownership of @take_source and @user_data
+ * (destroys both on failure).
+ *  - gum_quick_source_attach(): returns (transfer full) handle (ref_count = 2)
+ *    for explicit set_keep_alive() / destroy(); pair with g_autoptr(GumQuickSource).
+ *  - gum_quick_vm_watch_source(): fire-and-forget variant that immediately drops
+ *    the caller ref (returns FALSE on failure/closed VM). */
 GUM_API GumQuickSource * gum_quick_source_attach (GumQuickVm * vm,
-    GSource * source, GCancellable * cancellable, GumQuickSourceFunc callback,
-    gpointer user_data, GDestroyNotify destroy);
+    GSource * take_source, GCancellable * cancellable,
+    GumQuickSourceFunc callback, gpointer user_data,
+    GDestroyNotify destroy) G_GNUC_WARN_UNUSED_RESULT;
+GUM_API gboolean gum_quick_vm_watch_source (GumQuickVm * self,
+    GSource * take_source, GCancellable * cancellable,
+    GumQuickSourceFunc callback, gpointer user_data,
+    GDestroyNotify destroy);
 GUM_API GumQuickSource * gum_quick_source_ref (GumQuickSource * self);
 GUM_API void gum_quick_source_unref (GumQuickSource * self);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GumQuickSource, gum_quick_source_unref)
+/* VM-thread only; returns borrowed (transfer none) VM pointer. */
 GUM_API GumQuickVm * gum_quick_source_get_vm (const GumQuickSource * self);
 GUM_API void gum_quick_source_set_keep_alive (GumQuickSource * self,
     gboolean keep_alive);
@@ -217,29 +244,41 @@ GUM_API gboolean gum_quick_vm_load_native_module (GumQuickVm * self,
 
 GUM_API gboolean gum_quick_vm_exec (GumQuickVm * self, const gchar * source,
     const gchar * filename, GError ** error);
-GUM_API GVariant * gum_quick_vm_eval (GumQuickVm * self, const gchar * source,
-    const gchar * filename, GError ** error);
+/* Evaluate a strict global expression. Returns TRUE on success (if @out_result
+ * is non-NULL, receives (transfer full) GVariant* or NULL for undefined/null;
+ * pass NULL to skip JS->GVariant conversion). Returns FALSE with @error set. */
+GUM_API gboolean gum_quick_vm_eval (GumQuickVm * self, const gchar * source,
+    const gchar * filename, GVariant ** out_result, GError ** error);
 GUM_API gboolean gum_quick_vm_dofile (GumQuickVm * self, const gchar * path,
     GError ** error);
 GUM_API GBytes * gum_quick_compile_bytecode (const gchar * source,
-    const gchar * filename, GError ** error);
+    const gchar * filename, GError ** error) G_GNUC_WARN_UNUSED_RESULT;
 GUM_API gboolean gum_quick_vm_load_bytes (GumQuickVm * self, GBytes * bytecode,
     GError ** error);
 
 /* ── C -> JS Calls & Globals (GVariant-based, thread-safe) ───────────────── */
 
-GUM_API GVariant * gum_quick_vm_call (GumQuickVm * self, const gchar * func_path,
-    GVariant * args, GError ** error);
-GUM_API GVariant * gum_quick_vm_call_va (GumQuickVm * self, const gchar * func_path,
-    GError ** error, const gchar * format, ...);
-GUM_API void gum_quick_vm_call_async (GumQuickVm * self, const gchar * func_path,
-    GVariant * args, GumQuickAsyncCallReady callback, gpointer user_data,
-    GDestroyNotify destroy);
+/* @args is (transfer floating) (NULL = 0 args; tuple unpacked as args).
+ * Returns TRUE on success; @out_result (optional) receives (transfer full)
+ * GVariant* or NULL for undefined/null (pass NULL to skip conversion). */
+GUM_API gboolean gum_quick_vm_call (GumQuickVm * self, const gchar * func_path,
+    GVariant * args, GVariant ** out_result, GError ** error);
+GUM_API gboolean gum_quick_vm_call_va (GumQuickVm * self,
+    const gchar * func_path, GVariant ** out_result, GError ** error,
+    const gchar * format, ...);
+/* @args is (transfer floating). Always invokes @callback (when non-NULL) and
+ * @destroy (even if the VM is already closed). */
+GUM_API void gum_quick_vm_call_async (GumQuickVm * self,
+    const gchar * func_path, GVariant * args, GumQuickAsyncCallReady callback,
+    gpointer user_data, GDestroyNotify destroy);
 
+/* @value is (transfer floating) (NULL sets JS null). */
 GUM_API gboolean gum_quick_vm_set_global (GumQuickVm * self, const gchar * path,
     GVariant * value, GError ** error);
-GUM_API GVariant * gum_quick_vm_get_global (GumQuickVm * self, const gchar * path,
-    GError ** error);
+/* Returns TRUE on success; @out_value (optional) receives (transfer full)
+ * GVariant* or NULL when the resolved JS value is undefined/null. */
+GUM_API gboolean gum_quick_vm_get_global (GumQuickVm * self, const gchar * path,
+    GVariant ** out_value, GError ** error);
 
 /* ── Lifecycle-Safe JS Callback Handles ──────────────────────────────────── */
 
@@ -247,10 +286,12 @@ GUM_API GumQuickCallback * gum_quick_callback_ref (GumQuickCallback * self);
 GUM_API void gum_quick_callback_unref (GumQuickCallback * self);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GumQuickCallback, gum_quick_callback_unref)
 GUM_API gboolean gum_quick_callback_is_valid (GumQuickCallback * self);
-GUM_API GVariant * gum_quick_callback_call (GumQuickCallback * self,
-    GVariant * args, GError ** error);
-GUM_API GVariant * gum_quick_callback_call_va (GumQuickCallback * self,
-    GError ** error, const gchar * format, ...);
+/* @args is (transfer floating). Returns TRUE on success; pass @out_result == NULL
+ * to ignore the return value and skip JS->GVariant serialization. */
+GUM_API gboolean gum_quick_callback_call (GumQuickCallback * self,
+    GVariant * args, GVariant ** out_result, GError ** error);
+GUM_API gboolean gum_quick_callback_call_va (GumQuickCallback * self,
+    GVariant ** out_result, GError ** error, const gchar * format, ...);
 GUM_API void gum_quick_callback_call_async (GumQuickCallback * self,
     GVariant * args, GumQuickAsyncCallReady callback, gpointer user_data,
     GDestroyNotify destroy);
@@ -259,7 +300,12 @@ GUM_API void gum_quick_callback_call_async (GumQuickCallback * self,
 
 GUM_API JSContext * gum_quick_vm_get_js_context (GumQuickVm * self);
 GUM_API JSRuntime * gum_quick_vm_get_js_runtime (GumQuickVm * self);
-GUM_API GumQuickScope * gum_quick_scope_enter (GumQuickVm * vm);
+/* Enter a VM-thread QuickJS scope (returns NULL if off-thread or VM closed).
+ * Pair with g_autoptr(GumQuickScope) and gum_quick_scope_get_js_context(). */
+GUM_API GumQuickScope * gum_quick_scope_enter (
+    GumQuickVm * vm) G_GNUC_WARN_UNUSED_RESULT;
+/* Returns the active JSContext* for @scope, or NULL if @scope is NULL. */
+GUM_API JSContext * gum_quick_scope_get_js_context (GumQuickScope * scope);
 /* NULL-safe no-op; works seamlessly with g_autoptr(GumQuickScope). */
 GUM_API void gum_quick_scope_leave (GumQuickScope * scope);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GumQuickScope, gum_quick_scope_leave)

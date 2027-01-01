@@ -87,7 +87,7 @@ static JSValue channel_summary(GumQuickCall *call, gpointer ud) {
     g_variant_dict_insert(&d, "count", "i", ch->sample_count);
     g_variant_dict_insert(&d, "avg", "d",
                           ch->sample_count > 0 ? ch->sum / ch->sample_count : 0.0);
-    return gum_quick_variant_take_to_js(call->ctx, g_variant_dict_end(&d));
+    return gum_quick_variant_to_js(call->ctx, g_variant_dict_end(&d));
 }
 
 static const GumQuickFuncDef k_channel_methods[] = {
@@ -104,7 +104,7 @@ static const GumQuickClassDef k_channel_class = {
     .methods = k_channel_methods,
 };
 
-static gboolean telemetry_init(GumQuickVm *vm, JSContext *ctx, JSValue global_obj,
+static gboolean telemetry_init(GumQuickVm *vm, JSContext *ctx, JSValueConst global_obj,
                                gpointer ud, GError **error) {
     (void)ctx; (void)error;
     TelemetryBinding *b = ud;
@@ -162,9 +162,7 @@ static JSValue host_set_brightness(GumQuickCall *call, gpointer ud) {
     app->brightness = val;
     if (app->on_change != NULL) {
         GError *cb_err = NULL;
-        GVariant *ignored = gum_quick_callback_call_va(app->on_change, &cb_err, "(i)", val);
-        g_clear_pointer(&ignored, g_variant_unref);
-        if (cb_err != NULL)
+        if (!gum_quick_callback_call_va(app->on_change, NULL, &cb_err, "(i)", val))
             return gum_quick_call_throw_error(call, &cb_err);
     }
     return JS_TRUE;
@@ -184,20 +182,14 @@ static gboolean complete_sensor_poll(GumQuickPromise *promise, JSContext *ctx,
                                      gpointer ud) {
     (void)ctx;
     (void)ud;
-    gum_quick_promise_resolve(promise, g_variant_new_int32(5));
+    gum_quick_promise_resolve_va(promise, "i", 5);
     return G_SOURCE_REMOVE;
 }
 
 static JSValue host_read_ambient_dim(GumQuickCall *call, gpointer ud) {
     (void)ud;
-    GumQuickPromise *promise = NULL;
-    JSValue js_promise = gum_quick_call_new_promise(call, NULL, &promise);
-    if (promise == NULL)
-        return js_promise;
-
-    gum_quick_promise_watch_source(promise, g_timeout_source_new(10),
-                                   complete_sensor_poll, NULL, NULL);
-    return js_promise;
+    return gum_quick_call_watch_source(call, NULL, g_timeout_source_new(10),
+                                       complete_sensor_poll, NULL, NULL);
 }
 
 static JSValue host_finish(GumQuickCall *call, gpointer ud) {
@@ -236,7 +228,7 @@ int main(void) {
     GError *err = NULL;
 
     /* 1. Bind VM to the host's GMainContext (zero extra threads) */
-    GumQuickVm *vm = gum_quick_vm_new(ctx, &err);
+    g_autoptr(GumQuickVm) vm = gum_quick_vm_new(ctx, &err);
     g_assert_no_error(err);
     gum_quick_vm_set_error_handler(vm, on_js_error, &app, NULL);
 
@@ -255,11 +247,10 @@ int main(void) {
         "  HmiHost.finish(JSON.stringify(ch.summary()));\n"
         "};\n";
 
-    GBytes *bytecode = gum_quick_compile_bytecode(policy_src, "night_policy.js", &err);
+    g_autoptr(GBytes) bytecode = gum_quick_compile_bytecode(policy_src, "night_policy.js", &err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_load_bytes(vm, bytecode, &err));
     g_assert_no_error(err);
-    g_bytes_unref(bytecode);
 
     /* 4. Invoke JS async entry directly from C and drive the host GMainLoop */
     gum_quick_vm_call_async(vm, "applyNightPolicy",
@@ -274,7 +265,7 @@ int main(void) {
 
     /* 5. Clean 4-phase teardown (init -> flush -> dispose -> finalize + GC cleanup) */
     gum_quick_vm_close(vm);
-    gum_quick_vm_unref(vm);
+    g_clear_pointer(&vm, gum_quick_vm_unref);
     g_clear_pointer(&app.on_change, gum_quick_callback_unref);
 
     g_assert_cmpint(telemetry.init_calls, ==, 1);

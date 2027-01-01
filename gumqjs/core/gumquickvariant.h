@@ -29,6 +29,10 @@ G_GNUC_INTERNAL GVariant * _gum_quick_js_to_variant_typed (JSContext * ctx,
     JSValueConst val, const GVariantType * type, GumQuickCore * core,
     GError ** error);
 
+/* JS-callable auto conversion: leaves uncatchable termination exceptions on @ctx. */
+G_GNUC_INTERNAL gboolean _gum_quick_js_to_variant_for_js (JSContext * ctx,
+    JSValueConst value, GVariant ** out_variant, GError ** error);
+
 /*
  * Returns TRUE if @value can be serialized on the D-Bus wire (rejects GVariant
  * Maybe types 'm*', empty nested tuples '()', etc. recursively inside 'v').

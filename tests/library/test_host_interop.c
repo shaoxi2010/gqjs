@@ -115,7 +115,7 @@ static JSValue host_inspect_variant_obj(GumQuickCall *call, gpointer ud) {
     JSValue val = JS_UNDEFINED;
     if (!gum_quick_call_parse_args(call, "v", &val))
         return JS_EXCEPTION;
-    GVariant *borrowed = gum_quick_variant_from_object(call->ctx, val);
+    GVariant *borrowed = gum_quick_variant_peek_from_object(call->ctx, val);
     return borrowed != NULL
         ? JS_NewString(call->ctx, g_variant_get_type_string(borrowed))
         : JS_NULL;
@@ -456,18 +456,18 @@ int main(void) {
     /* Verify per-VM module isolation: a second VM must NOT see HostExt */
     GumQuickVm *vm2 = gum_quick_vm_new(ctx, &err);
     g_assert_no_error(err);
-    GVariant *iso = gum_quick_vm_eval(vm2, "typeof HostExt === 'undefined'", "iso.js", &err);
+    g_autoptr(GVariant) iso = NULL;
+    g_assert_true(gum_quick_vm_eval(vm2, "typeof HostExt === 'undefined'", "iso.js", &iso, &err));
     g_assert_no_error(err);
     g_assert_nonnull(iso);
     g_assert_true(g_variant_get_boolean(iso));
-    g_variant_unref(iso);
 
-    GVariant *typed_u = gum_quick_vm_eval(vm2, "new Variant('u', 1234)", "var.js", &err);
+    g_autoptr(GVariant) typed_u = NULL;
+    g_assert_true(gum_quick_vm_eval(vm2, "new Variant('u', 1234)", "var.js", &typed_u, &err));
     g_assert_no_error(err);
     g_assert_nonnull(typed_u);
     g_assert_true(g_variant_is_of_type(typed_u, G_VARIANT_TYPE_UINT32));
     g_assert_cmpuint(g_variant_get_uint32(typed_u), ==, 1234u);
-    g_variant_unref(typed_u);
     gum_quick_vm_close(vm2);
     gum_quick_vm_unref(vm2);
 

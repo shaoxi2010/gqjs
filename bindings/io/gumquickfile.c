@@ -274,9 +274,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_write_all_bytes)
   gsize size;
   GError * error = NULL;
 
+  GUMJS_MAKE_CALL (call);
+
   if (!_gum_quick_args_parse (args, "sB|O?", &filename, &bytes, &opts_val))
     return JS_EXCEPTION;
-  if (!gum_quick_opt_bool (ctx, opts_val, "atomic", &atomic))
+  if (!gum_quick_call_opt_bool (call, opts_val, "atomic", &atomic))
     return JS_EXCEPTION;
 
   data = g_bytes_get_data (bytes, &size);
@@ -297,11 +299,13 @@ GUMJS_DEFINE_FUNCTION (gumjs_file_write_all_text)
   size_t len = 0;
   GError * error = NULL;
 
+  GUMJS_MAKE_CALL (call);
+
   if (!_gum_quick_args_parse (args, "sv|O?", &filename, &text_val, &opts_val))
     return JS_EXCEPTION;
   if (!JS_IsString (text_val))
     return _gum_quick_throw_literal (ctx, "expected a string");
-  if (!gum_quick_opt_bool (ctx, opts_val, "atomic", &atomic))
+  if (!gum_quick_call_opt_bool (call, opts_val, "atomic", &atomic))
     return JS_EXCEPTION;
 
   text = JS_ToCStringLen (ctx, &len, text_val);
@@ -850,7 +854,7 @@ gum_file_parse_encoding (JSContext * ctx,
 }
 
 static gboolean
-gum_file_parse_write_options (JSContext * ctx,
+gum_file_parse_write_options (GumQuickCall * call,
                               JSValueConst opts_val,
                               gboolean * out_make_backup,
                               GFileCreateFlags * out_create_flags)
@@ -858,8 +862,8 @@ gum_file_parse_write_options (JSContext * ctx,
   gboolean make_backup = FALSE;
   gboolean is_private = FALSE;
 
-  if (!gum_quick_opt_bool (ctx, opts_val, "makeBackup", &make_backup) ||
-      !gum_quick_opt_bool (ctx, opts_val, "private", &is_private))
+  if (!gum_quick_call_opt_bool (call, opts_val, "makeBackup", &make_backup) ||
+      !gum_quick_call_opt_bool (call, opts_val, "private", &is_private))
     return FALSE;
 
   *out_make_backup = make_backup;
@@ -873,7 +877,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_read_contents)
   const gchar * path;
   JSValue options_val = JS_UNDEFINED;
   gboolean as_text = FALSE;
-  GumQuickPromise * p = NULL;
+  GCancellable * cancellable = NULL;
+  gpointer gio_data = NULL;
   JSValue promise;
   GFile * file;
 
@@ -915,13 +920,13 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_read_contents)
 
   promise = gum_quick_call_new_gio_promise (call, NULL,
       gum_quick_read_contents_finish, NULL,
-      GINT_TO_POINTER (as_text), NULL, &p);
-  if (p == NULL)
+      GINT_TO_POINTER (as_text), NULL, &cancellable, &gio_data);
+  if (gio_data == NULL)
     return promise;
 
   file = g_file_new_for_path (path);
-  g_file_load_contents_async (file, gum_quick_promise_get_cancellable (p),
-      gum_quick_promise_gio_callback, p);
+  g_file_load_contents_async (file, cancellable,
+      gum_quick_promise_gio_callback, gio_data);
   g_object_unref (file);
 
   return promise;
@@ -976,7 +981,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_replace_contents)
   JSValueConst plain_opts = JS_UNDEFINED;
   gboolean make_backup = FALSE;
   GFileCreateFlags create_flags = G_FILE_CREATE_REPLACE_DESTINATION;
-  GumQuickPromise * p = NULL;
+  GCancellable * cancellable = NULL;
+  gpointer gio_data = NULL;
   JSValue promise;
   GFile * file;
 
@@ -986,19 +992,19 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_replace_contents)
     return JS_EXCEPTION;
   if (!gum_quick_call_parse_options (call, options_val, &plain_opts))
     return JS_EXCEPTION;
-  if (!gum_file_parse_write_options (ctx, plain_opts, &make_backup,
+  if (!gum_file_parse_write_options (call, plain_opts, &make_backup,
       &create_flags))
     return JS_EXCEPTION;
 
   promise = gum_quick_call_new_gio_promise (call, NULL,
-      gum_quick_replace_contents_finish, NULL, NULL, NULL, &p);
-  if (p == NULL)
+      gum_quick_replace_contents_finish, NULL, NULL, NULL,
+      &cancellable, &gio_data);
+  if (gio_data == NULL)
     return promise;
 
   file = g_file_new_for_path (path);
   g_file_replace_contents_bytes_async (file, bytes, NULL, make_backup,
-      create_flags, gum_quick_promise_get_cancellable (p),
-      gum_quick_promise_gio_callback, p);
+      create_flags, cancellable, gum_quick_promise_gio_callback, gio_data);
   g_object_unref (file);
 
   return promise;
@@ -1025,7 +1031,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_open_read)
 {
   const gchar * path;
   JSValue options_val = JS_UNDEFINED;
-  GumQuickPromise * p = NULL;
+  GCancellable * cancellable = NULL;
+  gpointer gio_data = NULL;
   JSValue promise;
   GFile * file;
 
@@ -1038,15 +1045,14 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_open_read)
     const GumQuickPromiseOptions popts = { .js_options = &options_val };
     promise = gum_quick_call_new_gio_promise (call, &popts,
         gum_quick_open_read_finish, gum_quick_open_read_abort,
-        NULL, NULL, &p);
-    if (p == NULL)
+        NULL, NULL, &cancellable, &gio_data);
+    if (gio_data == NULL)
       return promise;
   }
 
   file = g_file_new_for_path (path);
-  g_file_read_async (file, G_PRIORITY_DEFAULT,
-      gum_quick_promise_get_cancellable (p),
-      gum_quick_promise_gio_callback, p);
+  g_file_read_async (file, G_PRIORITY_DEFAULT, cancellable,
+      gum_quick_promise_gio_callback, gio_data);
   g_object_unref (file);
 
   return promise;
@@ -1101,7 +1107,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_open_write)
   gboolean append = FALSE;
   gboolean make_backup = FALSE;
   GFileCreateFlags create_flags = G_FILE_CREATE_NONE;
-  GumQuickPromise * p = NULL;
+  GCancellable * cancellable = NULL;
+  gpointer gio_data = NULL;
   JSValue promise;
   GFile * file;
 
@@ -1111,8 +1118,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_open_write)
     return JS_EXCEPTION;
   if (!gum_quick_call_parse_options (call, options_val, &plain_opts))
     return JS_EXCEPTION;
-  if (!gum_quick_opt_bool (ctx, plain_opts, "append", &append) ||
-      !gum_file_parse_write_options (ctx, plain_opts, &make_backup,
+  if (!gum_quick_call_opt_bool (call, plain_opts, "append", &append) ||
+      !gum_file_parse_write_options (call, plain_opts, &make_backup,
           &create_flags))
     return JS_EXCEPTION;
   if (append && make_backup)
@@ -1126,22 +1133,21 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_file_open_write)
 
   promise = gum_quick_call_new_gio_promise (call, NULL,
       gum_quick_open_write_finish, gum_quick_open_write_abort,
-      GINT_TO_POINTER (append), NULL, &p);
-  if (p == NULL)
+      GINT_TO_POINTER (append), NULL, &cancellable, &gio_data);
+  if (gio_data == NULL)
     return promise;
 
   file = g_file_new_for_path (path);
   if (append)
   {
     g_file_append_to_async (file, create_flags, G_PRIORITY_DEFAULT,
-        gum_quick_promise_get_cancellable (p),
-        gum_quick_promise_gio_callback, p);
+        cancellable, gum_quick_promise_gio_callback, gio_data);
   }
   else
   {
     g_file_replace_async (file, NULL, make_backup, create_flags,
-        G_PRIORITY_DEFAULT, gum_quick_promise_get_cancellable (p),
-        gum_quick_promise_gio_callback, p);
+        G_PRIORITY_DEFAULT, cancellable, gum_quick_promise_gio_callback,
+        gio_data);
   }
   g_object_unref (file);
 

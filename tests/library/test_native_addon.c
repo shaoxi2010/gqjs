@@ -123,7 +123,7 @@ static JSValue fn_start_pending(GumQuickCall *call, gpointer ud) {
     st->pending_promise = p;
     st->pending_timer = g_timeout_source_new(ms);
     g_source_set_callback(st->pending_timer, on_pending_timer, st, NULL);
-    g_source_attach(st->pending_timer, gum_quick_vm_get_context(call->vm));
+    g_source_attach(st->pending_timer, gum_quick_vm_get_main_context(call->vm));
     return ret;
 }
 
@@ -134,7 +134,7 @@ static const GumQuickFuncDef k_funcs[] = {
     GUM_QUICK_FUNC_END,
 };
 
-static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
+static gboolean addon_init(GumQuickVm *vm, JSContext *ctx, JSValueConst exports,
                            gpointer *out_user_data, GError **error) {
     (void)ctx;
     (void)error;
@@ -194,7 +194,7 @@ GUM_QUICK_MODULE_DEFINE(k_def)
 
 #elif TEST_ADDON_MODE == 1
 
-static gboolean dummy_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
+static gboolean dummy_init(GumQuickVm *vm, JSContext *ctx, JSValueConst exports,
                            gpointer *out_user_data, GError **error) {
     (void)vm; (void)ctx; (void)exports; (void)out_user_data; (void)error;
     return TRUE;
@@ -214,7 +214,7 @@ GUM_API int test_addon_not_a_gum_module(void) { return 42; }
 
 #elif TEST_ADDON_MODE == 3
 
-static gboolean fail_init(GumQuickVm *vm, JSContext *ctx, JSValue exports,
+static gboolean fail_init(GumQuickVm *vm, JSContext *ctx, JSValueConst exports,
                           gpointer *out_user_data, GError **error) {
     (void)vm; (void)ctx; (void)exports; (void)out_user_data;
     g_set_error_literal(error, GUM_ERROR, GUM_ERROR_FAILED, "hardware probe failed");

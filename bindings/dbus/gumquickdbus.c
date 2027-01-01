@@ -447,7 +447,8 @@ gum_dbus_get_bus (JSContext * ctx,
 {
   GumQuickDBus * parent = _gum_quick_dbus_get_parent_module (core);
   JSValue options_val = JS_UNDEFINED;
-  GumQuickPromise * p = NULL;
+  GCancellable * cancellable = NULL;
+  gpointer gio_data = NULL;
   JSValue promise;
 
   GUMJS_MAKE_CALL (call);
@@ -461,12 +462,11 @@ gum_dbus_get_bus (JSContext * ctx,
 
   promise = gum_quick_call_new_gio_promise (call, NULL,
       gum_quick_dbus_get_finish, gum_quick_dbus_get_abort,
-      parent, NULL, &p);
-  if (p == NULL)
+      parent, NULL, &cancellable, &gio_data);
+  if (gio_data == NULL)
     return promise;
 
-  g_bus_get (bus_type, gum_quick_promise_get_cancellable (p),
-      gum_quick_promise_gio_callback, p);
+  g_bus_get (bus_type, cancellable, gum_quick_promise_gio_callback, gio_data);
   return promise;
 }
 

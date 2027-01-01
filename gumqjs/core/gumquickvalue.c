@@ -6,6 +6,8 @@
  */
 
 #include "gumquickvalue.h"
+#include "gumquickmacros.h"
+#include "gumquickvariant.h"
 
 #include <errno.h>
 #include <math.h>
@@ -759,15 +761,13 @@ _gum_quick_args_parse_va (GumQuickArgs * self,
         }
         else
         {
-          variant = gum_quick_js_to_variant (ctx, arg, &err);
-          if (JS_HasException (ctx))
+          if (!_gum_quick_js_to_variant_for_js (ctx, arg, &variant, &err))
           {
-            g_clear_error (&err);
-            g_clear_pointer (&variant, g_variant_unref);
-            goto propagate_exception;
-          }
-          if (err != NULL)
-          {
+            if (JS_HasException (ctx))
+            {
+              g_clear_error (&err);
+              goto propagate_exception;
+            }
             gum_quick_throw_error (ctx, &err);
             goto propagate_exception;
           }
@@ -2348,191 +2348,250 @@ gum_quick_bytes_view_get (JSContext * ctx,
   return TRUE;
 }
 
+static gboolean
+gum_quick_opt_lookup_prop (JSContext * ctx,
+                           JSValueConst obj,
+                           const gchar * key,
+                           JSValue * out_val)
+{
+  JSValue v;
+
+  *out_val = JS_UNDEFINED;
+  if (JS_IsNull (obj) || JS_IsUndefined (obj))
+    return TRUE;
+  if (!JS_IsObject (obj))
+  {
+    gum_quick_throw_type (ctx, "options must be an object");
+    return FALSE;
+  }
+
+  v = JS_GetPropertyStr (ctx, obj, key);
+  if (JS_IsException (v))
+    return FALSE;
+  *out_val = v;
+  return TRUE;
+}
+
 gboolean
-gum_quick_opt_bool (JSContext * ctx,
-                    JSValueConst obj,
-                    const gchar * key,
-                    gboolean * out)
+_gum_quick_args_opt_bool (GumQuickArgs * self,
+                          JSValueConst obj,
+                          const gchar * key,
+                          gboolean * out)
 {
   JSValue v;
   gboolean b;
 
-  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
+  g_return_val_if_fail (self != NULL && self->ctx != NULL && key != NULL &&
+      out != NULL, FALSE);
 
-  if (JS_IsNull (obj) || JS_IsUndefined (obj))
-    return TRUE;
-  if (!JS_IsObject (obj))
-  {
-    gum_quick_throw_type (ctx, "options must be an object");
-    return FALSE;
-  }
-
-  v = JS_GetPropertyStr (ctx, obj, key);
-  if (JS_IsException (v))
+  if (!gum_quick_opt_lookup_prop (self->ctx, obj, key, &v))
     return FALSE;
   if (!JS_IsUndefined (v) && !JS_IsNull (v))
   {
-    if (!_gum_quick_boolean_get (ctx, v, &b))
+    if (!_gum_quick_boolean_get (self->ctx, v, &b))
     {
-      JS_FreeValue (ctx, v);
+      JS_FreeValue (self->ctx, v);
       return FALSE;
     }
     *out = b;
   }
-  JS_FreeValue (ctx, v);
+  JS_FreeValue (self->ctx, v);
   return TRUE;
 }
 
 gboolean
-gum_quick_opt_int (JSContext * ctx,
-                   JSValueConst obj,
-                   const gchar * key,
-                   gint * out,
-                   gboolean * out_present)
+gum_quick_call_opt_bool (GumQuickCall * call,
+                         JSValueConst obj,
+                         const gchar * key,
+                         gboolean * out)
 {
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
+  return _gum_quick_args_opt_bool (qargs, obj, key, out);
+}
+
+gboolean
+gum_quick_call_opt_int (GumQuickCall * call,
+                        JSValueConst obj,
+                        const gchar * key,
+                        gint * out,
+                        gboolean * out_present)
+{
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
   JSValue v;
   gint n;
 
-  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
+  g_return_val_if_fail (qargs != NULL && qargs->ctx != NULL && key != NULL &&
+      out != NULL, FALSE);
 
   if (out_present != NULL)
     *out_present = FALSE;
-  if (JS_IsNull (obj) || JS_IsUndefined (obj))
-    return TRUE;
-  if (!JS_IsObject (obj))
-  {
-    gum_quick_throw_type (ctx, "options must be an object");
-    return FALSE;
-  }
-
-  v = JS_GetPropertyStr (ctx, obj, key);
-  if (JS_IsException (v))
+  if (!gum_quick_opt_lookup_prop (qargs->ctx, obj, key, &v))
     return FALSE;
   if (!JS_IsUndefined (v) && !JS_IsNull (v))
   {
-    if (!_gum_quick_int_get (ctx, v, &n))
+    if (!_gum_quick_int_get (qargs->ctx, v, &n))
     {
-      JS_FreeValue (ctx, v);
+      JS_FreeValue (qargs->ctx, v);
       return FALSE;
     }
     *out = n;
     if (out_present != NULL)
       *out_present = TRUE;
   }
-  JS_FreeValue (ctx, v);
+  JS_FreeValue (qargs->ctx, v);
   return TRUE;
 }
 
 gboolean
-gum_quick_opt_uint (JSContext * ctx,
-                    JSValueConst obj,
-                    const gchar * key,
-                    guint * out,
-                    gboolean * out_present)
+gum_quick_call_opt_uint (GumQuickCall * call,
+                         JSValueConst obj,
+                         const gchar * key,
+                         guint * out,
+                         gboolean * out_present)
 {
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
   JSValue v;
   guint n;
 
-  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
+  g_return_val_if_fail (qargs != NULL && qargs->ctx != NULL && key != NULL &&
+      out != NULL, FALSE);
 
   if (out_present != NULL)
     *out_present = FALSE;
-  if (JS_IsNull (obj) || JS_IsUndefined (obj))
-    return TRUE;
-  if (!JS_IsObject (obj))
-  {
-    gum_quick_throw_type (ctx, "options must be an object");
-    return FALSE;
-  }
-
-  v = JS_GetPropertyStr (ctx, obj, key);
-  if (JS_IsException (v))
+  if (!gum_quick_opt_lookup_prop (qargs->ctx, obj, key, &v))
     return FALSE;
   if (!JS_IsUndefined (v) && !JS_IsNull (v))
   {
-    if (!_gum_quick_uint_get (ctx, v, &n))
+    if (!_gum_quick_uint_get (qargs->ctx, v, &n))
     {
-      JS_FreeValue (ctx, v);
+      JS_FreeValue (qargs->ctx, v);
       return FALSE;
     }
     *out = n;
     if (out_present != NULL)
       *out_present = TRUE;
   }
-  JS_FreeValue (ctx, v);
+  JS_FreeValue (qargs->ctx, v);
   return TRUE;
 }
 
 gboolean
-gum_quick_opt_string (JSContext * ctx,
-                      JSValueConst obj,
-                      const gchar * key,
-                      gchar ** out)
+gum_quick_call_opt_int64 (GumQuickCall * call,
+                          JSValueConst obj,
+                          const gchar * key,
+                          gint64 * out,
+                          gboolean * out_present)
 {
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
+  JSValue v;
+  gint64 n;
+
+  g_return_val_if_fail (qargs != NULL && qargs->ctx != NULL && key != NULL &&
+      out != NULL, FALSE);
+
+  if (out_present != NULL)
+    *out_present = FALSE;
+  if (!gum_quick_opt_lookup_prop (qargs->ctx, obj, key, &v))
+    return FALSE;
+  if (!JS_IsUndefined (v) && !JS_IsNull (v))
+  {
+    if (!_gum_quick_int64_get (qargs->ctx, v, &n))
+    {
+      JS_FreeValue (qargs->ctx, v);
+      return FALSE;
+    }
+    *out = n;
+    if (out_present != NULL)
+      *out_present = TRUE;
+  }
+  JS_FreeValue (qargs->ctx, v);
+  return TRUE;
+}
+
+gboolean
+gum_quick_call_opt_string (GumQuickCall * call,
+                           JSValueConst obj,
+                           const gchar * key,
+                           const gchar ** out)
+{
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
   JSValue v;
 
-  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
+  g_return_val_if_fail (qargs != NULL && qargs->ctx != NULL && key != NULL &&
+      out != NULL, FALSE);
 
-  *out = NULL;
-  if (JS_IsNull (obj) || JS_IsUndefined (obj))
-    return TRUE;
-  if (!JS_IsObject (obj))
-  {
-    gum_quick_throw_type (ctx, "options must be an object");
-    return FALSE;
-  }
-
-  v = JS_GetPropertyStr (ctx, obj, key);
-  if (JS_IsException (v))
+  if (!gum_quick_opt_lookup_prop (qargs->ctx, obj, key, &v))
     return FALSE;
   if (!JS_IsUndefined (v) && !JS_IsNull (v))
   {
     const char * s;
-    if (!_gum_quick_string_get (ctx, v, &s))
+    if (!_gum_quick_string_get (qargs->ctx, v, &s))
     {
-      JS_FreeValue (ctx, v);
+      JS_FreeValue (qargs->ctx, v);
       return FALSE;
     }
-    *out = g_strdup (s);
-    JS_FreeCString (ctx, s);
+    gum_quick_args_free_cstring_later (qargs, s);
+    *out = s;
   }
-  JS_FreeValue (ctx, v);
+  JS_FreeValue (qargs->ctx, v);
   return TRUE;
 }
 
 gboolean
-gum_quick_opt_func (JSContext * ctx,
-                    JSValueConst obj,
-                    const gchar * key,
-                    JSValue * out)
+gum_quick_call_opt_bytes (GumQuickCall * call,
+                          JSValueConst obj,
+                          const gchar * key,
+                          GBytes ** out)
 {
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
   JSValue v;
 
-  g_return_val_if_fail (ctx != NULL && key != NULL && out != NULL, FALSE);
+  g_return_val_if_fail (qargs != NULL && qargs->ctx != NULL && key != NULL &&
+      out != NULL, FALSE);
 
-  *out = JS_UNDEFINED;
-  if (JS_IsNull (obj) || JS_IsUndefined (obj))
-    return TRUE;
-  if (!JS_IsObject (obj))
-  {
-    gum_quick_throw_type (ctx, "options must be an object");
+  if (!gum_quick_opt_lookup_prop (qargs->ctx, obj, key, &v))
     return FALSE;
+  if (!JS_IsUndefined (v) && !JS_IsNull (v))
+  {
+    GBytes * bytes = NULL;
+    if (!_gum_quick_bytes_get (qargs->ctx, v, qargs->core, &bytes))
+    {
+      JS_FreeValue (qargs->ctx, v);
+      return FALSE;
+    }
+    gum_quick_args_free_bytes_later (qargs, bytes);
+    *out = bytes;
   }
+  JS_FreeValue (qargs->ctx, v);
+  return TRUE;
+}
 
-  v = JS_GetPropertyStr (ctx, obj, key);
-  if (JS_IsException (v))
+gboolean
+gum_quick_call_opt_func (GumQuickCall * call,
+                         JSValueConst obj,
+                         const gchar * key,
+                         JSValueConst * out)
+{
+  GumQuickArgs * qargs = _gum_quick_call_get_args (call);
+  JSValue v;
+
+  g_return_val_if_fail (qargs != NULL && qargs->ctx != NULL && key != NULL &&
+      out != NULL, FALSE);
+
+  if (!gum_quick_opt_lookup_prop (qargs->ctx, obj, key, &v))
     return FALSE;
   if (JS_IsUndefined (v) || JS_IsNull (v))
   {
-    JS_FreeValue (ctx, v);
+    JS_FreeValue (qargs->ctx, v);
     return TRUE;
   }
-  if (!JS_IsFunction (ctx, v))
+  if (!JS_IsFunction (qargs->ctx, v))
   {
-    JS_FreeValue (ctx, v);
-    gum_quick_throw_type (ctx, "options.%s must be a function", key);
+    JS_FreeValue (qargs->ctx, v);
+    gum_quick_throw_type (qargs->ctx, "options.%s must be a function", key);
     return FALSE;
   }
+  gum_quick_args_free_value_later (qargs, v);
   *out = v;
   return TRUE;
 }

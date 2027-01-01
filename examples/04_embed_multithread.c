@@ -148,7 +148,8 @@ int main(void) {
 
     /* Cross-thread sync calls & async Promise settlement from coordinator thread */
     for (int i = 0; i < N_WORKERS; i++) {
-        GVariant *res = gum_quick_vm_call_va(slots[i].vm, "compute", &err, "(i)", i + 5);
+        g_autoptr(GVariant) res = NULL;
+        g_assert_true(gum_quick_vm_call_va(slots[i].vm, "compute", &res, &err, "(i)", i + 5));
         g_assert_no_error(err);
         const gchar *tid_str = NULL;
         gint sq = 0;
@@ -158,7 +159,6 @@ int main(void) {
         char exp_tid[64];
         snprintf(exp_tid, sizeof(exp_tid), "%" G_GUINT64_FORMAT, slots[i].worker_tid);
         g_assert_cmpstr(tid_str, ==, exp_tid);
-        g_variant_unref(res);
 
         char tag[32];
         snprintf(tag, sizeof(tag), "job%d", i);
@@ -168,13 +168,11 @@ int main(void) {
         g_mutex_lock(&slots[i].mutex);
         while (slots[i].pending_job == NULL)
             g_cond_wait(&slots[i].cond, &slots[i].mutex);
-        GumQuickPromise *p = slots[i].pending_job;
-        slots[i].pending_job = NULL;
+        g_autoptr(GumQuickPromise) p = g_steal_pointer(&slots[i].pending_job);
         g_mutex_unlock(&slots[i].mutex);
 
         /* Settle worker VM's Promise safely from main thread */
-        gum_quick_promise_resolve(p, g_variant_new_string("FROM_MAIN"));
-        gum_quick_promise_unref(p);
+        gum_quick_promise_resolve_va(p, "s", "FROM_MAIN");
     }
 
     /* Pump main thread's default context to receive async completion callbacks */
@@ -189,6 +187,7 @@ int main(void) {
 
         gum_quick_vm_quit(slots[i].vm);
         g_thread_join(threads[i]);
+        g_clear_pointer(&slots[i].pending_job, gum_quick_promise_unref);
         g_free(slots[i].async_reply);
         g_cond_clear(&slots[i].cond);
         g_mutex_clear(&slots[i].mutex);

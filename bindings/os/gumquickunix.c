@@ -168,9 +168,11 @@ GUMJS_DEFINE_FUNCTION (gumjs_unix_mmap)
   size_t len;
   void * mapped;
 
+  GUMJS_MAKE_CALL (call);
+
   if (!_gum_quick_args_parse (args, "s|O?", &path, &opts_val))
     return JS_EXCEPTION;
-  if (!gum_quick_opt_bool (ctx, opts_val, "readonly", &readonly))
+  if (!gum_quick_call_opt_bool (call, opts_val, "readonly", &readonly))
     return JS_EXCEPTION;
 
   /* O_NONBLOCK prevents hanging forever when opening an unconnected FIFO. */
@@ -321,7 +323,7 @@ gum_quick_unix_stream_ctor_args_parse (GumQuickArgs * args,
   }
 
   *auto_close = FALSE;
-  if (!gum_quick_opt_bool (args->ctx, options, "autoClose", auto_close))
+  if (!_gum_quick_args_opt_bool (args, options, "autoClose", auto_close))
     return FALSE;
 
   return TRUE;

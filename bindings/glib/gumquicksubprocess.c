@@ -660,12 +660,14 @@ GUMJS_DEFINE_FUNCTION (gumjs_subprocess_spawn)
   GumSubprocessHandle * handle;
   JSValue wrapper;
 
+  GUMJS_MAKE_CALL (call);
+
   if (!_gum_quick_args_parse (args, "A|O?", &argv_val, &opts_val))
     return JS_EXCEPTION;
 
   if (!JS_IsUndefined (opts_val) && !JS_IsNull (opts_val))
   {
-    if (!gum_quick_opt_bool (ctx, opts_val, "killOnDrop", &kill_on_drop))
+    if (!gum_quick_call_opt_bool (call, opts_val, "killOnDrop", &kill_on_drop))
       return JS_EXCEPTION;
   }
 
@@ -845,7 +847,7 @@ gum_quick_exec_check_done (GumQuickPromise * p)
           "subprocess output exceeded maxBuffer (%" G_GSIZE_FORMAT " bytes)",
           data->max_buffer);
     }
-    _gum_quick_promise_reject_take_error (p, &err);
+    gum_quick_promise_reject_take_error (p, &err);
     return;
   }
 
@@ -1007,8 +1009,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_subprocess_exec)
     return JS_EXCEPTION;
 
   {
-    gchar * enc = NULL;
-    if (!gum_quick_opt_string (ctx, plain_opts, "encoding", &enc))
+    const gchar * enc = NULL;
+    if (!gum_quick_call_opt_string (call, plain_opts, "encoding", &enc))
       return JS_EXCEPTION;
     if (enc != NULL)
     {
@@ -1021,10 +1023,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_subprocess_exec)
       {
         JS_ThrowTypeError (ctx,
             "invalid options.encoding '%s' (expected 'utf8' or 'binary')", enc);
-        g_free (enc);
         return JS_EXCEPTION;
       }
-      g_free (enc);
     }
   }
 
@@ -1257,7 +1257,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_subprocess_wait)
   GumQuickResource * self = NULL;
   GumSubprocessHandle * h = NULL;
   JSValue opts_val = JS_UNDEFINED;
-  GumQuickPromise * p = NULL;
+  GCancellable * cancellable = NULL;
+  gpointer gio_data = NULL;
   JSValue promise;
 
   GUMJS_MAKE_CALL (call);
@@ -1273,14 +1274,13 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_subprocess_wait)
       .js_options = &opts_val,
     };
     promise = gum_quick_call_new_gio_promise (call, &popts,
-        gum_quick_wait_finish, NULL, NULL, NULL, &p);
-    if (p == NULL)
+        gum_quick_wait_finish, NULL, NULL, NULL, &cancellable, &gio_data);
+    if (gio_data == NULL)
       return promise;
   }
 
-  g_subprocess_wait_async (h->proc,
-      gum_quick_promise_get_cancellable (p),
-      gum_quick_promise_gio_callback, p);
+  g_subprocess_wait_async (h->proc, cancellable,
+      gum_quick_promise_gio_callback, gio_data);
   return promise;
 }
 

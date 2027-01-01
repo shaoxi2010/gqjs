@@ -191,7 +191,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_bind)
   JSValue options_val = JS_UNDEFINED;
   JSValueConst plain_opts = JS_UNDEFINED;
   GSocketFamily family = G_SOCKET_FAMILY_INVALID;
-  gchar * host = NULL;
+  const gchar * host = NULL;
   guint port = 0;
   gboolean reuse_address = FALSE;
   gboolean broadcast = FALSE;
@@ -216,11 +216,12 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_bind)
 
   if (!_gum_quick_socket_reject_unix_fields (ctx, plain_opts) ||
       !_gum_quick_socket_parse_family_opt (ctx, plain_opts, &family) ||
-      !gum_quick_opt_string (ctx, plain_opts, "host", &host) ||
+      !gum_quick_call_opt_string (call, plain_opts, "host", &host) ||
       !_gum_quick_socket_opt_uint (ctx, plain_opts, "port", &port) ||
-      !gum_quick_opt_bool (ctx, plain_opts, "reuseAddress", &reuse_address) ||
-      !gum_quick_opt_bool (ctx, plain_opts, "broadcast", &broadcast) ||
-      !gum_quick_opt_bool (ctx, plain_opts, "multicastLoopback",
+      !gum_quick_call_opt_bool (call, plain_opts, "reuseAddress",
+          &reuse_address) ||
+      !gum_quick_call_opt_bool (call, plain_opts, "broadcast", &broadcast) ||
+      !gum_quick_call_opt_bool (call, plain_opts, "multicastLoopback",
           &multicast_loopback) ||
       !_gum_quick_socket_opt_uint (ctx, plain_opts, "multicastTtl",
           &multicast_ttl))
@@ -272,13 +273,10 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_socket_bind)
     g_assert (address != NULL);
   }
 
-  g_free (host);
-
   return _gum_quick_datagram_bind_perform (parent, family, address,
       reuse_address, broadcast, multicast_loopback, (gint) multicast_ttl);
 
 fail:
-  g_free (host);
   g_clear_object (&address);
   return JS_EXCEPTION;
 }
@@ -397,8 +395,9 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_send)
   GumQuickResource * self;
   GumQuickSocket * parent = _gum_quick_socket_get_module (core);
   GBytes * bytes = NULL;
-  gchar * host = NULL;
-  gchar * path = NULL;
+  const gchar * host = NULL;
+  g_autofree gchar * owned_host = NULL;
+  const gchar * path = NULL;
   guint port = 0;
   JSValue type_val = JS_NULL;
   JSValue options_val = JS_UNDEFINED;
@@ -423,21 +422,16 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_send)
       !JS_IsFunction (ctx, args->elements[1]))
   {
     JSValueConst target_obj = args->elements[1];
-    gchar * ip_fallback = NULL;
+    const gchar * ip_fallback = NULL;
     JSValue tv;
 
-    if (!gum_quick_opt_string (ctx, target_obj, "host", &host) ||
-        !gum_quick_opt_string (ctx, target_obj, "ip", &ip_fallback) ||
+    if (!gum_quick_call_opt_string (call, target_obj, "host", &host) ||
+        !gum_quick_call_opt_string (call, target_obj, "ip", &ip_fallback) ||
         !_gum_quick_socket_opt_uint (ctx, target_obj, "port", &port) ||
-        !gum_quick_opt_string (ctx, target_obj, "path", &path))
-    {
-      g_free (ip_fallback);
+        !gum_quick_call_opt_string (call, target_obj, "path", &path))
       goto fail;
-    }
     if (host == NULL && ip_fallback != NULL)
       host = ip_fallback;
-    else
-      g_free (ip_fallback);
 
     tv = JS_GetPropertyStr (ctx, target_obj, "type");
     if (JS_IsException (tv))
@@ -457,8 +451,9 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_send)
       const char * s;
       if (!_gum_quick_string_get (ctx, args->elements[1], &s))
         goto fail;
-      host = g_strdup (s);
+      owned_host = g_strdup (s);
       JS_FreeCString (ctx, s);
+      host = owned_host;
     }
     if (args->count > 2 &&
         !JS_IsNull (args->elements[2]) && !JS_IsUndefined (args->elements[2]))
@@ -515,7 +510,6 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_send)
 
   JS_FreeValue (ctx, type_val);
   type_val = JS_NULL;
-  g_clear_pointer (&path, g_free);
 
   {
     const GumQuickPromiseOptions popts = {
@@ -527,7 +521,6 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_send)
     {
       g_clear_pointer (&bytes, g_bytes_unref);
       g_clear_object (&target);
-      g_free (host);
       return promise;
     }
   }
@@ -535,10 +528,8 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_send)
   data = g_slice_new0 (GumQuickDatagramSendData);
   data->bytes = bytes;
   data->target = target;
-  data->host = (target == NULL) ? host : NULL;
+  data->host = (target == NULL) ? g_strdup (host) : NULL;
   data->port = (guint16) port;
-  if (target != NULL)
-    g_free (host);
   gum_quick_promise_set_user_data (p, data, gum_quick_datagram_send_data_free);
 
   if (data->target == NULL)
@@ -560,8 +551,6 @@ fail:
   JS_FreeValue (ctx, type_val);
   g_clear_pointer (&bytes, g_bytes_unref);
   g_clear_object (&target);
-  g_free (host);
-  g_free (path);
   return JS_EXCEPTION;
 }
 
@@ -591,7 +580,7 @@ gum_quick_datagram_send_resolve_finish (GResolver * resolver,
   {
     if (addrs != NULL)
       g_resolver_free_addresses (addrs);
-    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_reject_take_error (p, &error);
     gum_quick_promise_unref (p);
     return;
   }
@@ -604,7 +593,7 @@ gum_quick_datagram_send_resolve_finish (GResolver * resolver,
       g_resolver_free_addresses (addrs);
     g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
         "operation cancelled");
-    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_reject_take_error (p, &error);
     gum_quick_promise_unref (p);
     return;
   }
@@ -625,7 +614,7 @@ gum_quick_datagram_send_resolve_finish (GResolver * resolver,
     g_resolver_free_addresses (addrs);
     g_set_error (&error, G_IO_ERROR, G_IO_ERROR_HOST_NOT_FOUND,
         "unable to resolve host '%s' for socket address family", data->host);
-    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_reject_take_error (p, &error);
     gum_quick_promise_unref (p);
     return;
   }
@@ -638,8 +627,7 @@ gum_quick_datagram_send_resolve_finish (GResolver * resolver,
 
 static gboolean
 gum_quick_datagram_send_attempt (GumQuickPromise * p,
-                                 GSocket * sock,
-                                 gboolean from_source)
+                                 GSocket * sock)
 {
   GumQuickDatagramSendData * data = gum_quick_promise_get_user_data (p);
   GCancellable * cancel = gum_quick_promise_get_cancellable (p);
@@ -650,9 +638,7 @@ gum_quick_datagram_send_attempt (GumQuickPromise * p,
 
   if (g_cancellable_set_error_if_cancelled (cancel, &error))
   {
-    _gum_quick_promise_reject_take_error (p, &error);
-    if (!from_source)
-      gum_quick_promise_unref (p);
+    gum_quick_promise_reject_take_error (p, &error);
     return FALSE;
   }
 
@@ -666,28 +652,27 @@ gum_quick_datagram_send_attempt (GumQuickPromise * p,
 
   if (error != NULL)
   {
-    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_reject_take_error (p, &error);
   }
   else if (p->core != NULL && p->core->ctx != NULL)
   {
     gum_quick_promise_resolve_js (p,
         JS_NewInt64 (p->core->ctx, (int64_t) sent));
   }
-  if (!from_source)
-    gum_quick_promise_unref (p);
   return FALSE;
 }
 
 static void
 gum_quick_datagram_send_try_now (GumQuickPromise * p)
 {
-  GSocket * sock = G_SOCKET (p->resource->handle);
+  g_autoptr (GumQuickPromise) owned = p;
+  GSocket * sock = G_SOCKET (owned->resource->handle);
 
-  if (gum_quick_datagram_send_attempt (p, sock, FALSE))
+  if (gum_quick_datagram_send_attempt (owned, sock))
   {
     GSource * src = g_socket_create_source (sock, G_IO_OUT,
-        gum_quick_promise_get_cancellable (p));
-    gum_quick_promise_watch_source (p, src,
+        gum_quick_promise_get_cancellable (owned));
+    gum_quick_promise_watch_source (owned, src,
         gum_quick_datagram_send_on_ready, NULL, NULL);
   }
 }
@@ -700,13 +685,13 @@ gum_quick_datagram_send_on_ready (GumQuickPromise * p,
   GSocket * sock = G_SOCKET (p->resource->handle);
   (void) ctx;
   (void) user_data;
-  return gum_quick_datagram_send_attempt (p, sock, TRUE)
+  return gum_quick_datagram_send_attempt (p, sock)
       ? G_SOURCE_CONTINUE
       : G_SOURCE_REMOVE;
 }
 
 static gboolean gum_quick_datagram_receive_attempt (GSocket * socket,
-    GumQuickPromise * p, JSContext * ctx, gboolean from_source);
+    GumQuickPromise * p, JSContext * ctx);
 
 GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_receive)
 {
@@ -714,7 +699,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_receive)
   gsize max_size = GUM_DATAGRAM_DEFAULT_MAX_SIZE;
   JSValue options_val = JS_UNDEFINED;
   guint8 * buf;
-  GumQuickPromise * p = NULL;
+  g_autoptr (GumQuickPromise) p = NULL;
   GumQuickDatagramReceiveData * data;
   JSValue promise;
 
@@ -765,7 +750,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_datagram_socket_receive)
 
   {
     GSocket * sock = G_SOCKET (self->handle);
-    if (gum_quick_datagram_receive_attempt (sock, p, ctx, FALSE))
+    if (gum_quick_datagram_receive_attempt (sock, p, ctx))
     {
       GSource * src = g_socket_create_source (sock, G_IO_IN,
           gum_quick_promise_get_cancellable (p));
@@ -831,8 +816,7 @@ gum_quick_datagram_receive_build (JSContext * ctx,
 static gboolean
 gum_quick_datagram_receive_attempt (GSocket * socket,
                                     GumQuickPromise * p,
-                                    JSContext * ctx,
-                                    gboolean from_source)
+                                    JSContext * ctx)
 {
   GumQuickDatagramReceiveData * data = gum_quick_promise_get_user_data (p);
   GCancellable * cancel = gum_quick_promise_get_cancellable (p);
@@ -844,9 +828,7 @@ gum_quick_datagram_receive_attempt (GSocket * socket,
 
   if (g_cancellable_set_error_if_cancelled (cancel, &error))
   {
-    _gum_quick_promise_reject_take_error (p, &error);
-    if (!from_source)
-      gum_quick_promise_unref (p);
+    gum_quick_promise_reject_take_error (p, &error);
     return FALSE;
   }
 
@@ -862,7 +844,7 @@ gum_quick_datagram_receive_attempt (GSocket * socket,
   if (error != NULL)
   {
     g_clear_object (&from);
-    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_reject_take_error (p, &error);
   }
   else
   {
@@ -883,8 +865,6 @@ gum_quick_datagram_receive_attempt (GSocket * socket,
       gum_quick_promise_resolve_js (p, val);
   }
 
-  if (!from_source)
-    gum_quick_promise_unref (p);
   return FALSE;
 }
 
@@ -895,7 +875,7 @@ gum_quick_datagram_receive_on_ready (GumQuickPromise * p,
 {
   GSocket * sock = G_SOCKET (p->resource->handle);
   (void) user_data;
-  return gum_quick_datagram_receive_attempt (sock, p, ctx, TRUE)
+  return gum_quick_datagram_receive_attempt (sock, p, ctx)
       ? G_SOURCE_CONTINUE
       : G_SOURCE_REMOVE;
 }

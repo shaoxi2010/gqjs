@@ -93,7 +93,8 @@ static void test_soabi_multiarch(const char *ok_so,
             "soabi_meta.mjs", &err));
         g_assert_no_error(err);
 
-        GVariant *meta = gum_quick_vm_get_global(vm, "meta", &err);
+        g_autoptr(GVariant) meta = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "meta", &meta, &err));
         g_assert_no_error(err);
         const gchar *js_soabi = NULL, *js_ext = NULL;
         gint v = 0;
@@ -103,7 +104,6 @@ static void test_soabi_multiarch(const char *ok_so,
         g_assert_cmpstr(js_soabi, ==, soabi);
         g_assert_cmpstr(js_ext, ==, ext_suffix);
         g_assert_cmpint(v, ==, 41);
-        g_variant_unref(meta);
 
         gum_quick_vm_close(vm);
         gum_quick_vm_unref(vm);
@@ -204,7 +204,8 @@ static void test_soabi_multiarch(const char *ok_so,
         g_assert_true(gum_quick_vm_exec(vm, src, entry_path, &err));
         g_assert_no_error(err);
 
-        GVariant *r = gum_quick_vm_get_global(vm, "soabiRes", &err);
+        g_autoptr(GVariant) r = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "soabiRes", &r, &err));
         g_assert_no_error(err);
         gboolean singleton = FALSE, pref_ok = FALSE, legacy_same = FALSE, dirpkg_same = FALSE;
         gint multi_cnt = 0, hybrid_val = 0, sensor_val = 0;
@@ -215,7 +216,6 @@ static void test_soabi_multiarch(const char *ok_so,
         g_assert_true(g_variant_lookup(r, "dirpkgSame", "b", &dirpkg_same) && dirpkg_same);
         g_assert_true(g_variant_lookup(r, "hybridVal", "i", &hybrid_val) && hybrid_val == 9);
         g_assert_true(g_variant_lookup(r, "sensorVal", "i", &sensor_val) && sensor_val == 11);
-        g_variant_unref(r);
 
         /* Bare subpath traversal must be rejected */
         g_assert_false(gum_quick_vm_exec(vm, "import x from 'hw/../multi';", entry_path, &err));
@@ -268,10 +268,10 @@ static void test_soabi_multiarch(const char *ok_so,
             "globalThis.hostLoaded = (HostMulti.bump(1) === 1) && (HostDirPkg.bump(2) === 2) && (HostSensor.bump(3) === 3);",
             "host_soabi.js", &err));
         g_assert_no_error(err);
-        GVariant *hl = gum_quick_vm_get_global(vm, "hostLoaded", &err);
+        g_autoptr(GVariant) hl = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "hostLoaded", &hl, &err));
         g_assert_no_error(err);
         g_assert_true(g_variant_get_boolean(hl));
-        g_variant_unref(hl);
 
         gum_quick_vm_close(vm);
         gum_quick_vm_unref(vm);
@@ -351,7 +351,8 @@ int main(int argc, char **argv) {
         g_assert_no_error(err);
         g_free(src_bare);
 
-        GVariant *res = gum_quick_vm_get_global(vm, "res", &err);
+        g_autoptr(GVariant) res = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "res", &res, &err));
         g_assert_no_error(err);
         gboolean same = FALSE;
         gint b1 = 0, b2 = 0, id = 0;
@@ -359,7 +360,6 @@ int main(int argc, char **argv) {
         g_assert_true(g_variant_lookup(res, "b1", "i", &b1) && b1 == 5);
         g_assert_true(g_variant_lookup(res, "b2", "i", &b2) && b2 == 99);
         g_assert_true(g_variant_lookup(res, "id", "i", &id) && id == 1);
-        g_variant_unref(res);
 
         gum_quick_vm_close(vm);
         gum_quick_vm_unref(vm);
@@ -407,10 +407,10 @@ int main(int argc, char **argv) {
             "preloaded.mjs", &err));
         g_assert_no_error(err);
 
-        GVariant *ok = gum_quick_vm_get_global(vm, "preloadedOk", &err);
+        g_autoptr(GVariant) ok = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "preloadedOk", &ok, &err));
         g_assert_no_error(err);
         g_assert_true(g_variant_get_boolean(ok));
-        g_variant_unref(ok);
 
         /* Non-preloaded .so is STILL blocked under DISABLED policy */
         gchar *src_other = g_strdup_printf("import x from '%s';", bad_abi_so);
@@ -465,13 +465,13 @@ int main(int argc, char **argv) {
         g_assert_cmpint(finalizes, ==, 3);
 
         /* vm2 remains completely healthy and isolated */
-        GVariant *s2 = gum_quick_vm_get_global(vm2, "s2", &err);
+        g_autoptr(GVariant) s2 = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm2, "s2", &s2, &err));
         g_assert_no_error(err);
         gint cnt2 = 0;
         const gchar *av = NULL;
         g_assert_true(g_variant_lookup(s2, "cnt", "i", &cnt2) && cnt2 == 7);
         g_assert_true(g_variant_lookup(s2, "asyncVal", "&s", &av) && g_strcmp0(av, "TIMER_DONE") == 0);
-        g_variant_unref(s2);
 
         gum_quick_vm_close(vm2);
         gum_quick_vm_unref(vm2);

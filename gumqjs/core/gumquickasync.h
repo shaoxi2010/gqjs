@@ -103,8 +103,6 @@ G_GNUC_INTERNAL void _gum_quick_async_finalize (GumQuickAsyncState * self);
 /* Internal helpers for bindings/ & eval/dbus */
 G_GNUC_INTERNAL gboolean _gum_quick_promise_has_user_cancel (
     const GumQuickPromise * self);
-G_GNUC_INTERNAL void _gum_quick_promise_reject_take_error (
-    GumQuickPromise * self, GError ** error);
 G_GNUC_INTERNAL GumQuickAwaitResult _gum_quick_promise_await (JSContext * ctx,
     JSValueConst val, GumQuickPromiseSettledFunc on_settled,
     GumQuickPromiseAbandonedFunc on_abandoned, gpointer user_data);

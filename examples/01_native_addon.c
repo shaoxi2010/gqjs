@@ -133,14 +133,21 @@ static JSValue channel_stats(GumQuickCall *call, gpointer ud) {
     if (!gum_quick_call_unwrap_resource(call, &k_channel_class, FALSE, &res, (gpointer *)&ch))
         return JS_EXCEPTION;
 
-    const char *keys[] = { "name", "count", "avg", "closed" };
-    JSValue vals[] = {
-        JS_NewString(call->ctx, ch->name),
-        JS_NewInt32(call->ctx, ch->count),
-        JS_NewFloat64(call->ctx, ch->count > 0 ? ch->sum / ch->count : 0.0),
-        JS_NewBool(call->ctx, !gum_quick_resource_is_open(res)),
-    };
-    return JS_NewObjectFromStr(call->ctx, 4, keys, vals);
+    g_auto(GumQuickJsVal) obj = gum_quick_js_val_new(call->ctx, JS_NewObject(call->ctx));
+    if (JS_IsException(obj.val))
+        return JS_EXCEPTION;
+
+    JSValue name_val = JS_NewString(call->ctx, ch->name);
+    if (JS_IsException(name_val) ||
+        JS_SetPropertyStr(call->ctx, obj.val, "name", name_val) < 0 ||
+        JS_SetPropertyStr(call->ctx, obj.val, "count", JS_NewInt32(call->ctx, ch->count)) < 0 ||
+        JS_SetPropertyStr(call->ctx, obj.val, "avg",
+            JS_NewFloat64(call->ctx, ch->count > 0 ? ch->sum / ch->count : 0.0)) < 0 ||
+        JS_SetPropertyStr(call->ctx, obj.val, "closed",
+            JS_NewBool(call->ctx, !gum_quick_resource_is_open(res))) < 0)
+        return JS_EXCEPTION;
+
+    return gum_quick_js_val_steal(&obj);
 }
 
 static const GumQuickFuncDef k_channel_methods[] = {
@@ -167,7 +174,7 @@ static JSValue addon_add(GumQuickCall *call, gpointer ud) {
         return JS_EXCEPTION;
     if (__builtin_add_overflow(a, b, &sum))
         return gum_quick_call_throw(call, "64-bit signed integer overflow");
-    return gum_quick_variant_take_to_js(call->ctx, g_variant_new_int64(sum));
+    return gum_quick_variant_to_js(call->ctx, g_variant_new_int64(sum));
 }
 
 static JSValue addon_fnv1a(GumQuickCall *call, gpointer ud) {
@@ -194,8 +201,7 @@ static gboolean sensor_job_complete(GumQuickPromise *promise, JSContext *ctx,
     if (channel[0] == '\0' || g_strcmp0(channel, "offline") == 0) {
         GError *err = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
                                   "sensor channel '%s' is offline", channel);
-        gum_quick_promise_reject(promise, err);
-        g_error_free(err);
+        gum_quick_promise_reject_take_error(promise, &err);
         return G_SOURCE_REMOVE;
     }
 
@@ -217,14 +223,8 @@ static JSValue addon_read_sensor_async(GumQuickCall *call, gpointer ud) {
         return JS_EXCEPTION;
 
     const GumQuickPromiseOptions popts = { .js_options = &opts };
-    GumQuickPromise *promise = NULL;
-    JSValue js_promise = gum_quick_call_new_promise(call, &popts, &promise);
-    if (promise == NULL)
-        return js_promise;
-
-    gum_quick_promise_watch_source(promise, g_timeout_source_new(delay_ms),
-                                   sensor_job_complete, g_strdup(channel), g_free);
-    return js_promise;
+    return gum_quick_call_watch_source(call, &popts, g_timeout_source_new(delay_ms),
+                                       sensor_job_complete, g_strdup(channel), g_free);
 }
 
 static const GumQuickFuncDef k_addon_funcs[] = {

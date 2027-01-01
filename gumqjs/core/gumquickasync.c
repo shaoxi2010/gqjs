@@ -12,6 +12,7 @@
 #include "gumquickvm-priv.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <string.h>
 
 /* ── Internal Structs ────────────────────────────────────────────────────── */
@@ -104,7 +105,7 @@ static void gum_quick_promise_abandon_job_free (gpointer data);
 static void gum_quick_promise_do_abandon (GumQuickVm * vm, gpointer data);
 static void gum_quick_promise_settle_job_free (gpointer data);
 static void gum_quick_promise_schedule_settle (GumQuickPromise * self,
-    gboolean is_resolve, GVariant * value, GBytes * bytes,
+    gboolean is_resolve, GVariant * value, GBytes * bytes, gboolean take_bytes,
     const GError * error, const gchar * error_message);
 static void gum_quick_promise_settle_js_sync (GumQuickPromise * self,
     gboolean is_resolve, JSValue value, GError ** error,
@@ -538,8 +539,6 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_sleep)
   double ms = 0.0;
   JSValueConst options_val = JS_UNDEFINED;
   GumQuickPromiseOptions popts = { 0 };
-  GumQuickPromise * p = NULL;
-  JSValue promise;
   guint delay;
 
   GUMJS_MAKE_CALL (call);
@@ -559,14 +558,9 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_sleep)
     options_val = args->elements[1];
 
   popts.js_options = &options_val;
-  promise = gum_quick_call_new_promise (call, &popts, &p);
-  if (p == NULL)
-    return promise;
-
   delay = (ms >= (double) G_MAXINT32) ? (guint) G_MAXINT32 : (guint) trunc (ms);
-  gum_quick_promise_watch_source (p, g_timeout_source_new (delay),
+  return gum_quick_call_watch_source (call, &popts, g_timeout_source_new (delay),
       gum_quick_sleep_on_timeout, NULL, NULL);
-  return promise;
 }
 
 /* ── Async Subsystem Lifecycle ───────────────────────────────────────────── */
@@ -1377,7 +1371,7 @@ gum_quick_promise_watch_on_cancel (GumQuickSource * source,
     g_atomic_int_inc (&p->mem_refs);
     g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
         "operation cancelled");
-    _gum_quick_promise_reject_take_error (p, &error);
+    gum_quick_promise_reject_take_error (p, &error);
     gum_quick_promise_source_watch_clear (p);
     gum_quick_promise_mem_unref (p);
   }
@@ -1396,7 +1390,7 @@ gum_quick_promise_watch_data_free (gpointer data)
 
 void
 gum_quick_promise_watch_source (GumQuickPromise * self,
-                                GSource * source,
+                                GSource * take_source,
                                 GumQuickPromiseSourceFunc func,
                                 gpointer user_data,
                                 GDestroyNotify user_data_destroy)
@@ -1404,36 +1398,136 @@ gum_quick_promise_watch_source (GumQuickPromise * self,
   GumQuickPromiseWatchData * wd;
   GumQuickSource * sw;
 
-  if (self == NULL || source == NULL || func == NULL ||
+  if (self == NULL || take_source == NULL || func == NULL ||
       self->source_watch != NULL || self->js_detached ||
+      g_atomic_int_get (&self->state) != GUM_PROMISE_PENDING ||
       self->core == NULL || self->core->vm == NULL)
   {
-    if (source != NULL)
+    if (take_source != NULL)
     {
-      g_source_destroy (source);
-      g_source_unref (source);
+      g_source_destroy (take_source);
+      g_source_unref (take_source);
     }
     if (user_data_destroy != NULL)
       user_data_destroy (user_data);
-    if (self != NULL)
-      gum_quick_promise_unref (self);
     return;
   }
 
   wd = g_slice_new0 (GumQuickPromiseWatchData);
-  wd->promise = self; /* takes caller's 1 user_ref */
+  wd->promise = gum_quick_promise_ref (self);
   wd->func = func;
   wd->user_data = user_data;
   wd->user_data_destroy = user_data_destroy;
 
   /* Exclusively owned by GumQuickPromise (track_in_loop = FALSE) so Async.flush
    * governs teardown cleanly; keep_alive = FALSE since Promise already pins usage_count. */
-  sw = _gum_quick_source_attach_internal (self->core->vm, source,
+  sw = _gum_quick_source_attach_internal (self->core->vm, take_source,
       gum_quick_promise_get_cancellable (self), FALSE, FALSE,
       gum_quick_promise_watch_cb, gum_quick_promise_watch_on_cancel,
       wd, gum_quick_promise_watch_data_free);
   if (sw != NULL)
-    self->source_watch = sw;
+  {
+    if (self->js_detached)
+    {
+      gum_quick_source_destroy (sw);
+      gum_quick_source_unref (sw);
+    }
+    else
+    {
+      self->source_watch = sw;
+    }
+  }
+}
+
+JSValue
+gum_quick_call_watch_source (GumQuickCall * call,
+                             const GumQuickPromiseOptions * options,
+                             GSource * take_source,
+                             GumQuickPromiseSourceFunc func,
+                             gpointer user_data,
+                             GDestroyNotify user_data_destroy)
+{
+  g_autoptr (GumQuickPromise) p = NULL;
+  JSValue js_promise;
+
+  if (call == NULL || call->vm == NULL || take_source == NULL || func == NULL)
+  {
+    if (take_source != NULL)
+    {
+      g_source_destroy (take_source);
+      g_source_unref (take_source);
+    }
+    if (user_data_destroy != NULL)
+      user_data_destroy (user_data);
+    g_return_val_if_reached (JS_EXCEPTION);
+  }
+
+  js_promise = gum_quick_call_new_promise (call, options, &p);
+  if (p == NULL)
+  {
+    g_source_destroy (take_source);
+    g_source_unref (take_source);
+    if (user_data_destroy != NULL)
+      user_data_destroy (user_data);
+    return js_promise;
+  }
+
+  gum_quick_promise_watch_source (p, take_source, func, user_data,
+      user_data_destroy);
+  return js_promise;
+}
+
+void
+gum_quick_promise_discard (GumQuickPromise * self,
+                           JSValue take_js_promise)
+{
+  GumQuickVm * vm;
+  GumQuickResource * serial_res = NULL;
+  gboolean detached = FALSE;
+
+  g_return_if_fail (self != NULL);
+
+  vm = _gum_quick_vm_anchor_get (self->vm_anchor);
+  if (vm == NULL)
+    return;
+
+  if (!_gum_quick_vm_is_on_js_thread (vm))
+  {
+    gum_quick_vm_unref (vm);
+    g_critical ("gum_quick_promise_discard() must be called on the VM JS thread");
+    return;
+  }
+
+  detached = g_atomic_int_compare_and_exchange (&self->state,
+      GUM_PROMISE_PENDING, GUM_PROMISE_DETACHED);
+  if (detached)
+  {
+    g_atomic_int_inc (&self->mem_refs);
+    gum_quick_promise_source_watch_clear (self);
+  }
+
+  if (!g_atomic_int_get (&vm->unloaded) && vm->ctx != NULL)
+  {
+    GumQuickCore * core = &vm->core;
+    GumQuickScope scope;
+
+    _gum_quick_scope_enter (&scope, core);
+    JS_FreeValue (core->ctx, take_js_promise);
+    if (detached)
+    {
+      serial_res = gum_quick_promise_take_serial_slot (self);
+      gum_quick_promise_js_detach (self, core);
+    }
+    _gum_quick_scope_leave (&scope);
+  }
+
+  if (detached)
+  {
+    gum_quick_promise_mem_unref (self);
+    gum_quick_promise_advance_serial_slot (vm, serial_res);
+  }
+
+  gum_quick_vm_unref (vm);
 }
 
 /* ── Settlement & Abandonment ────────────────────────────────────────────── */
@@ -1685,6 +1779,7 @@ gum_quick_promise_schedule_settle (GumQuickPromise * self,
                                    gboolean is_resolve,
                                    GVariant * value,
                                    GBytes * bytes,
+                                   gboolean take_bytes,
                                    const GError * error,
                                    const gchar * error_message)
 {
@@ -1696,6 +1791,8 @@ gum_quick_promise_schedule_settle (GumQuickPromise * self,
   if (self == NULL)
   {
     g_clear_pointer (&value, g_variant_unref);
+    if (take_bytes)
+      g_clear_pointer (&bytes, g_bytes_unref);
     return;
   }
 
@@ -1703,6 +1800,8 @@ gum_quick_promise_schedule_settle (GumQuickPromise * self,
       GUM_PROMISE_PENDING, GUM_PROMISE_SETTLING))
   {
     g_clear_pointer (&value, g_variant_unref);
+    if (take_bytes)
+      g_clear_pointer (&bytes, g_bytes_unref);
     return;
   }
 
@@ -1711,6 +1810,8 @@ gum_quick_promise_schedule_settle (GumQuickPromise * self,
   {
     g_clear_pointer (&vm, gum_quick_vm_unref);
     g_clear_pointer (&value, g_variant_unref);
+    if (take_bytes)
+      g_clear_pointer (&bytes, g_bytes_unref);
     return;
   }
 
@@ -1734,6 +1835,8 @@ gum_quick_promise_schedule_settle (GumQuickPromise * self,
     g_clear_error (&err_copy);
     g_free (msg_copy);
     g_clear_pointer (&value, g_variant_unref);
+    if (take_bytes)
+      g_clear_pointer (&bytes, g_bytes_unref);
   }
   else
   {
@@ -1743,7 +1846,9 @@ gum_quick_promise_schedule_settle (GumQuickPromise * self,
     job->is_resolve = is_resolve;
     job->js_value = JS_UNDEFINED;
     job->value = value;
-    job->bytes = (bytes != NULL) ? g_bytes_ref (bytes) : NULL;
+    job->bytes = (bytes != NULL)
+        ? (take_bytes ? bytes : g_bytes_ref (bytes))
+        : NULL;
     job->error = (error != NULL) ? g_error_copy (error) : NULL;
     job->error_message = (error == NULL) ? g_strdup (error_message) : NULL;
     _gum_quick_vm_post_job (vm, gum_quick_promise_do_settle, job,
@@ -1757,14 +1862,40 @@ void
 gum_quick_promise_resolve (GumQuickPromise * self,
                            GVariant * value)
 {
-  gum_quick_promise_schedule_settle (self, TRUE, value, NULL, NULL, NULL);
+  gum_quick_promise_schedule_settle (self, TRUE, value, NULL, FALSE, NULL, NULL);
+}
+
+void
+gum_quick_promise_resolve_va (GumQuickPromise * self,
+                              const gchar * format,
+                              ...)
+{
+  GVariant * value = NULL;
+
+  if (format != NULL && format[0] != '\0')
+  {
+    va_list ap;
+    va_start (ap, format);
+    value = g_variant_new_va (format, NULL, &ap);
+    va_end (ap);
+  }
+
+  gum_quick_promise_resolve (self, value);
 }
 
 void
 gum_quick_promise_resolve_bytes (GumQuickPromise * self,
                                  GBytes * value)
 {
-  gum_quick_promise_schedule_settle (self, TRUE, NULL, value, NULL, NULL);
+  gum_quick_promise_schedule_settle (self, TRUE, NULL, value, FALSE, NULL, NULL);
+}
+
+void
+gum_quick_promise_resolve_take_bytes (GumQuickPromise * self,
+                                      GBytes * take_value)
+{
+  gum_quick_promise_schedule_settle (self, TRUE, NULL, take_value, TRUE, NULL,
+      NULL);
 }
 
 static void
@@ -1854,7 +1985,7 @@ void
 gum_quick_promise_reject (GumQuickPromise * self,
                           const GError * error)
 {
-  gum_quick_promise_schedule_settle (self, FALSE, NULL, NULL, error,
+  gum_quick_promise_schedule_settle (self, FALSE, NULL, NULL, FALSE, error,
       (error == NULL) ? "operation failed" : NULL);
 }
 
@@ -1862,7 +1993,8 @@ void
 gum_quick_promise_reject_literal (GumQuickPromise * self,
                                   const gchar * message)
 {
-  gum_quick_promise_schedule_settle (self, FALSE, NULL, NULL, NULL, message);
+  gum_quick_promise_schedule_settle (self, FALSE, NULL, NULL, FALSE, NULL,
+      message);
 }
 
 void
@@ -1873,10 +2005,32 @@ gum_quick_promise_reject_js (GumQuickPromise * self,
 }
 
 void
-_gum_quick_promise_reject_take_error (GumQuickPromise * self,
-                                      GError ** error)
+gum_quick_promise_reject_take_error (GumQuickPromise * self,
+                                     GError ** error)
 {
-  gum_quick_promise_settle_js_sync (self, FALSE, JS_UNDEFINED, error, FALSE);
+  GError * taken = (error != NULL) ? g_steal_pointer (error) : NULL;
+  GumQuickVm * vm;
+
+  if (self == NULL)
+  {
+    g_clear_error (&taken);
+    return;
+  }
+
+  vm = _gum_quick_vm_anchor_get (self->vm_anchor);
+  if (vm != NULL && _gum_quick_vm_is_on_js_thread (vm))
+  {
+    gum_quick_vm_unref (vm);
+    if (taken != NULL)
+      gum_quick_promise_settle_js_sync (self, FALSE, JS_UNDEFINED, &taken, FALSE);
+    else
+      gum_quick_promise_reject_literal (self, "operation failed");
+    return;
+  }
+  g_clear_pointer (&vm, gum_quick_vm_unref);
+
+  gum_quick_promise_reject (self, taken);
+  g_clear_error (&taken);
 }
 
 /* ── Layer 0: Generalized FLAG_SERIALIZED Async Scheduler ────────────────── */
@@ -1908,7 +2062,7 @@ gum_quick_serial_op_cancel_queued (GumQuickSerialOp * op)
 
   g_set_error_literal (&err, G_IO_ERROR, G_IO_ERROR_CANCELLED,
       "operation cancelled");
-  _gum_quick_promise_reject_take_error (op->promise, &err);
+  gum_quick_promise_reject_take_error (op->promise, &err);
   gum_quick_promise_unref (op->promise);
   g_clear_pointer (&op->resource, gum_quick_resource_unref);
   g_slice_free (GumQuickSerialOp, op);
@@ -2401,18 +2555,21 @@ gum_quick_call_new_gio_promise (GumQuickCall * call,
                                 GumQuickGioAbortFunc abort_fn,
                                 gpointer op_data,
                                 GDestroyNotify op_data_destroy,
-                                GumQuickPromise ** out_promise)
+                                GCancellable ** out_cancellable,
+                                gpointer * out_gio_data)
 {
   GumQuickPromiseOptions eff = { 0 };
   GumQuickPromise * p = NULL;
   JSValue js_promise;
   GumQuickGioOp * gio;
 
-  if (out_promise != NULL)
-    *out_promise = NULL;
+  if (out_cancellable != NULL)
+    *out_cancellable = NULL;
+  if (out_gio_data != NULL)
+    *out_gio_data = NULL;
 
   if (call == NULL || call->vm == NULL || finish_fn == NULL ||
-      out_promise == NULL)
+      out_gio_data == NULL)
   {
     if (op_data_destroy != NULL)
       op_data_destroy (op_data);
@@ -2439,7 +2596,9 @@ gum_quick_call_new_gio_promise (GumQuickCall * call,
   gio->abort_fn = abort_fn;
   p->gio_op = gio;
 
-  *out_promise = p;
+  if (out_cancellable != NULL)
+    *out_cancellable = gum_quick_promise_get_cancellable (p);
+  *out_gio_data = p;
   return js_promise;
 }
 
@@ -2604,7 +2763,7 @@ gum_quick_thread_job_on_ready (GObject * source_object,
         g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
             "VM is unloading");
       }
-      _gum_quick_promise_reject_take_error (p, &error);
+      gum_quick_promise_reject_take_error (p, &error);
     }
 
     gum_quick_promise_unref (p);

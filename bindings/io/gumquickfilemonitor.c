@@ -268,17 +268,19 @@ GUMJS_DEFINE_FUNCTION (gumjs_watch_file)
   GumQuickResource * res;
   JSValue wrapper;
 
+  GUMJS_MAKE_CALL (call);
+
   if (core->flushing)
     return _gum_quick_throw_literal (ctx, "VM is unloading");
 
   if (!_gum_quick_args_parse (args, "sF|O?", &path, &callback, &opts_val))
     return JS_EXCEPTION;
 
-  if (!gum_quick_opt_bool (ctx, opts_val, "watchMoves", &watch_moves) ||
-      !gum_quick_opt_bool (ctx, opts_val, "watchHardLinks",
+  if (!gum_quick_call_opt_bool (call, opts_val, "watchMoves", &watch_moves) ||
+      !gum_quick_call_opt_bool (call, opts_val, "watchHardLinks",
           &watch_hard_links) ||
-      !gum_quick_opt_bool (ctx, opts_val, "watchMounts", &watch_mounts) ||
-      !gum_quick_opt_int (ctx, opts_val, "rateLimit", &rate_limit,
+      !gum_quick_call_opt_bool (call, opts_val, "watchMounts", &watch_mounts) ||
+      !gum_quick_call_opt_int (call, opts_val, "rateLimit", &rate_limit,
           &has_rate_limit))
     return JS_EXCEPTION;
 

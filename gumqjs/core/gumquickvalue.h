@@ -123,6 +123,8 @@ G_GNUC_INTERNAL gboolean _gum_quick_bytes_parse (JSContext * ctx,
 
 G_GNUC_INTERNAL gboolean _gum_quick_boolean_get (JSContext * ctx,
     JSValueConst val, gboolean * b);
+G_GNUC_INTERNAL gboolean _gum_quick_args_opt_bool (GumQuickArgs * self,
+    JSValueConst obj, const gchar * key, gboolean * out);
 
 G_GNUC_INTERNAL gboolean _gum_quick_int_get (JSContext * ctx, JSValueConst val,
     gint * i);

@@ -298,7 +298,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_listen)
   JSValue options_val = JS_UNDEFINED;
   JSValueConst plain_opts = JS_UNDEFINED;
   GUnixSocketAddressType type = G_UNIX_SOCKET_ADDRESS_PATH;
-  gchar * path = NULL;
+  const gchar * path = NULL;
   const gchar * effective_path = NULL;
   guint backlog = GUM_SOCKET_DEFAULT_BACKLOG;
   GumQuickTlsConfig * tls_cfg = NULL;
@@ -321,7 +321,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_listen)
     return JS_EXCEPTION;
 
   if (!gum_quick_unix_socket_parse_type_opt (ctx, plain_opts, &type) ||
-      !gum_quick_opt_string (ctx, plain_opts, "path", &path) ||
+      !gum_quick_call_opt_string (call, plain_opts, "path", &path) ||
       !_gum_quick_socket_opt_uint (ctx, plain_opts, "backlog", &backlog) ||
       !_gum_quick_socket_parse_tls_opt (ctx, plain_opts, TRUE, &tls_cfg))
     goto fail;
@@ -338,11 +338,9 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_listen)
 
   result = _gum_quick_socket_listen_perform (parent, address, 0, effective_path,
       (gint) backlog, tls_cfg);
-  g_free (path);
   return result;
 
 fail:
-  g_free (path);
   g_clear_object (&address);
   _gum_quick_tls_config_unref (tls_cfg);
   return JS_EXCEPTION;
@@ -354,7 +352,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_connect)
   JSValue options_val = JS_UNDEFINED;
   JSValueConst plain_opts = JS_UNDEFINED;
   GUnixSocketAddressType type = G_UNIX_SOCKET_ADDRESS_PATH;
-  gchar * path = NULL;
+  const gchar * path = NULL;
   GumQuickTlsConfig * tls_cfg = NULL;
   GSocketAddress * address = NULL;
   JSValue promise;
@@ -375,7 +373,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_connect)
     return JS_EXCEPTION;
 
   if (!gum_quick_unix_socket_parse_type_opt (ctx, plain_opts, &type) ||
-      !gum_quick_opt_string (ctx, plain_opts, "path", &path) ||
+      !gum_quick_call_opt_string (call, plain_opts, "path", &path) ||
       !_gum_quick_socket_parse_tls_opt (ctx, plain_opts, FALSE, &tls_cfg))
     goto fail;
 
@@ -383,13 +381,11 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_connect)
   if (address == NULL)
     goto fail;
 
-  g_free (path);
   promise = _gum_quick_socket_connect_start (parent, call, G_SOCKET_FAMILY_UNIX,
       NULL, 0, G_SOCKET_CONNECTABLE (address), FALSE, tls_cfg);
   return promise;
 
 fail:
-  g_free (path);
   g_clear_object (&address);
   _gum_quick_tls_config_unref (tls_cfg);
   return JS_EXCEPTION;
@@ -401,7 +397,7 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_bind)
   JSValue options_val = JS_UNDEFINED;
   JSValueConst plain_opts = JS_UNDEFINED;
   GUnixSocketAddressType unix_type = G_UNIX_SOCKET_ADDRESS_PATH;
-  gchar * path = NULL;
+  const gchar * path = NULL;
   gboolean reuse_address = FALSE;
   GSocketAddress * address = NULL;
 
@@ -421,21 +417,19 @@ GUMJS_DEFINE_ASYNC_FUNCTION (gumjs_unix_socket_bind)
     return JS_EXCEPTION;
 
   if (!gum_quick_unix_socket_parse_type_opt (ctx, plain_opts, &unix_type) ||
-      !gum_quick_opt_string (ctx, plain_opts, "path", &path) ||
-      !gum_quick_opt_bool (ctx, plain_opts, "reuseAddress", &reuse_address))
+      !gum_quick_call_opt_string (call, plain_opts, "path", &path) ||
+      !gum_quick_call_opt_bool (call, plain_opts, "reuseAddress",
+          &reuse_address))
     goto fail;
 
   address = gum_quick_unix_address_new (ctx, path, unix_type, TRUE, NULL);
   if (address == NULL)
     goto fail;
 
-  g_free (path);
-
   return _gum_quick_datagram_bind_perform (parent, G_SOCKET_FAMILY_UNIX,
       address, reuse_address, FALSE, FALSE, 1);
 
 fail:
-  g_free (path);
   g_clear_object (&address);
   return JS_EXCEPTION;
 }

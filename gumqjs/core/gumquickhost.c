@@ -1684,13 +1684,17 @@ gum_quick_callback_is_valid (GumQuickCallback * self)
   return valid;
 }
 
-GVariant *
+gboolean
 gum_quick_callback_call (GumQuickCallback * self,
                          GVariant * args,
+                         GVariant ** out_result,
                          GError ** error)
 {
   GumQuickVm * vm;
-  GVariant * res;
+  gboolean ok;
+
+  if (out_result != NULL)
+    *out_result = NULL;
 
   if (self == NULL)
   {
@@ -1701,7 +1705,7 @@ gum_quick_callback_call (GumQuickCallback * self,
     }
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_INVALID_ARGUMENT,
         "callback is NULL");
-    return NULL;
+    return FALSE;
   }
 
   vm = _gum_quick_vm_anchor_get (self->vm_anchor);
@@ -1714,19 +1718,20 @@ gum_quick_callback_call (GumQuickCallback * self,
     }
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
         "JS callback VM has been closed");
-    return NULL;
+    return FALSE;
   }
 
-  res = _gum_quick_vm_call_internal (vm, NULL, self, args, error);
+  ok = _gum_quick_vm_call_internal (vm, NULL, self, args, out_result, error);
   gum_quick_vm_unref (vm);
-  return res;
+  return ok;
 }
 
-GVariant *
+gboolean
 gum_quick_callback_call_va (GumQuickCallback * self,
-                          GError ** error,
-                          const gchar * format,
-                          ...)
+                            GVariant ** out_result,
+                            GError ** error,
+                            const gchar * format,
+                            ...)
 {
   GVariant * args = NULL;
 
@@ -1738,7 +1743,7 @@ gum_quick_callback_call_va (GumQuickCallback * self,
     va_end (ap);
   }
 
-  return gum_quick_callback_call (self, args, error);
+  return gum_quick_callback_call (self, args, out_result, error);
 }
 
 void

@@ -318,6 +318,7 @@ typedef struct
   gsize source_len;
   gboolean has_source_len;
   const gchar * filename;
+  gboolean is_eval_expr;
   gboolean want_result;
   gboolean ok;
   GVariant * result;
@@ -430,7 +431,7 @@ gum_quick_vm_do_eval (GumQuickVm * self,
   {
     JSValue res;
 
-    if (!op->want_result)
+    if (!op->is_eval_expr)
     {
       gboolean is_mod = FALSE;
       JSValue compiled = _gum_quick_compile_source (ctx, src, len, fname,
@@ -489,11 +490,7 @@ gum_quick_vm_do_eval (GumQuickVm * self,
     {
       op->ok = TRUE;
       if (op->want_result)
-      {
-        op->result = gum_quick_js_to_variant (ctx, res, &op->error);
-        if (op->error != NULL)
-          op->ok = FALSE;
-      }
+        op->ok = gum_quick_js_to_variant (ctx, res, &op->result, &op->error);
       JS_FreeValue (ctx, res);
     }
   }
@@ -507,7 +504,12 @@ gum_quick_vm_exec (GumQuickVm * self,
                  const gchar * filename,
                  GError ** error)
 {
-  GumEvalOp op = { .source = source, .filename = filename, .want_result = FALSE };
+  GumEvalOp op = {
+    .source = source,
+    .filename = filename,
+    .is_eval_expr = FALSE,
+    .want_result = FALSE,
+  };
 
   g_return_val_if_fail (GUM_IS_QUICK_VM (self) && source != NULL, FALSE);
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed) ||
@@ -522,29 +524,43 @@ gum_quick_vm_exec (GumQuickVm * self,
   return op.ok;
 }
 
-GVariant *
+gboolean
 gum_quick_vm_eval (GumQuickVm * self,
-                 const gchar * source,
-                 const gchar * filename,
-                 GError ** error)
+                   const gchar * source,
+                   const gchar * filename,
+                   GVariant ** out_result,
+                   GError ** error)
 {
-  GumEvalOp op = { .source = source, .filename = filename, .want_result = TRUE };
+  GumEvalOp op = {
+    .source = source,
+    .filename = filename,
+    .is_eval_expr = TRUE,
+    .want_result = (out_result != NULL),
+  };
 
-  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && source != NULL, NULL);
+  if (out_result != NULL)
+    *out_result = NULL;
+
+  g_return_val_if_fail (GUM_IS_QUICK_VM (self) && source != NULL, FALSE);
   if (g_atomic_int_get (&self->closing) || g_atomic_int_get (&self->closed) ||
       !_gum_quick_vm_run_sync (self, gum_quick_vm_do_eval, &op))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
-    return NULL;
+    return FALSE;
   }
 
   if (!op.ok)
   {
     g_clear_pointer (&op.result, g_variant_unref);
     g_propagate_error (error, op.error);
-    return NULL;
+    return FALSE;
   }
-  return op.result;
+
+  if (out_result != NULL)
+    *out_result = op.result;
+  else
+    g_clear_pointer (&op.result, g_variant_unref);
+  return TRUE;
 }
 
 typedef struct
@@ -735,6 +751,7 @@ typedef struct
   const gchar * func_path;
   GumQuickCallback * cb_handle;
   GVariant * args;
+  gboolean want_result;
   gboolean ok;
   GVariant * result;
   GError * error;
@@ -850,21 +867,31 @@ gum_quick_vm_do_call (GumQuickVm * self,
     return;
   }
 
-  op->result = gum_quick_js_to_variant (ctx, res, &op->error);
-  op->ok = (op->error == NULL);
+  if (op->want_result)
+    op->ok = gum_quick_js_to_variant (ctx, res, &op->result, &op->error);
+  else
+    op->ok = TRUE;
   JS_FreeValue (ctx, res);
 
   _gum_quick_scope_leave (&scope);
 }
 
-GVariant *
+gboolean
 _gum_quick_vm_call_internal (GumQuickVm * self,
                              const gchar * func_path,
                              GumQuickCallback * cb_handle,
                              GVariant * args,
+                             GVariant ** out_result,
                              GError ** error)
 {
-  GumCallOp op = { .func_path = func_path, .cb_handle = cb_handle };
+  GumCallOp op = {
+    .func_path = func_path,
+    .cb_handle = cb_handle,
+    .want_result = (out_result != NULL),
+  };
+
+  if (out_result != NULL)
+    *out_result = NULL;
 
   if (args != NULL)
     g_variant_ref_sink (args);
@@ -875,7 +902,7 @@ _gum_quick_vm_call_internal (GumQuickVm * self,
     g_clear_pointer (&args, g_variant_unref);
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
         (cb_handle != NULL) ? "JS callback VM has been closed" : "VM is closed");
-    return NULL;
+    return FALSE;
   }
 
   op.args = args;
@@ -884,7 +911,7 @@ _gum_quick_vm_call_internal (GumQuickVm * self,
     g_clear_pointer (&args, g_variant_unref);
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED,
         (cb_handle != NULL) ? "JS callback VM has been closed" : "VM is closed");
-    return NULL;
+    return FALSE;
   }
   g_clear_pointer (&args, g_variant_unref);
 
@@ -892,26 +919,34 @@ _gum_quick_vm_call_internal (GumQuickVm * self,
   {
     g_clear_pointer (&op.result, g_variant_unref);
     g_propagate_error (error, op.error);
-    return NULL;
+    return FALSE;
   }
-  return op.result;
+
+  if (out_result != NULL)
+    *out_result = op.result;
+  else
+    g_clear_pointer (&op.result, g_variant_unref);
+  return TRUE;
 }
 
-GVariant *
+gboolean
 gum_quick_vm_call (GumQuickVm * self,
                    const gchar * func_path,
                    GVariant * args,
+                   GVariant ** out_result,
                    GError ** error)
 {
-  return _gum_quick_vm_call_internal (self, func_path, NULL, args, error);
+  return _gum_quick_vm_call_internal (self, func_path, NULL, args, out_result,
+      error);
 }
 
-GVariant *
+gboolean
 gum_quick_vm_call_va (GumQuickVm * self,
-                    const gchar * func_path,
-                    GError ** error,
-                    const gchar * format,
-                    ...)
+                      const gchar * func_path,
+                      GVariant ** out_result,
+                      GError ** error,
+                      const gchar * format,
+                      ...)
 {
   GVariant * args = NULL;
 
@@ -923,7 +958,7 @@ gum_quick_vm_call_va (GumQuickVm * self,
     va_end (ap);
   }
 
-  return gum_quick_vm_call (self, func_path, args, error);
+  return gum_quick_vm_call (self, func_path, args, out_result, error);
 }
 
 static void
@@ -1034,13 +1069,9 @@ gum_quick_async_call_on_settled (JSContext * ctx,
     /* Defer delivery onto reply_context so host callbacks never re-enter QuickJS scope. */
     if (!is_reject)
     {
-      GVariant * res = gum_quick_js_to_variant (ctx, value, &err);
-      if (res == NULL && err == NULL && JS_HasException (ctx))
-      {
-        JSValue exc = JS_GetException (ctx);
-        _gum_quick_set_error_from_exception (ctx, exc, &err);
-        JS_FreeValue (ctx, exc);
-      }
+      GVariant * res = NULL;
+      if (box->callback != NULL)
+        gum_quick_js_to_variant (ctx, value, &res, &err);
       gum_quick_deliver_async_call (box, res, err);
     }
     else
@@ -1144,7 +1175,9 @@ gum_quick_vm_do_call_async_job (GumQuickVm * self,
     return;
   }
 
-  GVariant * out = gum_quick_js_to_variant (ctx, res, &err);
+  GVariant * out = NULL;
+  if (box->callback != NULL)
+    gum_quick_js_to_variant (ctx, res, &out, &err);
   JS_FreeValue (ctx, res);
   _gum_quick_scope_leave (&scope);
 
@@ -1222,6 +1255,7 @@ typedef struct
   const gchar * path;
   GVariant * value;
   gboolean is_set;
+  gboolean want_result;
   gboolean ok;
   GVariant * out;
   GError * error;
@@ -1366,8 +1400,10 @@ gum_quick_vm_do_global (GumQuickVm * self,
     JSValue val = JS_UNDEFINED;
     if (gum_quick_resolve_path (ctx, op->path, NULL, &val, NULL, &op->error))
     {
-      op->out = gum_quick_js_to_variant (ctx, val, &op->error);
-      op->ok = (op->error == NULL);
+      if (op->want_result)
+        op->ok = gum_quick_js_to_variant (ctx, val, &op->out, &op->error);
+      else
+        op->ok = TRUE;
       JS_FreeValue (ctx, val);
     }
   }
@@ -1408,27 +1444,40 @@ gum_quick_vm_set_global (GumQuickVm * self,
   return op.ok;
 }
 
-GVariant *
+gboolean
 gum_quick_vm_get_global (GumQuickVm * self,
-                       const gchar * path,
-                       GError ** error)
+                         const gchar * path,
+                         GVariant ** out_value,
+                         GError ** error)
 {
-  GumGlobalOp op = { .path = path, .is_set = FALSE };
+  GumGlobalOp op = {
+    .path = path,
+    .is_set = FALSE,
+    .want_result = (out_value != NULL),
+  };
+
+  if (out_value != NULL)
+    *out_value = NULL;
 
   if (!GUM_IS_QUICK_VM (self) || g_atomic_int_get (&self->closing) ||
       g_atomic_int_get (&self->closed) ||
       !_gum_quick_vm_run_sync (self, gum_quick_vm_do_global, &op))
   {
     g_set_error_literal (error, GUM_ERROR, GUM_ERROR_FAILED, "VM is closed");
-    return NULL;
+    return FALSE;
   }
 
   if (!op.ok)
   {
     g_clear_pointer (&op.out, g_variant_unref);
     g_propagate_error (error, op.error);
-    return NULL;
+    return FALSE;
   }
-  return op.out;
+
+  if (out_value != NULL)
+    *out_value = op.out;
+  else
+    g_clear_pointer (&op.out, g_variant_unref);
+  return TRUE;
 }
 

@@ -202,9 +202,9 @@ G_GNUC_INTERNAL gchar * _gum_quick_canonicalize_path (const gchar * path,
     gboolean require_existing);
 G_GNUC_INTERNAL void _gum_quick_set_error_from_exception (JSContext * ctx,
     JSValueConst exception, GError ** error);
-G_GNUC_INTERNAL GVariant * _gum_quick_vm_call_internal (GumQuickVm * self,
+G_GNUC_INTERNAL gboolean _gum_quick_vm_call_internal (GumQuickVm * self,
     const gchar * func_path, GumQuickCallback * cb_handle, GVariant * args,
-    GError ** error);
+    GVariant ** out_result, GError ** error);
 G_GNUC_INTERNAL void _gum_quick_vm_call_async_internal (GumQuickVm * self,
     const gchar * func_path, GumQuickCallback * cb_handle, GVariant * args,
     GumQuickAsyncCallReady callback, gpointer user_data,

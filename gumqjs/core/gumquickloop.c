@@ -753,14 +753,31 @@ _gum_quick_source_attach_internal (GumQuickVm * vm,
 
 GumQuickSource *
 gum_quick_source_attach (GumQuickVm * vm,
-                         GSource * source,
+                         GSource * take_source,
                          GCancellable * cancellable,
                          GumQuickSourceFunc callback,
                          gpointer user_data,
                          GDestroyNotify destroy)
 {
-  return _gum_quick_source_attach_internal (vm, source, cancellable,
+  return _gum_quick_source_attach_internal (vm, take_source, cancellable,
       TRUE, TRUE, callback, NULL, user_data, destroy);
+}
+
+gboolean
+gum_quick_vm_watch_source (GumQuickVm * self,
+                           GSource * take_source,
+                           GCancellable * cancellable,
+                           GumQuickSourceFunc callback,
+                           gpointer user_data,
+                           GDestroyNotify destroy)
+{
+  GumQuickSource * src = gum_quick_source_attach (self, take_source,
+      cancellable, callback, user_data, destroy);
+  if (src == NULL)
+    return FALSE;
+
+  gum_quick_source_unref (src);
+  return TRUE;
 }
 
 GumQuickSource *

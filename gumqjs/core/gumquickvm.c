@@ -1756,7 +1756,7 @@ gum_quick_vm_close (GumQuickVm * self)
 }
 
 GMainContext *
-gum_quick_vm_get_context (GumQuickVm * self)
+gum_quick_vm_get_main_context (GumQuickVm * self)
 {
   g_return_val_if_fail (GUM_IS_QUICK_VM (self), NULL);
   return g_atomic_int_get (&self->closed) ? NULL : self->js_context;
@@ -2474,6 +2474,12 @@ gum_quick_scope_enter (GumQuickVm * vm)
   _gum_quick_scope_enter (scope, &vm->core);
   g_rec_mutex_unlock (&vm->scope_mutex);
   return scope;
+}
+
+JSContext *
+gum_quick_scope_get_js_context (GumQuickScope * scope)
+{
+  return (scope != NULL && scope->core != NULL) ? scope->core->ctx : NULL;
 }
 
 void

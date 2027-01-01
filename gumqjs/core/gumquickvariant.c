@@ -68,8 +68,8 @@ gum_quick_variant_new_object (JSContext * ctx,
 }
 
 GVariant *
-gum_quick_variant_from_object (JSContext * ctx,
-                               JSValueConst value)
+gum_quick_variant_peek_from_object (JSContext * ctx,
+                                    JSValueConst value)
 {
   GumQuickCore * core = JS_GetContextOpaque (ctx);
 
@@ -150,7 +150,7 @@ gumjs_variant_construct (JSContext * ctx,
    * (e.g. for D-Bus Properties.Set(ssv) on a 'v'-typed property). */
   if (g_variant_type_equal (G_VARIANT_TYPE (type_str), G_VARIANT_TYPE_VARIANT))
   {
-    GVariant * existing = gum_quick_variant_from_object (ctx, val);
+    GVariant * existing = gum_quick_variant_peek_from_object (ctx, val);
     if (existing != NULL)
     {
       v = g_variant_ref_sink (g_variant_new_variant (existing));
@@ -201,9 +201,15 @@ gumjs_variant_from (JSContext * ctx,
   if (argc < 1)
     return JS_ThrowTypeError (ctx, "Variant.from requires a value argument");
 
-  v = gum_quick_js_to_variant (ctx, argv[0], &error);
-  if (error != NULL)
+  if (!_gum_quick_js_to_variant_for_js (ctx, argv[0], &v, &error))
+  {
+    if (JS_HasException (ctx))
+    {
+      g_clear_error (&error);
+      return JS_EXCEPTION;
+    }
     return gum_quick_throw_error (ctx, &error);
+  }
   if (v == NULL)
     return _gum_quick_throw_literal (ctx,
         "cannot infer GVariant type for null or undefined (use new Variant('m*', null))");
@@ -484,7 +490,7 @@ gumjs_variant_equals (JSContext * ctx,
   if (argc < 1)
     return JS_FALSE;
 
-  b = gum_quick_variant_from_object (ctx, argv[0]);
+  b = gum_quick_variant_peek_from_object (ctx, argv[0]);
   if (b == NULL)
     return JS_FALSE;
 
@@ -830,21 +836,29 @@ JSValue
 gum_quick_variant_to_js (JSContext * ctx,
                          GVariant * value)
 {
-  return gum_quick_variant_to_js_depth (ctx, value, 0);
-}
-
-JSValue
-gum_quick_variant_take_to_js (JSContext * ctx,
-                            GVariant * value)
-{
   JSValue res;
 
   if (value == NULL)
     return JS_NULL;
 
-  g_variant_take_ref (value);
-  res = gum_quick_variant_to_js (ctx, value);
+  g_variant_ref_sink (value);
+  res = gum_quick_variant_to_js_depth (ctx, value, 0);
   g_variant_unref (value);
+  return res;
+}
+
+JSValue
+gum_quick_variant_take_to_js (JSContext * ctx,
+                              GVariant * take_value)
+{
+  JSValue res;
+
+  if (take_value == NULL)
+    return JS_NULL;
+
+  g_variant_take_ref (take_value);
+  res = gum_quick_variant_to_js_depth (ctx, take_value, 0);
+  g_variant_unref (take_value);
   return res;
 }
 
@@ -959,7 +973,7 @@ js_to_variant_auto_depth (JSContext * ctx,
   {
     if (!dbus_mode)
     {
-      GVariant * wrapped = gum_quick_variant_from_object (ctx, value);
+      GVariant * wrapped = gum_quick_variant_peek_from_object (ctx, value);
       if (wrapped != NULL)
         return g_variant_ref (wrapped);
     }
@@ -1009,10 +1023,12 @@ js_to_variant_auto_depth (JSContext * ctx,
         child = js_to_variant_auto_depth (ctx, elem, core, depth + 1, FALSE,
             &local_err);
         JS_FreeValue (ctx, elem);
-        if (local_err != NULL)
+        if (local_err != NULL || JS_HasException (ctx))
         {
+          g_clear_pointer (&child, g_variant_unref);
           g_variant_builder_clear (&b);
-          g_propagate_error (error, local_err);
+          if (local_err != NULL)
+            g_propagate_error (error, local_err);
           return NULL;
         }
         if (child == NULL)
@@ -1120,12 +1136,14 @@ js_to_variant_auto_depth (JSContext * ctx,
         child = js_to_variant_auto_depth (ctx, pv, core, depth + 1, FALSE,
             &local_err);
         JS_FreeValue (ctx, pv);
-        if (local_err != NULL)
+        if (local_err != NULL || JS_HasException (ctx))
         {
+          g_clear_pointer (&child, g_variant_unref);
           JS_FreeCString (ctx, k);
           JS_FreePropertyEnum (ctx, props, count);
           g_variant_builder_clear (&b);
-          g_propagate_error (error, local_err);
+          if (local_err != NULL)
+            g_propagate_error (error, local_err);
           return NULL;
         }
 
@@ -1160,13 +1178,71 @@ js_to_variant_auto_depth (JSContext * ctx,
   return NULL;
 }
 
-GVariant *
+gboolean
+_gum_quick_js_to_variant_for_js (JSContext * ctx,
+                                 JSValueConst value,
+                                 GVariant ** out_variant,
+                                 GError ** error)
+{
+  GError * local_err = NULL;
+  GVariant * v;
+
+  if (out_variant != NULL)
+    *out_variant = NULL;
+
+  v = js_to_variant_auto_depth (ctx, value, JS_GetContextOpaque (ctx), 0,
+      FALSE, &local_err);
+  if (local_err != NULL || JS_HasException (ctx))
+  {
+    g_clear_pointer (&v, g_variant_unref);
+    if (local_err != NULL)
+      g_propagate_error (error, local_err);
+    return FALSE;
+  }
+
+  if (out_variant != NULL)
+    *out_variant = v;
+  else
+    g_clear_pointer (&v, g_variant_unref);
+
+  return TRUE;
+}
+
+gboolean
 gum_quick_js_to_variant (JSContext * ctx,
                          JSValueConst value,
+                         GVariant ** out_variant,
                          GError ** error)
 {
-  return js_to_variant_auto_depth (ctx, value, JS_GetContextOpaque (ctx), 0,
-      FALSE, error);
+  GError * local_err = NULL;
+  GVariant * v;
+
+  if (out_variant != NULL)
+    *out_variant = NULL;
+
+  v = js_to_variant_auto_depth (ctx, value, JS_GetContextOpaque (ctx), 0,
+      FALSE, &local_err);
+  if (JS_HasException (ctx))
+  {
+    JSValue exc = JS_GetException (ctx);
+    g_clear_pointer (&v, g_variant_unref);
+    if (local_err == NULL)
+      _gum_quick_set_error_from_exception (ctx, exc, &local_err);
+    JS_FreeValue (ctx, exc);
+  }
+  if (local_err != NULL)
+  {
+    g_clear_pointer (&v, g_variant_unref);
+    g_propagate_error (error, local_err);
+    return FALSE;
+  }
+
+  if (out_variant != NULL)
+    *out_variant = v;
+  else
+    g_clear_pointer (&v, g_variant_unref);
+
+  return TRUE;
 }
 
 static GVariant *

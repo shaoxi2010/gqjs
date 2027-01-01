@@ -120,11 +120,14 @@ struct _GumQuickClassDef
   const GumQuickPropDef * static_props;     /* constructor get/set (NULL-terminated) */
 };
 
-/* Full 4-phase native binding protocol (mirrors bindings/). */
+/* Full 4-phase native binding protocol (mirrors bindings/).
+ * Transactional lifecycle: VM takes ownership of @user_data via @finalize ONLY
+ * when init() succeeds (registration returns TRUE). If init() returns FALSE or
+ * the VM is already closed, flush/dispose/finalize are NOT invoked. */
 typedef struct
 {
   const gchar * name;
-  gboolean (* init) (GumQuickVm * vm, JSContext * ctx, JSValue global_obj,
+  gboolean (* init) (GumQuickVm * vm, JSContext * ctx, JSValueConst global_obj,
       gpointer user_data, GError ** error);
   void (* flush) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
   void (* dispose) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
@@ -145,8 +148,9 @@ struct _GumQuickModuleDef
   const GumQuickFuncDef * funcs;
   const GumQuickClassDef * const * classes; /* NULL-terminated array of ClassDef* */
 
-  /* Optional lifecycle hooks & dynamic export supplement. */
-  gboolean (* init) (GumQuickVm * vm, JSContext * ctx, JSValue exports,
+  /* Optional lifecycle hooks & dynamic export supplement.
+   * Transactional: @finalize runs only if init() succeeds (returns TRUE). */
+  gboolean (* init) (GumQuickVm * vm, JSContext * ctx, JSValueConst exports,
       gpointer * out_user_data, GError ** error);
   void (* flush) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
   void (* dispose) (GumQuickVm * vm, JSContext * ctx, gpointer user_data);
@@ -179,6 +183,9 @@ GUM_API void gum_quick_vm_register_func (GumQuickVm * self, const gchar * name,
 GUM_API void gum_quick_vm_register_module (GumQuickVm * self,
     const gchar * module_name, const GumQuickFuncDef * funcs, gpointer user_data,
     GDestroyNotify destroy);
+/* Takes ownership of @user_data via def->finalize ONLY when registration
+ * succeeds (returns TRUE). If def->init fails or @self is closed, def->finalize
+ * is NOT invoked and the caller retains ownership of @user_data. */
 GUM_API gboolean gum_quick_vm_register_binding (GumQuickVm * self,
     const GumQuickBindingDef * def, gpointer user_data, GError ** error);
 
@@ -228,12 +235,14 @@ GUM_API gboolean gum_quick_bytes_view_get (JSContext * ctx, JSValueConst val,
     GumQuickBytesView * out_view);
 
 /*
- * Parse JS arguments using the unified GumJS format grammar:
+ * Parse JS arguments using the unified GumJS format grammar (all extracted
+ * values are frame-borrowed by @call and auto-freed when the C callback returns):
  *   i (gint*), u (guint*), q/q~ (gint64*), Q/Q~ (guint64*), z (gssize*),
  *   Z (gsize*), n (gdouble*), t (gboolean*), s/s? (const char**),
  *   y/y? (GumQuickBytesView* — zero-copy, post-coercion safe),
- *   B/B~/B? (GBytes**), G/G? (GVariant**), O/O? (JSValue*), A/A? (JSValue*),
- *   V/V? (JSValue*), v (JSValue*), F/F?/F{a,b?} (JSValue*), | (optional split).
+ *   B/B~/B? (GBytes**), G/G? (GVariant**), O/O? (JSValueConst*),
+ *   A/A? (JSValueConst*), V/V? (JSValueConst*), v (JSValueConst*),
+ *   F/F?/F{a,b?} (JSValueConst*), | (optional split).
  */
 GUM_API gboolean gum_quick_call_parse_args (GumQuickCall * call,
     const gchar * format, ...);
@@ -243,23 +252,31 @@ GUM_API gboolean gum_quick_call_parse_args (GumQuickCall * call,
  * and set @out_plain_opts to @options_val if it is a plain object else JS_UNDEFINED. */
 GUM_API gboolean gum_quick_call_parse_options (GumQuickCall * call,
     JSValueConst options_val, JSValueConst * out_plain_opts);
-GUM_API GBytes * gum_quick_call_steal_bytes (GumQuickCall * call, GBytes * bytes);
+GUM_API GBytes * gum_quick_call_steal_bytes (GumQuickCall * call,
+    GBytes * bytes) G_GNUC_WARN_UNUSED_RESULT;
 GUM_API GVariant * gum_quick_call_steal_variant (GumQuickCall * call,
-    GVariant * variant);
+    GVariant * variant) G_GNUC_WARN_UNUSED_RESULT;
 GUM_API GumQuickCallback * gum_quick_call_dup_callback (GumQuickCall * call,
-    JSValueConst func);
+    JSValueConst func) G_GNUC_WARN_UNUSED_RESULT;
 
-/* Plain option object readers (return FALSE with pending exception on type error). */
-GUM_API gboolean gum_quick_opt_bool (JSContext * ctx, JSValueConst obj,
+/* Call-frame-borrowed option object readers (same lifetime model as parse_args:
+ * all returned strings/GBytes/JSValueConst are auto-freed when @call returns,
+ * and absent/undefined/null fields preserve the caller's pre-initialized *out).
+ * Return FALSE with a pending JS exception on type error. */
+GUM_API gboolean gum_quick_call_opt_bool (GumQuickCall * call, JSValueConst obj,
     const gchar * key, gboolean * out);
-GUM_API gboolean gum_quick_opt_int (JSContext * ctx, JSValueConst obj,
+GUM_API gboolean gum_quick_call_opt_int (GumQuickCall * call, JSValueConst obj,
     const gchar * key, gint * out, gboolean * out_present);
-GUM_API gboolean gum_quick_opt_uint (JSContext * ctx, JSValueConst obj,
+GUM_API gboolean gum_quick_call_opt_uint (GumQuickCall * call, JSValueConst obj,
     const gchar * key, guint * out, gboolean * out_present);
-GUM_API gboolean gum_quick_opt_string (JSContext * ctx, JSValueConst obj,
-    const gchar * key, gchar ** out);
-GUM_API gboolean gum_quick_opt_func (JSContext * ctx, JSValueConst obj,
-    const gchar * key, JSValue * out);
+GUM_API gboolean gum_quick_call_opt_int64 (GumQuickCall * call, JSValueConst obj,
+    const gchar * key, gint64 * out, gboolean * out_present);
+GUM_API gboolean gum_quick_call_opt_string (GumQuickCall * call,
+    JSValueConst obj, const gchar * key, const gchar ** out);
+GUM_API gboolean gum_quick_call_opt_bytes (GumQuickCall * call,
+    JSValueConst obj, const gchar * key, GBytes ** out);
+GUM_API gboolean gum_quick_call_opt_func (GumQuickCall * call, JSValueConst obj,
+    const gchar * key, JSValueConst * out);
 
 /* GStrv <-> JS string array helpers. */
 GUM_API gboolean gum_quick_js_to_strv (JSContext * ctx, JSValueConst array,
@@ -285,6 +302,57 @@ GUM_API JSValue gum_quick_call_throw_range (GumQuickCall * call,
 GUM_API JSValue gum_quick_call_throw_error (GumQuickCall * call, GError ** error);
 GUM_API JSValue gum_quick_call_reject_exception (GumQuickCall * call);
 
+/* ── Stack-Scoped JSValue RAII Helper (g_auto(GumQuickJsVal)) ────────────── */
+
+typedef struct
+{
+  JSContext * ctx;
+  JSValue val;
+} GumQuickJsVal;
+
+#define GUM_QUICK_JS_VAL_INIT { NULL, JS_UNDEFINED }
+
+static inline GumQuickJsVal
+gum_quick_js_val_new (JSContext * ctx,
+                      JSValue take_val)
+{
+  GumQuickJsVal v = { ctx, take_val };
+  return v;
+}
+
+static inline void
+gum_quick_js_val_clear (GumQuickJsVal * self)
+{
+  if (self->ctx != NULL)
+  {
+    JS_FreeValue (self->ctx, self->val);
+    self->ctx = NULL;
+    self->val = JS_UNDEFINED;
+  }
+}
+
+/* Safe re-assignment inside loops (frees previous value first). */
+static inline void
+gum_quick_js_val_reset (GumQuickJsVal * self,
+                        JSContext * ctx,
+                        JSValue take_val)
+{
+  gum_quick_js_val_clear (self);
+  self->ctx = ctx;
+  self->val = take_val;
+}
+
+static inline JSValue
+gum_quick_js_val_steal (GumQuickJsVal * self)
+{
+  JSValue v = self->val;
+  self->ctx = NULL;
+  self->val = JS_UNDEFINED;
+  return v;
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC (GumQuickJsVal, gum_quick_js_val_clear)
+
 /* ── External Zero-Copy ArrayBuffers & Value Conversions ─────────────────── */
 
 typedef enum
@@ -302,33 +370,45 @@ GUM_API JSValue gum_quick_array_buffer_new_external (JSContext * ctx,
     gpointer data, gsize len, GDestroyNotify destroy, gpointer user_data,
     guint32 flags);
 
+/* @value is (transfer floating): sinks and frees floating refs, borrows strong refs. */
 GUM_API JSValue gum_quick_variant_to_js (JSContext * ctx, GVariant * value);
-GUM_API JSValue gum_quick_variant_take_to_js (JSContext * ctx, GVariant * value);
-GUM_API GVariant * gum_quick_js_to_variant (JSContext * ctx, JSValueConst value,
-    GError ** error);
+/* @take_value is (transfer full): consumes floating OR strong ref. */
+GUM_API JSValue gum_quick_variant_take_to_js (JSContext * ctx,
+    GVariant * take_value);
+/* Returns TRUE on success (@out_variant receives (transfer full) GVariant* or
+ * NULL for JS undefined/null). Returns FALSE with @error set on invalid type. */
+GUM_API gboolean gum_quick_js_to_variant (JSContext * ctx, JSValueConst value,
+    GVariant ** out_variant, GError ** error);
+/* @value is (transfer floating). */
 GUM_API JSValue gum_quick_variant_new_object (JSContext * ctx,
     GVariant * value);
-GUM_API GVariant * gum_quick_variant_from_object (JSContext * ctx,
+/* Returns borrowed (transfer none) GVariant* held by a JS Variant object, or NULL. */
+GUM_API GVariant * gum_quick_variant_peek_from_object (JSContext * ctx,
     JSValueConst value);
 
 GUM_API JSValue gum_quick_bytes_to_js (JSContext * ctx, GBytes * bytes);
-GUM_API JSValue gum_quick_bytes_take_to_js (JSContext * ctx, GBytes * bytes);
-GUM_API JSValue gum_quick_string_take_to_js (JSContext * ctx, gchar * str);
+GUM_API JSValue gum_quick_bytes_take_to_js (JSContext * ctx,
+    GBytes * take_bytes);
+GUM_API JSValue gum_quick_string_take_to_js (JSContext * ctx,
+    gchar * take_str);
 
 /* ── Managed Lifecycle Resources (cls->resource_ops != NULL) ─────────────── */
 
 /* Inside a GumQuickClassDef.ctor: allocate ES6 subclass-aware JS instance + bind
- * GumQuickResource. Always takes ownership of @handle (destroys @handle on OOM). */
+ * GumQuickResource. Always takes ownership of @handle (destroys @handle on OOM).
+ * @out_res: (out) (optional) (transfer none) — tied to the returned JS object. */
 GUM_API JSValue gum_quick_call_new_resource (GumQuickCall * call,
     const GumQuickClassDef * cls, gpointer handle, GumQuickResource * parent,
     GumQuickResource ** out_res);
 
 /* Outside a ctor (e.g. GIO finish callback): wrap @handle into a fresh instance of @cls.
- * Always takes ownership of @handle (destroys @handle on OOM). */
+ * Always takes ownership of @handle (destroys @handle on OOM).
+ * @out_res: (out) (optional) (transfer none) — tied to the returned JS object. */
 GUM_API JSValue gum_quick_resource_wrap (GumQuickVm * vm,
     const GumQuickClassDef * cls, gpointer handle, GumQuickResource * parent,
     GumQuickResource ** out_res);
 
+/* @out_res / @out_handle: (out) (optional) (transfer none). */
 GUM_API gboolean gum_quick_call_unwrap_resource (GumQuickCall * call,
     const GumQuickClassDef * cls, gboolean require_open,
     GumQuickResource ** out_res, gpointer * out_handle);
@@ -410,27 +490,43 @@ typedef JSValue (* GumQuickAsyncFinishFunc) (GumQuickPromise * promise,
  * Consumes cancel options stashed by gum_quick_call_parse_options() when
  * options->js_options is NULL / JS_UNDEFINED / same value.
  * On recoverable failure (closed resource, invalid options, pre-aborted signal,
- * flushing VM), sets *out_promise = NULL and returns an already-rejected JS Promise. */
+ * flushing VM), sets *out_promise = NULL and returns an already-rejected JS Promise.
+ * On success, *out_promise receives (transfer full) 1 ref — pair with
+ * g_autoptr(GumQuickPromise). All argument/option parsing should precede this
+ * call; on subsequent local failure before returning js_promise, prefer
+ * gum_quick_promise_reject_*() + return js_promise, or call
+ * gum_quick_promise_discard(p, js_promise) before returning JS_EXCEPTION. */
 GUM_API JSValue gum_quick_call_new_promise (GumQuickCall * call,
     const GumQuickPromiseOptions * options,
     GumQuickPromise ** out_promise);
+
+/* One-step immediate GSource Promise wrapper (does not enter FLAG_SERIALIZED
+ * queue; use gum_quick_call_submit_async() when serialization is required).
+ * Always takes ownership of @take_source and @user_data via @user_data_destroy. */
+GUM_API JSValue gum_quick_call_watch_source (GumQuickCall * call,
+    const GumQuickPromiseOptions * options,
+    GSource * take_source, GumQuickPromiseSourceFunc func,
+    gpointer user_data, GDestroyNotify user_data_destroy);
 
 GUM_API JSValue gum_quick_call_submit_async (GumQuickCall * call,
     const GumQuickPromiseOptions * options,
     gpointer op_data, GDestroyNotify op_data_destroy,
     GumQuickAsyncStartFunc start_fn);
 
-/* Standard GAsyncReadyCallback trampoline passed to g_*_async(..., callback, promise). */
+/* Standard GAsyncReadyCallback trampoline passed to g_*_async(..., callback, gio_data). */
 GUM_API void gum_quick_promise_gio_callback (GObject * source_object,
-    GAsyncResult * result, gpointer promise);
+    GAsyncResult * result, gpointer gio_data);
 
-/* Unqueued immediate GIO helper: caller invokes g_*_async(..., gum_quick_promise_gio_callback, p)
- * inline using stack locals (always sets DRAIN_ON_FLUSH). */
+/* Unqueued immediate GIO helper (always sets DRAIN_ON_FLUSH).
+ * On recoverable failure, sets *out_gio_data = NULL (and *out_cancellable = NULL)
+ * and returns an already-rejected JS Promise. On success, pass @out_cancellable
+ * (optional, transfer none) and @out_gio_data directly to
+ * g_*_async(..., cancellable, gum_quick_promise_gio_callback, gio_data). */
 GUM_API JSValue gum_quick_call_new_gio_promise (GumQuickCall * call,
     const GumQuickPromiseOptions * options,
     GumQuickGioFinishFunc finish_fn, GumQuickGioAbortFunc abort_fn,
     gpointer op_data, GDestroyNotify op_data_destroy,
-    GumQuickPromise ** out_promise);
+    GCancellable ** out_cancellable, gpointer * out_gio_data);
 
 /* Resource-aware GIO submission (honors options->resource FLAG_SERIALIZED FIFO queue). */
 GUM_API JSValue gum_quick_call_submit_gio (GumQuickCall * call,
@@ -440,9 +536,7 @@ GUM_API JSValue gum_quick_call_submit_gio (GumQuickCall * call,
     gpointer op_data, GDestroyNotify op_data_destroy);
 
 /* Throw a GError on @ctx (consuming *error) with an attached property @prop_val
- * (always consumes @prop_val). Preserves @prop_name across AbortSignal/timeout
- * attribution by wrapping primitive/shared signal.reason in { cause } on a fresh
- * AbortError/TimeoutError instead of mutating signal.reason or dropping @prop_val. */
+ * (always consumes @prop_val). VM-thread only. */
 GUM_API JSValue gum_quick_promise_throw_error_with_prop (
     GumQuickPromise * promise, JSContext * ctx, GError ** error,
     const gchar * prop_name, JSValue prop_val);
@@ -454,9 +548,36 @@ GUM_API JSValue gum_quick_call_run_in_thread (GumQuickCall * call,
     gpointer task_data, GDestroyNotify task_data_destroy,
     GumQuickAsyncWorkFunc work_fn, GumQuickAsyncFinishFunc finish_fn);
 
+/* ── GumQuickPromise: Any-Thread Safe Operations (never consume @self) ───── */
+
 GUM_API GumQuickPromise * gum_quick_promise_ref (GumQuickPromise * self);
 GUM_API void gum_quick_promise_unref (GumQuickPromise * self);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GumQuickPromise, gum_quick_promise_unref)
+
+/* @value is (transfer floating) (NULL resolves undefined). */
+GUM_API void gum_quick_promise_resolve (GumQuickPromise * self,
+    GVariant * value);
+/* Build a single GVariant from @format (NULL/empty resolves undefined) and settle. */
+GUM_API void gum_quick_promise_resolve_va (GumQuickPromise * self,
+    const gchar * format, ...);
+/* @value is (transfer none) (borrows and refs across threads). */
+GUM_API void gum_quick_promise_resolve_bytes (GumQuickPromise * self,
+    GBytes * value);
+/* @take_value is (transfer full) (always unrefs @take_value). */
+GUM_API void gum_quick_promise_resolve_take_bytes (GumQuickPromise * self,
+    GBytes * take_value);
+/* @error is (transfer none). */
+GUM_API void gum_quick_promise_reject (GumQuickPromise * self,
+    const GError * error);
+/* Takes and clears *@error (transfer full, sets *@error = NULL). */
+GUM_API void gum_quick_promise_reject_take_error (GumQuickPromise * self,
+    GError ** error);
+GUM_API void gum_quick_promise_reject_literal (GumQuickPromise * self,
+    const gchar * message);
+
+/* ── GumQuickPromise: VM-Thread Only Operations (never consume @self) ────── */
+
+/* Borrowed (transfer none) getters valid on the VM thread. */
 GUM_API GumQuickVm * gum_quick_promise_get_vm (const GumQuickPromise * self);
 GUM_API GCancellable * gum_quick_promise_get_cancellable (
     GumQuickPromise * self);
@@ -466,25 +587,23 @@ GUM_API void gum_quick_promise_set_user_data (GumQuickPromise * self,
     gpointer user_data, GDestroyNotify destroy);
 GUM_API gpointer gum_quick_promise_get_user_data (const GumQuickPromise * self);
 
-/* Attach @source to VM's GMainContext via GumQuickSource (automatic GClosure
- * dispatch inside GumQuickScope). Consumes caller's ref on BOTH @self (transfer full)
- * and @source (transfer full); auto-destroys & rejects on cancellation or VM flush,
- * releasing @user_data via @user_data_destroy. */
+/* Attach @take_source (transfer full) to VM's GMainContext via GumQuickSource.
+ * Does NOT consume @self (internally refs @self — safe with g_autoptr); always
+ * takes ownership of @take_source and @user_data via @user_data_destroy. */
 GUM_API void gum_quick_promise_watch_source (GumQuickPromise * self,
-    GSource * source, GumQuickPromiseSourceFunc func,
+    GSource * take_source, GumQuickPromiseSourceFunc func,
     gpointer user_data, GDestroyNotify user_data_destroy);
 
-GUM_API void gum_quick_promise_resolve (GumQuickPromise * self, GVariant * value);
-GUM_API void gum_quick_promise_resolve_bytes (GumQuickPromise * self,
-    GBytes * value);
+/* Silently detach an unreturned pending Promise without firing reject_fn or
+ * unhandledRejection, and free @take_js_promise. Does NOT consume @self. */
+GUM_API void gum_quick_promise_discard (GumQuickPromise * self,
+    JSValue take_js_promise);
+
+/* Consume @take_value / @take_error (transfer full). */
 GUM_API void gum_quick_promise_resolve_js (GumQuickPromise * self,
-    JSValue value);
-GUM_API void gum_quick_promise_reject (GumQuickPromise * self,
-    const GError * error);
-GUM_API void gum_quick_promise_reject_literal (GumQuickPromise * self,
-    const gchar * message);
+    JSValue take_value);
 GUM_API void gum_quick_promise_reject_js (GumQuickPromise * self,
-    JSValue error);
+    JSValue take_error);
 
 G_END_DECLS
 

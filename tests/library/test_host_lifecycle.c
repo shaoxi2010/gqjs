@@ -73,7 +73,7 @@ static gpointer host_worker_vm_main(gpointer ud) {
     g_main_context_push_thread_default(w->ctx);
     GumQuickVm *vm = gum_quick_vm_new(NULL, &err);
     g_assert_no_error(err);
-    g_assert_true(gum_quick_vm_get_context(vm) == w->ctx);
+    g_assert_true(gum_quick_vm_get_main_context(vm) == w->ctx);
     g_assert_true(gum_quick_vm_is_owner_thread(vm));
 
     g_mutex_lock(&w->mutex);
@@ -228,7 +228,7 @@ static void test_explicit_constructors_and_dual_loops(void) {
     /* 1a. Caller-created GMainContext isolated from g_main_context_default() */
     GumQuickVm *priv_vm = new_private_vm(&err);
     g_assert_no_error(err);
-    g_assert_true(gum_quick_vm_get_context(priv_vm) != g_main_context_default());
+    g_assert_true(gum_quick_vm_get_main_context(priv_vm) != g_main_context_default());
     g_assert_true(gum_quick_vm_is_owner_thread(priv_vm));
     gum_quick_vm_close(priv_vm);
     gum_quick_vm_unref(priv_vm);
@@ -241,12 +241,12 @@ static void test_explicit_constructors_and_dual_loops(void) {
 
     GumQuickVm *ui_vm = gum_quick_vm_new(NULL, &err);
     g_assert_no_error(err);
-    g_assert_true(gum_quick_vm_get_context(ui_vm) == g_main_context_default());
+    g_assert_true(gum_quick_vm_get_main_context(ui_vm) == g_main_context_default());
     g_assert_true(gum_quick_vm_is_owner_thread(ui_vm));
 
     HostWorkerVm worker;
     host_worker_vm_start(&worker, "qt-like-worker");
-    g_assert_true(gum_quick_vm_get_context(worker.vm) != g_main_context_default());
+    g_assert_true(gum_quick_vm_get_main_context(worker.vm) != g_main_context_default());
     g_assert_false(gum_quick_vm_is_owner_thread(worker.vm));
 
     gum_quick_vm_set_error_handler(ui_vm, on_dual_error, &st, NULL);
@@ -297,12 +297,13 @@ static void test_explicit_constructors_and_dual_loops(void) {
     GMainLoop *custom_loop = g_main_loop_new(custom_ctx, FALSE);
     GumQuickVm *loop_vm = gum_quick_vm_new(g_main_loop_get_context(custom_loop), &err);
     g_assert_no_error(err);
-    g_assert_true(gum_quick_vm_get_context(loop_vm) == custom_ctx);
+    g_assert_true(gum_quick_vm_get_main_context(loop_vm) == custom_ctx);
     g_assert_true(gum_quick_vm_exec(loop_vm,
         "globalThis.done = false; setTimeout(() => { globalThis.done = true; }, 10);",
         "loop.js", &err));
     gum_quick_vm_run(loop_vm, TRUE);
-    GVariant *done = gum_quick_vm_get_global(loop_vm, "done", &err);
+    GVariant *done = NULL;
+    g_assert_true(gum_quick_vm_get_global(loop_vm, "done", &done, &err));
     g_assert_no_error(err);
     g_assert_true(g_variant_get_boolean(done));
     g_variant_unref(done);
@@ -320,16 +321,19 @@ static void test_eval_dofile_bytecode_and_globals(void) {
     GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
 
-    GVariant *v1 = gum_quick_vm_eval(vm, "21 * 2", "calc.js", &err);
+    GVariant *v1 = NULL;
+    g_assert_true(gum_quick_vm_eval(vm, "21 * 2", "calc.js", &v1, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(v1), ==, 42);
     g_variant_unref(v1);
 
-    GVariant *v_undef = gum_quick_vm_eval(vm, "void 0", "u.js", &err);
+    GVariant *v_undef = NULL;
+    g_assert_true(gum_quick_vm_eval(vm, "void 0", "u.js", &v_undef, &err));
     g_assert_no_error(err);
     g_assert_null(v_undef);
 
-    GVariant *v_obj = gum_quick_vm_eval(vm, "({ name: 'gqjs', nums: [1, 2], opt: null })", "obj.js", &err);
+    GVariant *v_obj = NULL;
+    g_assert_true(gum_quick_vm_eval(vm, "({ name: 'gqjs', nums: [1, 2], opt: null })", "obj.js", &v_obj, &err));
     g_assert_no_error(err);
     g_assert_nonnull(v_obj);
     const gchar *name = NULL;
@@ -339,7 +343,8 @@ static void test_eval_dofile_bytecode_and_globals(void) {
 
     g_assert_true(gum_quick_vm_set_global(vm, "App.config.fps", g_variant_new_int32(60), &err));
     g_assert_no_error(err);
-    GVariant *fps = gum_quick_vm_get_global(vm, "App.config.fps", &err);
+    GVariant *fps = NULL;
+    g_assert_true(gum_quick_vm_get_global(vm, "App.config.fps", &fps, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(fps), ==, 60);
     g_variant_unref(fps);
@@ -360,7 +365,8 @@ static void test_eval_dofile_bytecode_and_globals(void) {
     g_assert_nonnull(bc);
     g_assert_true(gum_quick_vm_load_bytes(vm, bc, &err));
     g_assert_no_error(err);
-    GVariant *from_bc = gum_quick_vm_get_global(vm, "fromBc", &err);
+    GVariant *from_bc = NULL;
+    g_assert_true(gum_quick_vm_get_global(vm, "fromBc", &from_bc, &err));
     g_assert_cmpint(g_variant_get_int32(from_bc), ==, 99);
     g_variant_unref(from_bc);
 
@@ -381,7 +387,8 @@ static void test_eval_dofile_bytecode_and_globals(void) {
     g_bytes_unref(bc);
 
     g_assert_true(gum_quick_vm_dofile(vm, js_path, &err));
-    GVariant *ff = gum_quick_vm_get_global(vm, "fromFile", &err);
+    GVariant *ff = NULL;
+    g_assert_true(gum_quick_vm_get_global(vm, "fromFile", &ff, &err));
     g_assert_cmpstr(g_variant_get_string(ff, NULL), ==, "JS_OK");
     g_variant_unref(ff);
     g_assert_true(gum_quick_vm_dofile(vm, qjs_path, &err));
@@ -394,7 +401,8 @@ static void test_eval_dofile_bytecode_and_globals(void) {
     g_free(tmp_dir);
 
     g_assert_true(gum_quick_vm_exec(vm, "export const v = 1; globalThis.esmRan = v + 4;", "mod.mjs", &err));
-    GVariant *esm = gum_quick_vm_get_global(vm, "esmRan", &err);
+    GVariant *esm = NULL;
+    g_assert_true(gum_quick_vm_get_global(vm, "esmRan", &esm, &err));
     g_assert_cmpint(g_variant_get_int32(esm), ==, 5);
     g_variant_unref(esm);
 
@@ -529,13 +537,8 @@ static gboolean on_async_bytes_timer(GumQuickPromise *p, JSContext *ctx, gpointe
 
 static JSValue async_bytes_later(GumQuickCall *call, gpointer ud) {
     (void)ud;
-    GumQuickPromise *p = NULL;
-    JSValue ret = gum_quick_call_new_promise(call, NULL, &p);
-    if (p == NULL)
-        return ret;
-    gum_quick_promise_watch_source(p, g_timeout_source_new(10),
-                                   on_async_bytes_timer, NULL, NULL);
-    return ret;
+    return gum_quick_call_watch_source(call, NULL, g_timeout_source_new(10),
+                                       on_async_bytes_timer, NULL, NULL);
 }
 
 static gpointer worker_resolve_thread(gpointer ud) {
@@ -620,7 +623,8 @@ static void test_async_host_promises(void) {
         "async_host.js", &err));
     gum_quick_vm_run(vm, TRUE);
 
-    GVariant *res = gum_quick_vm_get_global(vm, "res", &err);
+    GVariant *res = NULL;
+    g_assert_true(gum_quick_vm_get_global(vm, "res", &res, &err));
     g_assert_nonnull(res);
     g_assert_cmpstr(g_variant_get_string(res, NULL), ==,
                     "40:80:FROM_WORKER:ASYNC_HOST_DENIED:true");
@@ -644,7 +648,8 @@ static void test_async_host_promises(void) {
         "(async () => { globalThis.w = await fromWorker(); })();", "w.js", &err));
     while (gum_quick_vm_has_pending_activity(worker.vm))
         g_usleep(2000);
-    GVariant *wv = gum_quick_vm_get_global(worker.vm, "w", &err);
+    GVariant *wv = NULL;
+    g_assert_true(gum_quick_vm_get_global(worker.vm, "w", &wv, &err));
     g_assert_nonnull(wv);
     g_assert_cmpstr(g_variant_get_string(wv, NULL), ==, "FROM_WORKER");
     g_variant_unref(wv);
@@ -677,8 +682,8 @@ static JSValue trigger_reentrant_fn(GumQuickCall *call, gpointer ud) {
     GError *err = NULL;
     if (!gum_quick_call_parse_args(call, "i", &n))
         return JS_EXCEPTION;
-    GVariant *r = gum_quick_callback_call_va(st->cb, &err, "(i)", n + 1);
-    if (err != NULL)
+    GVariant *r = NULL;
+    if (!gum_quick_callback_call_va(st->cb, &r, &err, "(i)", n + 1))
         return gum_quick_call_throw_error(call, &err);
     return gum_quick_variant_take_to_js(call->ctx, r);
 }
@@ -723,18 +728,21 @@ static void test_callbacks_and_c_to_js_calls(void) {
         "setCb(n => n * 2);\n",
         "cb_test.js", &err));
 
-    GVariant *sum = gum_quick_vm_call_va(vm, "counter.add", &err, "(ii)", 10, 5);
+    GVariant *sum = NULL;
+    g_assert_true(gum_quick_vm_call_va(vm, "counter.add", &sum, &err, "(ii)", 10, 5));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(sum), ==, 115);
     g_variant_unref(sum);
 
     g_assert_true(gum_quick_callback_is_valid(st.cb));
-    GVariant *cb_res = gum_quick_callback_call_va(st.cb, &err, "(i)", 21);
+    GVariant *cb_res = NULL;
+    g_assert_true(gum_quick_callback_call_va(st.cb, &cb_res, &err, "(i)", 21));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(cb_res), ==, 42);
     g_variant_unref(cb_res);
 
-    GVariant *re_res = gum_quick_vm_eval(vm, "reenter(9)", "re.js", &err);
+    GVariant *re_res = NULL;
+    g_assert_true(gum_quick_vm_eval(vm, "reenter(9)", "re.js", &re_res, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(re_res), ==, 20);
     g_variant_unref(re_res);
@@ -772,7 +780,8 @@ static void test_callbacks_and_c_to_js_calls(void) {
     g_free(unsettled.async_err);
 
     g_assert_false(gum_quick_callback_is_valid(st.cb));
-    GVariant *after = gum_quick_callback_call_va(st.cb, &err, "(i)", 1);
+    GVariant *after = NULL;
+    g_assert_false(gum_quick_callback_call_va(st.cb, &after, &err, "(i)", 1));
     g_assert_null(after);
     g_assert_nonnull(err);
     g_clear_error(&err);
@@ -812,7 +821,8 @@ static void test_multi_vm_class_isolation(void) {
     }
 
     for (int i = 0; i < 3; i++) {
-        GVariant *res = gum_quick_vm_call_va(vms[i], "exercise", &err, "(i)", (i + 1) * 100);
+        GVariant *res = NULL;
+        g_assert_true(gum_quick_vm_call_va(vms[i], "exercise", &res, &err, "(i)", (i + 1) * 100));
         g_assert_no_error(err);
         char expect[32];
         snprintf(expect, sizeof(expect), "%d:", (i + 1) * 100 + 10);
@@ -897,7 +907,8 @@ static void test_interrupt_and_terminate(void) {
         g_usleep(1000);
     gum_quick_vm_interrupt(w1.vm);
 
-    GVariant *alive = gum_quick_vm_call(w1.vm, "ping", NULL, &err);
+    GVariant *alive = NULL;
+    g_assert_true(gum_quick_vm_call(w1.vm, "ping", NULL, &alive, &err));
     g_assert_no_error(err);
     g_assert_cmpstr(g_variant_get_string(alive, NULL), ==, "STILL_ALIVE");
     g_variant_unref(alive);
@@ -952,7 +963,8 @@ static void test_hotplug_50x_and_midflight_cancel(void) {
         g_assert_true(gum_quick_vm_exec(hvm,
             "setInterval(() => {}, 25); globalThis.doubleIt = x => x * 2;",
             "hot.js", &err));
-        GVariant *r = gum_quick_vm_call_va(hvm, "doubleIt", &err, "(i)", i);
+        GVariant *r = NULL;
+        g_assert_true(gum_quick_vm_call_va(hvm, "doubleIt", &r, &err, "(i)", i));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(r), ==, i * 2);
         g_variant_unref(r);
@@ -1049,7 +1061,7 @@ static gpointer worker_vm_thread_main(gpointer ud) {
     GumQuickVm *vm = new_private_vm(&err);
     g_assert_no_error(err);
     g_assert_true(gum_quick_vm_is_owner_thread(vm));
-    g_assert_true(gum_quick_vm_get_context(vm) != g_main_context_default());
+    g_assert_true(gum_quick_vm_get_main_context(vm) != g_main_context_default());
 
     gum_quick_vm_register_func(vm, "parkExternal", worker_park_promise, 0, slot, NULL);
 
@@ -1114,8 +1126,9 @@ static gpointer two_vms_one_loop_worker(gpointer ud) {
     while (gum_quick_vm_has_pending_activity(vm_a) || gum_quick_vm_has_pending_activity(vm_b))
         g_main_context_iteration(ctx, TRUE);
 
-    GVariant *ra = gum_quick_vm_get_global(vm_a, "res", &err);
-    GVariant *rb = gum_quick_vm_get_global(vm_b, "res", &err);
+    GVariant *ra = NULL, *rb = NULL;
+    g_assert_true(gum_quick_vm_get_global(vm_a, "res", &ra, &err));
+    g_assert_true(gum_quick_vm_get_global(vm_b, "res", &rb, &err));
     char exp_a[64], exp_b[64];
     snprintf(exp_a, sizeof(exp_a), "A:%" G_GUINT64_FORMAT, *out_tid);
     snprintf(exp_b, sizeof(exp_b), "B:%" G_GUINT64_FORMAT, *out_tid);
@@ -1161,7 +1174,8 @@ static void test_multithread_parallel_vms_and_cross_thread_dispatch(void) {
 
     /* Cross-thread sync calls, compile, async calls, and Promise settlement */
     for (int i = 0; i < N_WORKERS; i++) {
-        GVariant *info = gum_quick_vm_call_va(slots[i].vm, "getInfo", &err, "(i)", 10 + i);
+        GVariant *info = NULL;
+        g_assert_true(gum_quick_vm_call_va(slots[i].vm, "getInfo", &info, &err, "(i)", 10 + i));
         g_assert_no_error(err);
         const gchar *tid_str = NULL;
         gint val = 0;
@@ -1206,7 +1220,7 @@ static void test_multithread_parallel_vms_and_cross_thread_dispatch(void) {
         /* Verify cross-thread Promise continuation ran on the worker's own thread */
         GVariant *ext = NULL;
         for (int tries = 0; tries < 100 && ext == NULL; tries++) {
-            ext = gum_quick_vm_get_global(slots[i].vm, "extRes", &err);
+            g_assert_true(gum_quick_vm_get_global(slots[i].vm, "extRes", &ext, &err));
             g_assert_no_error(err);
             if (ext == NULL)
                 g_usleep(1000);
@@ -1283,7 +1297,8 @@ static void test_thread_handoff_bind_current_thread(void) {
     g_mutex_unlock(&st.mutex);
 
     g_assert_false(gum_quick_vm_is_owner_thread(st.vm));
-    GVariant *tid = gum_quick_vm_call(st.vm, "whoRunsMe", NULL, &err);
+    GVariant *tid = NULL;
+    g_assert_true(gum_quick_vm_call(st.vm, "whoRunsMe", NULL, &tid, &err));
     g_assert_no_error(err);
     char exp[64];
     snprintf(exp, sizeof(exp), "%" G_GUINT64_FORMAT, st.worker_tid);
@@ -1394,7 +1409,7 @@ static const GumQuickClassDef k_sensor_class = {
 };
 
 static gboolean sensor_binding_init(GumQuickVm *vm, JSContext *ctx,
-                                    JSValue global_obj, gpointer ud,
+                                    JSValueConst global_obj, gpointer ud,
                                     GError **error) {
     (void)ctx;
     (void)error;
@@ -1493,9 +1508,10 @@ static void test_host_safe_exit_and_script_args(void) {
     g_assert_cmpint(gum_quick_vm_get_exit_code(vm, &has_exited), ==, 0);
     g_assert_false(has_exited);
 
-    GVariant *check = gum_quick_vm_eval(vm,
+    GVariant *check = NULL;
+    g_assert_true(gum_quick_vm_eval(vm,
         "JSON.stringify({ args: Process.getArgs(), path: Process.getScriptPath() })",
-        "args.js", &err);
+        "args.js", &check, &err));
     g_assert_no_error(err);
     g_assert_nonnull(strstr(g_variant_get_string(check, NULL), "\"--mode\",\"prod\",\"file.bin\""));
     g_assert_nonnull(strstr(g_variant_get_string(check, NULL), "/opt/app/agent.js"));
@@ -1612,22 +1628,25 @@ static void test_hardening_regressions(void) {
     g_assert_no_error(err);
 
     /* P1-4: BigInt exact 64-bit signed/unsigned + overflow rejection */
-    GVariant *u64v = gum_quick_vm_eval(vm, "(1n << 63n) + 7n", "u64.js", &err);
+    GVariant *u64v = NULL;
+    g_assert_true(gum_quick_vm_eval(vm, "(1n << 63n) + 7n", "u64.js", &u64v, &err));
     g_assert_no_error(err);
     g_assert_nonnull(u64v);
     g_assert_cmpstr(g_variant_get_type_string(u64v), ==, "t");
     g_assert_cmpuint(g_variant_get_uint64(u64v), ==, ((guint64)1 << 63) + 7);
     g_variant_unref(u64v);
 
-    GVariant *ovf = gum_quick_vm_eval(vm, "1n << 64n", "ovf.js", &err);
+    GVariant *ovf = NULL;
+    g_assert_false(gum_quick_vm_eval(vm, "1n << 64n", "ovf.js", &ovf, &err));
     g_assert_null(ovf);
     g_assert_nonnull(err);
     g_clear_error(&err);
 
     /* P1-5: DataView slice -> GVariant 'ay' respects byteOffset & byteLength */
-    GVariant *dv = gum_quick_vm_eval(vm,
+    GVariant *dv = NULL;
+    g_assert_true(gum_quick_vm_eval(vm,
         "new DataView(new Uint8Array([9, 10, 20, 30, 99]).buffer, 1, 3)",
-        "dv.js", &err);
+        "dv.js", &dv, &err));
     g_assert_no_error(err);
     g_assert_nonnull(dv);
     g_assert_cmpstr(g_variant_get_type_string(dv), ==, "ay");
@@ -1645,14 +1664,16 @@ static void test_hardening_regressions(void) {
     g_assert_cmpint(g_atomic_int_get(&cctx.compile_ok), ==, 10);
 
     /* Final review regressions: embedded NUL dict key & detached ArrayBuffer reject cleanly */
-    GVariant *nul_key = gum_quick_vm_eval(vm, "({ ['a\\0b']: 1 })", "nulkey.js", &err);
+    GVariant *nul_key = NULL;
+    g_assert_false(gum_quick_vm_eval(vm, "({ ['a\\0b']: 1 })", "nulkey.js", &nul_key, &err));
     g_assert_null(nul_key);
     g_assert_nonnull(err);
     g_clear_error(&err);
 
-    GVariant *detached = gum_quick_vm_eval(vm,
+    GVariant *detached = NULL;
+    g_assert_false(gum_quick_vm_eval(vm,
         "(() => { const ab = new ArrayBuffer(4); ab.transfer(); return ab; })()",
-        "detached.js", &err);
+        "detached.js", &detached, &err));
     g_assert_null(detached);
     g_assert_nonnull(err);
     g_clear_error(&err);
@@ -1705,7 +1726,8 @@ static void test_hardening_regressions(void) {
         gum_quick_vm_register_func(rev_vm, "dynFn", dyn_version_fn, 0,
             GINT_TO_POINTER(i), NULL);
     }
-    GVariant *dyn_res = gum_quick_vm_eval(rev_vm, "gc(); dynFn();", "dyn.js", &err);
+    GVariant *dyn_res = NULL;
+    g_assert_true(gum_quick_vm_eval(rev_vm, "gc(); dynFn();", "dyn.js", &dyn_res, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(dyn_res), ==, 300);
     g_variant_unref(dyn_res);
@@ -1716,7 +1738,8 @@ static void test_hardening_regressions(void) {
         "globalThis.esmScanOk = ok;\n",
         "scan.js", &err));
     g_assert_no_error(err);
-    GVariant *scan_ok = gum_quick_vm_get_global(rev_vm, "esmScanOk", &err);
+    GVariant *scan_ok = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "esmScanOk", &scan_ok, &err));
     g_assert_no_error(err);
     g_assert_true(g_variant_get_boolean(scan_ok));
     g_variant_unref(scan_ok);
@@ -1725,7 +1748,8 @@ static void test_hardening_regressions(void) {
         "const obj = { import: { meta: 7 } }; globalThis.nonEsmVal = obj.import.meta;",
         "plain.js", &err));
     g_assert_no_error(err);
-    GVariant *non_esm = gum_quick_vm_get_global(rev_vm, "nonEsmVal", &err);
+    GVariant *non_esm = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "nonEsmVal", &non_esm, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(non_esm), ==, 7);
     g_variant_unref(non_esm);
@@ -1741,7 +1765,8 @@ static void test_hardening_regressions(void) {
         "tpl_tla.js", &err));
     g_assert_no_error(err);
     gum_quick_vm_run(rev_vm, TRUE);
-    GVariant *tpl_tla = gum_quick_vm_get_global(rev_vm, "tplTla", &err);
+    GVariant *tpl_tla = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "tplTla", &tpl_tla, &err));
     g_assert_no_error(err);
     g_assert_cmpstr(g_variant_get_string(tpl_tla, NULL), ==, "val=42");
     g_variant_unref(tpl_tla);
@@ -1751,7 +1776,8 @@ static void test_hardening_regressions(void) {
         "var arrowStaysGlobal = 123;",
         "arrow_global.js", &err));
     g_assert_no_error(err);
-    GVariant *arrow_g = gum_quick_vm_get_global(rev_vm, "arrowStaysGlobal", &err);
+    GVariant *arrow_g = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "arrowStaysGlobal", &arrow_g, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(arrow_g), ==, 123);
     g_variant_unref(arrow_g);
@@ -1760,7 +1786,8 @@ static void test_hardening_regressions(void) {
         "let await = 9; var letAwaitGlobal = await;",
         "let_await.js", &err));
     g_assert_no_error(err);
-    GVariant *await_g = gum_quick_vm_get_global(rev_vm, "letAwaitGlobal", &err);
+    GVariant *await_g = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "letAwaitGlobal", &await_g, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(await_g), ==, 9);
     g_variant_unref(await_g);
@@ -1769,7 +1796,8 @@ static void test_hardening_regressions(void) {
         "\xEF\xBB\xBF" "export const bomVal = 55; globalThis.bomOut = bomVal;",
         "bom_mod.js", &err));
     g_assert_no_error(err);
-    GVariant *bom_v = gum_quick_vm_get_global(rev_vm, "bomOut", &err);
+    GVariant *bom_v = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "bomOut", &bom_v, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(bom_v), ==, 55);
     g_variant_unref(bom_v);
@@ -1778,7 +1806,8 @@ static void test_hardening_regressions(void) {
         "var mjsPrivate = 1;",
         "scoped.mjs", &err));
     g_assert_no_error(err);
-    GVariant *has_mjs = gum_quick_vm_eval(rev_vm, "'mjsPrivate' in globalThis", "chk.js", &err);
+    GVariant *has_mjs = NULL;
+    g_assert_true(gum_quick_vm_eval(rev_vm, "'mjsPrivate' in globalThis", "chk.js", &has_mjs, &err));
     g_assert_no_error(err);
     g_assert_false(g_variant_get_boolean(has_mjs));
     g_variant_unref(has_mjs);
@@ -1836,7 +1865,8 @@ static void test_hardening_regressions(void) {
         "globalThis.emptyFnameUrl = import.meta.url;",
         "", &err));
     g_assert_no_error(err);
-    GVariant *empty_url = gum_quick_vm_get_global(rev_vm, "emptyFnameUrl", &err);
+    GVariant *empty_url = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "emptyFnameUrl", &empty_url, &err));
     g_assert_cmpstr(g_variant_get_string(empty_url, NULL), ==, "<eval>");
     g_variant_unref(empty_url);
 
@@ -1851,8 +1881,9 @@ static void test_hardening_regressions(void) {
         "globalThis.evalMetaUrl = import.meta.url; globalThis.evalMetaDir = import.meta.dirname;",
         NULL, &err));
     g_assert_no_error(err);
-    GVariant *eval_url = gum_quick_vm_get_global(rev_vm, "evalMetaUrl", &err);
-    GVariant *eval_dir = gum_quick_vm_get_global(rev_vm, "evalMetaDir", &err);
+    GVariant *eval_url = NULL, *eval_dir = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "evalMetaUrl", &eval_url, &err));
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "evalMetaDir", &eval_dir, &err));
     g_assert_cmpstr(g_variant_get_string(eval_url, NULL), ==, "<eval>");
     g_assert_cmpstr(g_variant_get_string(eval_dir, NULL), ==, ".");
     g_variant_unref(eval_url);
@@ -1862,7 +1893,8 @@ static void test_hardening_regressions(void) {
         "globalThis.spaceMetaUrl = import.meta.url;",
         "/tmp/my dir/a#1.mjs", &err));
     g_assert_no_error(err);
-    GVariant *space_url = gum_quick_vm_get_global(rev_vm, "spaceMetaUrl", &err);
+    GVariant *space_url = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "spaceMetaUrl", &space_url, &err));
     g_assert_cmpstr(g_variant_get_string(space_url, NULL), ==, "file:///tmp/my%20dir/a%231.mjs");
     g_variant_unref(space_url);
 
@@ -1879,7 +1911,8 @@ static void test_hardening_regressions(void) {
         "micro_mod.mjs", &err));
     g_assert_no_error(err);
     gum_quick_vm_run(rev_vm, TRUE);
-    GVariant *mod_cnt = gum_quick_vm_get_global(rev_vm, "modMicroCount", &err);
+    GVariant *mod_cnt = NULL;
+    g_assert_true(gum_quick_vm_get_global(rev_vm, "modMicroCount", &mod_cnt, &err));
     g_assert_no_error(err);
     g_assert_cmpint(g_variant_get_int32(mod_cnt), >=, 10000);
     g_variant_unref(mod_cnt);
@@ -1949,7 +1982,8 @@ static void test_hardening_regressions(void) {
         gum_quick_vm_run(ext_vm, TRUE);
 
         /* 1st delivery ran JS callback & auto-cancelled; 2nd triggered unhandled_handler */
-        GVariant *hits = gum_quick_vm_get_global(ext_vm, "sigHits", &err);
+        GVariant *hits = NULL;
+        g_assert_true(gum_quick_vm_get_global(ext_vm, "sigHits", &hits, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(hits), ==, 1);
         g_variant_unref(hits);
@@ -2035,7 +2069,8 @@ static void test_hardening_regressions(void) {
         g_assert_no_error(err);
 
         for (int tries = 0; tries < 200; tries++) {
-            GVariant *r = gum_quick_vm_get_global(srv_vm.vm, "acceptLoopReady", &err);
+            GVariant *r = NULL;
+            g_assert_true(gum_quick_vm_get_global(srv_vm.vm, "acceptLoopReady", &r, &err));
             g_assert_no_error(err);
             ready = r != NULL && g_variant_get_boolean(r);
             g_clear_pointer(&r, g_variant_unref);
@@ -2094,7 +2129,8 @@ static void test_hardening_regressions(void) {
         g_source_destroy(watchdog);
         g_source_unref(watchdog);
 
-        GVariant *ok = gum_quick_vm_get_global(custom_vm, "customLoopOk", &err);
+        GVariant *ok = NULL;
+        g_assert_true(gum_quick_vm_get_global(custom_vm, "customLoopOk", &ok, &err));
         g_assert_no_error(err);
         g_assert_nonnull(ok);
         g_assert_true(g_variant_get_boolean(ok));
@@ -2371,14 +2407,8 @@ static JSValue fm_async_child_wait(GumQuickCall *call, gpointer ud) {
         return gum_quick_call_reject_exception(call);
 
     const GumQuickPromiseOptions popts = { .resource = res, .js_options = &opts };
-    GumQuickPromise *p = NULL;
-    JSValue js_p = gum_quick_call_new_promise(call, &popts, &p);
-    if (p == NULL)
-        return js_p;
-
-    gum_quick_promise_watch_source(p, g_timeout_source_new(delay_ms),
-                                   fm_timer_resolve, m->log, fm_ud_destroy_check_js);
-    return js_p;
+    return gum_quick_call_watch_source(call, &popts, g_timeout_source_new(delay_ms),
+                                       fm_timer_resolve, m->log, fm_ud_destroy_check_js);
 }
 
 static JSValue fm_async_child_abandon(GumQuickCall *call, gpointer ud) {
@@ -2421,7 +2451,7 @@ static JSValue fm_attach_timer(GumQuickCall *call, gpointer ud) {
         return gum_quick_call_reject_exception(call);
 
     const GumQuickPromiseOptions popts = { .js_options = &opts };
-    GumQuickPromise *p = NULL;
+    g_autoptr(GumQuickPromise) p = NULL;
     JSValue js_p = gum_quick_call_new_promise(call, &popts, &p);
     if (p == NULL)
         return js_p;
@@ -2680,8 +2710,9 @@ static void fm_register_in_scope(GumQuickVm *vm, JSContext *ctx, gpointer ud) {
 static void fm_register(GumQuickVm *vm, FoundationModule *m) {
     {
         g_autoptr(GumQuickScope) scope = gum_quick_scope_enter(vm);
-        g_assert_nonnull(scope);
-        fm_register_in_scope(vm, gum_quick_vm_get_js_context(vm), m);
+        JSContext *ctx = gum_quick_scope_get_js_context(scope);
+        g_assert_nonnull(ctx);
+        fm_register_in_scope(vm, ctx, m);
     }
 
     const GumQuickFuncDef mod_fns[] = {
@@ -2790,7 +2821,8 @@ static void test_resource_lifecycle_and_async_foundation(void) {
         g_assert_no_error(err);
         gum_quick_vm_run(vm, TRUE);
 
-        GVariant *rv = gum_quick_vm_get_global(vm, "asyncRes", &err);
+        GVariant *rv = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "asyncRes", &rv, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "true:true:true");
         g_variant_unref(rv);
@@ -2875,7 +2907,8 @@ static void test_resource_lifecycle_and_async_foundation(void) {
         g_assert_no_error(err);
         gum_quick_vm_run(vm, TRUE);
 
-        GVariant *rv = gum_quick_vm_get_global(vm, "p4", &err);
+        GVariant *rv = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "p4", &rv, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(rv, NULL), ==,
             "timer-done|instant-stop|live-stop|TimeoutError|EACCES|g-io-error-quark|denied-from-thread|true");
@@ -2924,7 +2957,8 @@ static void test_resource_lifecycle_and_async_foundation(void) {
         g_assert_no_error(err);
         gum_quick_vm_run(vm, TRUE);
 
-        GVariant *rv = gum_quick_vm_get_global(vm, "srRes", &err);
+        GVariant *rv = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "srRes", &rv, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "10:skip-2:30:40");
         g_variant_unref(rv);
@@ -2955,7 +2989,7 @@ static void test_resource_lifecycle_and_async_foundation(void) {
         g_assert_no_error(err);
         gum_quick_vm_run(vm, TRUE);
 
-        rv = gum_quick_vm_get_global(vm, "srClose", &err);
+        g_assert_true(gum_quick_vm_get_global(vm, "srClose", &rv, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "true:true:true");
         g_variant_unref(rv);
@@ -3040,7 +3074,8 @@ test_audit_p0_regressions(void)
         g_assert_no_error(err);
         gum_quick_vm_run(vm, TRUE);
 
-        GVariant *rv = gum_quick_vm_get_global(vm, "p0Result", &err);
+        GVariant *rv = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "p0Result", &rv, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(rv, NULL), ==, "true:true");
         g_variant_unref(rv);
@@ -3067,20 +3102,23 @@ test_audit_p0_regressions(void)
         g_assert_no_error(err);
         gum_quick_vm_run(vm_a, TRUE);
 
-        GVariant *va = gum_quick_vm_get_global(vm_a, "aOwn", &err);
+        GVariant *va = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm_a, "aOwn", &va, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(va, NULL), ==, "alpha");
         g_variant_unref(va);
 
-        GVariant *vsub = gum_quick_vm_get_global(vm_a, "aSub", &err);
+        GVariant *vsub = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm_a, "aSub", &vsub, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(vsub, NULL), ==, "alpha");
         g_variant_unref(vsub);
 
         g_assert_null(g_getenv("GQJS_P0_ISO"));
 
-        GVariant *vb = gum_quick_vm_eval(vm_b,
-            "Process.getenv('GQJS_P0_ISO') === null", "p0_6_b.js", &err);
+        GVariant *vb = NULL;
+        g_assert_true(gum_quick_vm_eval(vm_b,
+            "Process.getenv('GQJS_P0_ISO') === null", "p0_6_b.js", &vb, &err));
         g_assert_no_error(err);
         g_assert_true(g_variant_get_boolean(vb));
         g_variant_unref(vb);
@@ -3104,7 +3142,8 @@ test_audit_p0_regressions(void)
         GumQuickVm *vm = new_private_vm(&err);
         g_assert_no_error(err);
         for (gsize i = 0; i < G_N_ELEMENTS(exprs); i++) {
-            GVariant *res = gum_quick_vm_eval(vm, exprs[i], "variant_reject.js", &err);
+            GVariant *res = NULL;
+            g_assert_false(gum_quick_vm_eval(vm, exprs[i], "variant_reject.js", &res, &err));
             g_assert_null(res);
             g_assert_nonnull(err);
             g_clear_error(&err);
@@ -3154,7 +3193,8 @@ test_vm_options_ab_accounting_and_runtime_cache(void)
         g_assert_no_error(err);
         g_bytes_unref(bc);
 
-        GVariant *v = gum_quick_vm_get_global(vm, "compiledValue", &err);
+        GVariant *v = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "compiledValue", &v, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(v), ==, 42);
         g_variant_unref(v);
@@ -3301,7 +3341,8 @@ test_vm_options_ab_accounting_and_runtime_cache(void)
             "no_eval.js", &err));
         g_assert_no_error(err);
 
-        GVariant *v = gum_quick_vm_eval(vm, "20 + 22", "c_eval.js", &err);
+        GVariant *v = NULL;
+        g_assert_true(gum_quick_vm_eval(vm, "20 + 22", "c_eval.js", &v, &err));
         g_assert_no_error(err);
         g_assert_nonnull(v);
         g_assert_cmpint(g_variant_get_int32(v), ==, 42);
@@ -3438,7 +3479,7 @@ typedef struct {
 } DisposeCheckState;
 
 static gboolean on_dispose_check_init(GumQuickVm *vm, JSContext *ctx,
-                                      JSValue global_obj, gpointer ud,
+                                      JSValueConst global_obj, gpointer ud,
                                       GError **error) {
     (void)vm;
     (void)ctx;
@@ -3539,9 +3580,8 @@ typedef struct {
 static JSValue host_invoke_inner_exit(GumQuickCall *call, gpointer ud) {
     NestedExitHostCtx *ctx = ud;
     GError *inner_err = NULL;
-    GVariant *res = gum_quick_vm_call(call->vm, "__innerExit", NULL, &inner_err);
-    g_clear_pointer(&res, g_variant_unref);
-    ctx->inner_call_ok = (inner_err == NULL);
+    gboolean ok = gum_quick_vm_call(call->vm, "__innerExit", NULL, NULL, &inner_err);
+    ctx->inner_call_ok = (ok && inner_err == NULL);
     g_clear_error(&inner_err);
     /* Still inside outer scope_depth == 1: exit_handler must NOT have fired yet */
     if (ctx->exit_state->count != 0)
@@ -3759,33 +3799,39 @@ static void test_micro_container_host_primitives(void) {
             "alias_ok.js", &err));
         g_assert_no_error(err);
 
-        GVariant *res = gum_quick_vm_get_global(vm, "__res", &err);
+        GVariant *res = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__res", &res, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(res), ==, 84);
         g_variant_unref(res);
 
-        GVariant *cnt = gum_quick_vm_get_global(vm, "__counter", &err);
+        GVariant *cnt = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__counter", &cnt, &err));
         g_assert_no_error(err);
         /* Relative './shared.js' and bare 'app/shared.js' must share singleton module */
         g_assert_cmpint(g_variant_get_int32(cnt), ==, 1);
         g_variant_unref(cnt);
 
-        GVariant *pkg = gum_quick_vm_get_global(vm, "__pkg", &err);
+        GVariant *pkg = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__pkg", &pkg, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(pkg, NULL), ==, "pkg-idx");
         g_variant_unref(pkg);
 
-        GVariant *tag = gum_quick_vm_get_global(vm, "__tag", &err);
+        GVariant *tag = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__tag", &tag, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(tag, NULL), ==, "v2-longest");
         g_variant_unref(tag);
 
-        GVariant *scoped = gum_quick_vm_get_global(vm, "__scoped", &err);
+        GVariant *scoped = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__scoped", &scoped, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(scoped), ==, 42);
         g_variant_unref(scoped);
 
-        GVariant *hot1 = gum_quick_vm_get_global(vm, "__hotV1", &err);
+        GVariant *hot1 = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__hotV1", &hot1, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(hot1, NULL), ==, "v1-shadow");
         g_variant_unref(hot1);
@@ -3797,7 +3843,8 @@ static void test_micro_container_host_primitives(void) {
             "globalThis.__hotV2 = hotV2;\n",
             "alias_hot_update.js", &err));
         g_assert_no_error(err);
-        GVariant *hot2 = gum_quick_vm_get_global(vm, "__hotV2", &err);
+        GVariant *hot2 = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__hotV2", &hot2, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(hot2, NULL), ==, "v2-longest");
         g_variant_unref(hot2);
@@ -3935,7 +3982,8 @@ static void test_micro_container_host_primitives(void) {
         g_assert_cmpuint(idle_seq, ==, 0);
 
         /* Soft seq-interrupt keeps VM healthy for subsequent evaluations */
-        GVariant *alive = gum_quick_vm_eval(vm, "21 * 2", "alive.js", &err);
+        GVariant *alive = NULL;
+        g_assert_true(gum_quick_vm_eval(vm, "21 * 2", "alive.js", &alive, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(alive), ==, 42);
         g_variant_unref(alive);
@@ -3946,11 +3994,10 @@ static void test_micro_container_host_primitives(void) {
         while (!g_atomic_int_get(&poll.started))
             g_usleep(500);
         for (int i = 0; i < 300; i++) {
-            GVariant *r = gum_quick_vm_eval(vm,
+            g_assert_true(gum_quick_vm_eval(vm,
                 "(() => { let s = 0; for (let i = 0; i < 1500; i++) s += i; console.log(s); return s; })()",
-                "short.js", &err);
+                "short.js", NULL, &err));
             g_assert_no_error(err);
-            g_variant_unref(r);
         }
         g_atomic_int_set(&poll.stop, 1);
         g_thread_join(poller);
@@ -4191,34 +4238,40 @@ static void test_micro_container_host_primitives(void) {
         g_assert_no_error(err);
         gum_quick_vm_run(vm, TRUE);
 
-        GVariant *out = gum_quick_vm_get_global(vm, "__hookOut", &err);
+        GVariant *out = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__hookOut", &out, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(out, NULL), ==, "from-host|unset|0077");
         g_variant_unref(out);
 
-        GVariant *no_opts = gum_quick_vm_get_global(vm, "__noOptsOut", &err);
+        GVariant *no_opts = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__noOptsOut", &no_opts, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(no_opts, NULL), ==, "from-host");
         g_variant_unref(no_opts);
 
-        GVariant *spawn_out = gum_quick_vm_get_global(vm, "__spawnOut", &err);
+        GVariant *spawn_out = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__spawnOut", &spawn_out, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(spawn_out, NULL), ==, "from-host|0077");
         g_variant_unref(spawn_out);
 
-        GVariant *exec_deny = gum_quick_vm_get_global(vm, "__execDeny", &err);
+        GVariant *exec_deny = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__execDeny", &exec_deny, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(exec_deny, NULL), ==,
             "EACCES|blocked by host hook");
         g_variant_unref(exec_deny);
 
-        GVariant *def_deny = gum_quick_vm_get_global(vm, "__defDeny", &err);
+        GVariant *def_deny = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__defDeny", &def_deny, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(def_deny, NULL), ==,
             "EACCES|subprocess spawn denied by host policy");
         g_variant_unref(def_deny);
 
-        GVariant *spawn_deny = gum_quick_vm_get_global(vm, "__spawnDeny", &err);
+        GVariant *spawn_deny = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__spawnDeny", &spawn_deny, &err));
         g_assert_no_error(err);
         g_assert_cmpstr(g_variant_get_string(spawn_deny, NULL), ==,
             "EACCES|blocked by host hook");
@@ -4749,14 +4802,9 @@ static gboolean p3_abandon_watch_cb(GumQuickPromise *p, JSContext *ctx, gpointer
 
 static JSValue p3_watch_abandon(GumQuickCall *call, gpointer ud) {
     (void)ud;
-    GumQuickPromise *p = NULL;
-    JSValue js_p = gum_quick_call_new_promise(call, NULL, &p);
-    if (p == NULL)
-        return js_p;
-    gum_quick_promise_watch_source(p, g_timeout_source_new(5),
-                                   p3_abandon_watch_cb, GINT_TO_POINTER(1),
-                                   p3_abandon_watch_free);
-    return js_p;
+    return gum_quick_call_watch_source(call, NULL, g_timeout_source_new(5),
+                                       p3_abandon_watch_cb, GINT_TO_POINTER(1),
+                                       p3_abandon_watch_free);
 }
 
 /* Regression: throw_error_with_prop on non-GIO submit_async path (gio_op == NULL). */
@@ -4766,7 +4814,7 @@ static gboolean p3_non_gio_prop_timer(gpointer ud) {
     JSValue exc = JS_UNDEFINED;
     {
         g_autoptr(GumQuickScope) scope = gum_quick_scope_enter(vm);
-        JSContext *ctx = gum_quick_vm_get_js_context(vm);
+        JSContext *ctx = gum_quick_scope_get_js_context(scope);
         GError *gerr = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED, "non-gio cancel");
         JSValue thrown = gum_quick_promise_throw_error_with_prop(
             p, ctx, &gerr, "partialSize", JS_NewInt32(ctx, 77));
@@ -4782,7 +4830,7 @@ static void p3_non_gio_prop_start(GumQuickPromise *p, gpointer handle, gpointer 
     (void)handle; (void)op_data;
     GSource *src = g_timeout_source_new(20);
     g_source_set_callback(src, p3_non_gio_prop_timer, p, NULL);
-    g_source_attach(src, gum_quick_vm_get_context(gum_quick_promise_get_vm(p)));
+    g_source_attach(src, gum_quick_vm_get_main_context(gum_quick_promise_get_vm(p)));
     g_source_unref(src);
 }
 
@@ -4813,17 +4861,17 @@ static gboolean p3_serial_timer(GumQuickPromise *p, JSContext *ctx, gpointer ud)
 }
 
 static void p3_serial_start(GumQuickPromise *p, gpointer handle, gpointer op_data) {
+    g_autoptr(GumQuickPromise) owned = p;
     Phase3Handle *h = handle;
     P3SerialOpData *d = op_data;
     h->start_count++;
     g_string_append_printf(h->order, "S%d,", d->id);
     if (d->sync_settle) {
         g_string_append_printf(h->order, "E%d,", d->id);
-        gum_quick_promise_resolve(p, g_variant_new_int32(d->id * 10));
-        gum_quick_promise_unref(p);
+        gum_quick_promise_resolve_va(owned, "i", d->id * 10);
         return;
     }
-    gum_quick_promise_watch_source(p, g_timeout_source_new(d->delay_ms),
+    gum_quick_promise_watch_source(owned, g_timeout_source_new(d->delay_ms),
                                    p3_serial_timer, d, NULL);
 }
 
@@ -4917,8 +4965,8 @@ static JSValue p3_parse_opts_and_wait(GumQuickCall *call, gpointer ud) {
     gboolean fail_early = FALSE;
     guint def_timeout = 0;
     gboolean has_def = FALSE;
-    if (!gum_quick_opt_bool(call->ctx, plain, "failEarly", &fail_early) ||
-        !gum_quick_opt_uint(call->ctx, plain, "defaultTimeout", &def_timeout, &has_def))
+    if (!gum_quick_call_opt_bool(call, plain, "failEarly", &fail_early) ||
+        !gum_quick_call_opt_uint(call, plain, "defaultTimeout", &def_timeout, &has_def))
         return JS_EXCEPTION;
 
     if (fail_early)
@@ -4927,14 +4975,8 @@ static JSValue p3_parse_opts_and_wait(GumQuickCall *call, gpointer ud) {
     const GumQuickPromiseOptions popts = {
         .default_timeout_ms = has_def ? def_timeout : 0,
     };
-    GumQuickPromise *p = NULL;
-    JSValue js_p = gum_quick_call_new_promise(call, &popts, &p);
-    if (p == NULL)
-        return js_p;
-
-    gum_quick_promise_watch_source(p, g_timeout_source_new(delay_ms),
-                                   p3_opt_timer, NULL, NULL);
-    return js_p;
+    return gum_quick_call_watch_source(call, &popts, g_timeout_source_new(delay_ms),
+                                       p3_opt_timer, NULL, NULL);
 }
 
 static JSValue p3_roundtrip_strv(GumQuickCall *call, gpointer ud) {
@@ -5065,14 +5107,15 @@ static JSValue p3_gio_sim(GumQuickCall *call, gpointer ud) {
     op->attach_partial = attach_partial;
 
     const GumQuickPromiseOptions popts = { .js_options = &opts };
-    GumQuickPromise *p = NULL;
+    GCancellable *cancellable = NULL;
+    gpointer gio_data = NULL;
     JSValue js_p = gum_quick_call_new_gio_promise(call, &popts,
-        p3_fake_gio_finish, NULL, op, p3_gio_op_free, &p);
-    if (p == NULL)
+        p3_fake_gio_finish, NULL, op, p3_gio_op_free, &cancellable, &gio_data);
+    if (gio_data == NULL)
         return js_p;
 
-    GTask *task = g_task_new(NULL, gum_quick_promise_get_cancellable(p),
-                             gum_quick_promise_gio_callback, p);
+    GTask *task = g_task_new(NULL, cancellable,
+                             gum_quick_promise_gio_callback, gio_data);
     g_task_set_check_cancellable(task, FALSE);
     g_task_set_task_data(task, op, NULL);
     g_task_run_in_thread(task, p3_fake_gio_worker);
@@ -5098,7 +5141,8 @@ static void test_phase3_declarative_abi_and_gio_bridge(void) {
 
     {
         g_autoptr(GumQuickScope) scope = gum_quick_scope_enter(vm);
-        JSContext *ctx = gum_quick_vm_get_js_context(vm);
+        JSContext *ctx = gum_quick_scope_get_js_context(scope);
+        g_assert_nonnull(ctx);
         JSValue g = JS_GetGlobalObject(ctx);
         /* Register subclass FIRST to verify automatic recursive parent registration! */
         g_assert_true(gum_quick_vm_register_class(vm, &k_p3_sub_cls, g, NULL, NULL));
@@ -5293,7 +5337,8 @@ static void test_phase3_declarative_abi_and_gio_bridge(void) {
         g_assert_not_reached();
     }
 
-    GVariant *done = gum_quick_vm_get_global(vm, "p3Done", &err);
+    GVariant *done = NULL;
+    g_assert_true(gum_quick_vm_get_global(vm, "p3Done", &done, &err));
     g_assert_no_error(err);
     g_assert_true(g_variant_get_boolean(done));
     g_variant_unref(done);
@@ -5431,7 +5476,7 @@ static JSValue host_check_opt_guard_and_throws(GumQuickCall *call, gpointer ud) 
         return JS_EXCEPTION;
     if (strcmp(mode, "opt_bool") == 0) {
         gboolean out = FALSE;
-        if (!gum_quick_opt_bool(call->ctx, arg, "flag", &out))
+        if (!gum_quick_call_opt_bool(call, arg, "flag", &out))
             return JS_EXCEPTION;
         return JS_NewBool(call->ctx, out);
     }
@@ -5572,7 +5617,8 @@ static void test_pure_opaque_handles_loop_source_and_post(void) {
         g_assert_cmpint(g_atomic_int_get(&st1.destroys), ==, 1);
         g_assert_false(gum_quick_vm_has_pending_activity(vm));
 
-        GVariant *tv = gum_quick_vm_get_global(vm, "__srcTicks", &err);
+        GVariant *tv = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__srcTicks", &tv, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(tv), ==, 3);
         g_variant_unref(tv);
@@ -5638,7 +5684,8 @@ static void test_pure_opaque_handles_loop_source_and_post(void) {
         gum_quick_vm_run(vm, TRUE);
         g_assert_cmpint(g_atomic_int_get(&p1.ran), ==, 1);
         g_assert_cmpint(g_atomic_int_get(&p1.destroys), ==, 1);
-        GVariant *pv = gum_quick_vm_get_global(vm, "__postVal", &err);
+        GVariant *pv = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "__postVal", &pv, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(pv), ==, 123);
         g_variant_unref(pv);
@@ -5651,7 +5698,7 @@ static void test_pure_opaque_handles_loop_source_and_post(void) {
         g_thread_join(bg);
         g_assert_cmpint(g_atomic_int_get(&p2.ran), ==, 1);
         g_assert_cmpint(g_atomic_int_get(&p2.destroys), ==, 1);
-        pv = gum_quick_vm_get_global(vm, "__postVal", &err);
+        g_assert_true(gum_quick_vm_get_global(vm, "__postVal", &pv, &err));
         g_assert_no_error(err);
         g_assert_cmpint(g_variant_get_int32(pv), ==, 456);
         g_variant_unref(pv);
@@ -5677,7 +5724,8 @@ static void test_pure_opaque_handles_loop_source_and_post(void) {
 
         {
             g_autoptr(GumQuickScope) scope = gum_quick_scope_enter(vm);
-            JSContext *ctx = gum_quick_vm_get_js_context(vm);
+            JSContext *ctx = gum_quick_scope_get_js_context(scope);
+            g_assert_nonnull(ctx);
             JSValue g = JS_GetGlobalObject(ctx);
             g_assert_true(gum_quick_vm_register_class(vm, &k_opaque_box_cls, g,
                                                       &box_destroys, NULL));
@@ -5750,6 +5798,528 @@ static void test_pure_opaque_handles_loop_source_and_post(void) {
     }
 }
 
+/* ── 23. Unified ABI Ownership Contract & Auto-Lifecycle Regressions ─────── */
+
+typedef struct {
+    gint ticks;
+    gint destroys;
+} VmWatchTestState;
+
+static gboolean vm_watch_test_cb(GumQuickSource *src, JSContext *ctx, gpointer ud) {
+    VmWatchTestState *st = ud;
+    (void)src; (void)ctx;
+    st->ticks++;
+    return (st->ticks < 2) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+static void vm_watch_test_destroy(gpointer ud) {
+    VmWatchTestState *st = ud;
+    g_atomic_int_inc(&st->destroys);
+}
+
+static JSValue host_discard_orphan_promise(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    g_autoptr(GumQuickPromise) p = NULL;
+    JSValue js_p = gum_quick_call_new_promise(call, NULL, &p);
+    g_assert_nonnull(p);
+    /* Simulate local failure after new_promise before returning js_p to JS. */
+    gum_quick_promise_discard(p, js_p);
+    return gum_quick_call_throw(call, "discarded before return");
+}
+
+static JSValue host_test_js_val_raii(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    gboolean fail_early = FALSE;
+    if (!gum_quick_call_parse_args(call, "|t", &fail_early))
+        return JS_EXCEPTION;
+
+    g_auto(GumQuickJsVal) empty = GUM_QUICK_JS_VAL_INIT;
+    (void)empty;
+
+    g_auto(GumQuickJsVal) arr = gum_quick_js_val_new(call->ctx, JS_NewArray(call->ctx));
+    g_auto(GumQuickJsVal) tmp = GUM_QUICK_JS_VAL_INIT;
+    if (JS_IsException(arr.val))
+        return JS_EXCEPTION;
+
+    for (uint32_t i = 0; i < 4; i++) {
+        g_autofree gchar *s = g_strdup_printf("item-%u", i);
+        gum_quick_js_val_reset(&tmp, call->ctx, JS_NewString(call->ctx, s));
+        if (JS_IsException(tmp.val))
+            return JS_EXCEPTION;
+        if (fail_early && i == 2)
+            return gum_quick_call_throw(call, "raii early abort");
+        if (JS_SetPropertyUint32(call->ctx, arr.val, i, gum_quick_js_val_steal(&tmp)) < 0)
+            return JS_EXCEPTION;
+    }
+
+    return gum_quick_js_val_steal(&arr);
+}
+
+static JSValue host_test_call_opts(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    JSValueConst opts = JS_UNDEFINED;
+    if (!gum_quick_call_parse_args(call, "|v", &opts))
+        return JS_EXCEPTION;
+
+    gboolean flag = TRUE;
+    gint i_val = -7;
+    guint u_val = 9;
+    gint64 i64_val = 1234567890123LL;
+    gboolean has_i64 = FALSE;
+    const gchar *label = "default-label";
+    GBytes *payload = NULL;
+    JSValueConst fn = JS_UNDEFINED;
+
+    if (!gum_quick_call_opt_bool(call, opts, "flag", &flag) ||
+        !gum_quick_call_opt_int(call, opts, "i", &i_val, NULL) ||
+        !gum_quick_call_opt_uint(call, opts, "u", &u_val, NULL) ||
+        !gum_quick_call_opt_int64(call, opts, "i64", &i64_val, &has_i64) ||
+        !gum_quick_call_opt_string(call, opts, "label", &label) ||
+        !gum_quick_call_opt_bytes(call, opts, "payload", &payload) ||
+        !gum_quick_call_opt_func(call, opts, "fn", &fn))
+        return JS_EXCEPTION;
+
+    gint fn_out = 0;
+    if (JS_IsFunction(call->ctx, fn)) {
+        g_auto(GumQuickJsVal) r = gum_quick_js_val_new(
+            call->ctx, JS_Call(call->ctx, fn, JS_UNDEFINED, 0, NULL));
+        if (JS_IsException(r.val))
+            return JS_EXCEPTION;
+        JS_ToInt32(call->ctx, &fn_out, r.val);
+    }
+
+    gsize payload_len = (payload != NULL) ? g_bytes_get_size(payload) : 0;
+    g_auto(GVariantDict) d = G_VARIANT_DICT_INIT(NULL);
+    g_variant_dict_insert(&d, "flag", "b", flag);
+    g_variant_dict_insert(&d, "i", "i", i_val);
+    g_variant_dict_insert(&d, "u", "u", u_val);
+    g_variant_dict_insert(&d, "i64", "x", i64_val);
+    g_variant_dict_insert(&d, "hasI64", "b", has_i64);
+    g_variant_dict_insert(&d, "label", "s", label);
+    g_variant_dict_insert(&d, "payloadLen", "u", (guint32)payload_len);
+    g_variant_dict_insert(&d, "fnOut", "i", fn_out);
+    /* Direct floating ref into gum_quick_variant_to_js() (sinks & frees). */
+    return gum_quick_variant_to_js(call->ctx, g_variant_dict_end(&d));
+}
+
+static gpointer resolve_va_and_take_bytes_worker(gpointer ud) {
+    g_autoptr(GumQuickPromise) p = ud;
+    g_usleep(5000);
+    gchar *buf = g_strdup("TAKE_BYTES_OK");
+    gum_quick_promise_resolve_take_bytes(p, g_bytes_new_take(buf, strlen(buf)));
+    return NULL;
+}
+
+static gpointer reject_take_error_worker(gpointer ud) {
+    g_autoptr(GumQuickPromise) p = ud;
+    g_usleep(5000);
+    GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "take-err-bg");
+    gum_quick_promise_reject_take_error(p, &err);
+    g_assert_null(err);
+    return NULL;
+}
+
+static JSValue host_resolve_va_sync(GumQuickCall *call, gpointer ud) {
+    (void)ud;
+    g_autoptr(GumQuickPromise) p = NULL;
+    JSValue js_p = gum_quick_call_new_promise(call, NULL, &p);
+    if (p == NULL)
+        return js_p;
+    gum_quick_promise_resolve_va(p, "(si)", "va-ok", 77);
+    return js_p;
+}
+
+static JSValue host_resolve_take_bytes_bg(GumQuickCall *call, gpointer ud) {
+    GPtrArray *threads = ud;
+    g_autoptr(GumQuickPromise) p = NULL;
+    JSValue js_p = gum_quick_call_new_promise(call, NULL, &p);
+    if (p == NULL)
+        return js_p;
+    g_ptr_array_add(threads,
+        g_thread_new("take-bytes-bg", resolve_va_and_take_bytes_worker,
+                     g_steal_pointer(&p)));
+    return js_p;
+}
+
+static JSValue host_reject_take_error_bg(GumQuickCall *call, gpointer ud) {
+    GPtrArray *threads = ud;
+    g_autoptr(GumQuickPromise) p = NULL;
+    JSValue js_p = gum_quick_call_new_promise(call, NULL, &p);
+    if (p == NULL)
+        return js_p;
+    g_ptr_array_add(threads,
+        g_thread_new("reject-take-bg", reject_take_error_worker,
+                     g_steal_pointer(&p)));
+    return js_p;
+}
+
+static gboolean fail_tx_binding_init(GumQuickVm *vm, JSContext *ctx,
+                                     JSValueConst global_obj, gpointer ud,
+                                     GError **error) {
+    (void)vm; (void)ctx; (void)global_obj; (void)ud;
+    g_set_error_literal(error, GUM_ERROR, GUM_ERROR_FAILED, "tx init failed");
+    return FALSE;
+}
+
+static void fail_tx_binding_finalize(gpointer ud) {
+    g_atomic_int_inc((gint *)ud);
+}
+
+static const GumQuickBindingDef k_fail_tx_binding = {
+    .name = "FailTx",
+    .init = fail_tx_binding_init,
+    .finalize = fail_tx_binding_finalize,
+};
+
+static JSValue host_set_cb_own(GumQuickCall *call, gpointer ud) {
+    GumQuickCallback **slot = ud;
+    JSValueConst fn = JS_UNDEFINED;
+    if (!gum_quick_call_parse_args(call, "F", &fn))
+        return JS_EXCEPTION;
+    g_clear_pointer(slot, gum_quick_callback_unref);
+    *slot = gum_quick_call_dup_callback(call, fn);
+    return JS_UNDEFINED;
+}
+
+typedef struct {
+    gboolean done;
+    gboolean had_result;
+    gchar *err_msg;
+    GMainLoop *loop;
+} GetterAsyncBox;
+
+static void on_getter_async_ready(GVariant *result, const GError *error, gpointer ud) {
+    GetterAsyncBox *box = ud;
+    box->done = TRUE;
+    box->had_result = (result != NULL);
+    box->err_msg = (error != NULL) ? g_strdup(error->message) : NULL;
+    g_main_loop_quit(box->loop);
+}
+
+static gboolean watch_precancel_cb(GumQuickPromise *p, JSContext *ctx, gpointer ud) {
+    (void)p; (void)ctx; (void)ud;
+    return G_SOURCE_REMOVE;
+}
+
+static void watch_precancel_destroy(gpointer ud) {
+    g_atomic_int_inc((gint *)ud);
+}
+
+static JSValue host_watch_precancel_and_settled(GumQuickCall *call, gpointer ud) {
+    gint *destroy_count = ud;
+    gboolean pre_settle = FALSE;
+    if (!gum_quick_call_parse_args(call, "t", &pre_settle))
+        return JS_EXCEPTION;
+
+    g_autoptr(GumQuickPromise) p = NULL;
+    JSValue js_p = gum_quick_call_new_promise(call, NULL, &p);
+    if (p == NULL)
+        return js_p;
+
+    if (pre_settle)
+        gum_quick_promise_resolve_va(p, "i", 99);
+    else
+        g_cancellable_cancel(gum_quick_promise_get_cancellable(p));
+
+    gum_quick_promise_watch_source(p, g_timeout_source_new(60000),
+                                   watch_precancel_cb, destroy_count,
+                                   watch_precancel_destroy);
+    return js_p;
+}
+
+static void test_unified_ownership_and_auto_lifecycle(void) {
+    GError *err = NULL;
+
+    /* 1. gum_quick_vm_watch_source() fire-and-forget + closed VM returns FALSE */
+    {
+        g_autoptr(GumQuickVm) vm = new_private_vm(&err);
+        g_assert_no_error(err);
+
+        VmWatchTestState st1 = { 0 };
+        g_assert_true(gum_quick_vm_watch_source(vm, g_timeout_source_new(5),
+            NULL, vm_watch_test_cb, &st1, vm_watch_test_destroy));
+        gum_quick_vm_run(vm, TRUE);
+        g_assert_cmpint(st1.ticks, ==, 2);
+        g_assert_cmpint(g_atomic_int_get(&st1.destroys), ==, 1);
+
+        /* Active watch_source destroyed on close; watch_source after close returns FALSE + destroys */
+        VmWatchTestState st2 = { 0 };
+        g_assert_true(gum_quick_vm_watch_source(vm, g_timeout_source_new(60000),
+            NULL, vm_watch_test_cb, &st2, vm_watch_test_destroy));
+        gum_quick_vm_close(vm);
+        g_assert_cmpint(g_atomic_int_get(&st2.destroys), ==, 1);
+
+        VmWatchTestState st3 = { 0 };
+        g_assert_false(gum_quick_vm_watch_source(vm, g_timeout_source_new(5),
+            NULL, vm_watch_test_cb, &st3, vm_watch_test_destroy));
+        g_assert_cmpint(g_atomic_int_get(&st3.destroys), ==, 1);
+
+        /* gum_quick_scope_get_js_context(NULL) & closed VM scope_enter -> NULL */
+        g_assert_null(gum_quick_scope_get_js_context(NULL));
+        g_autoptr(GumQuickScope) closed_scope = gum_quick_scope_enter(vm);
+        g_assert_null(gum_quick_scope_get_js_context(closed_scope));
+    }
+
+    /* 2. Orphan Promise discard: NO unhandledRejection & clean shutdown (0 leaks) */
+    {
+        CaptureState cap = { 0 };
+        g_autoptr(GumQuickVm) vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_error_handler(vm, on_capture_error, &cap, NULL);
+        gum_quick_vm_register_func(vm, "discardOrphan",
+                                   host_discard_orphan_promise, 0, NULL, NULL);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "let caught = '';\n"
+            "try { discardOrphan(); } catch (e) { caught = e.message; }\n"
+            "if (caught !== 'discarded before return') throw new Error('unexpected: ' + caught);\n",
+            "discard_test.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+        g_assert_cmpint(cap.error_count, ==, 0);
+        capture_reset(&cap);
+    }
+
+    /* 3. Undefined / null / non-serializable arrow return + GumQuickJsVal + call_opt_* + settle */
+    {
+        gint tx_finalizes = 0;
+        g_autoptr(GumQuickCallback) native_ret_cb = NULL;
+        GPtrArray *threads = g_ptr_array_new();
+        g_autoptr(GumQuickVm) vm = new_private_vm(&err);
+        g_assert_no_error(err);
+
+        /* Transactional register_binding: init() FALSE must NOT invoke finalize() */
+        g_assert_false(gum_quick_vm_register_binding(vm, &k_fail_tx_binding,
+                                                     &tx_finalizes, &err));
+        g_assert_nonnull(err);
+        g_clear_error(&err);
+        g_assert_cmpint(g_atomic_int_get(&tx_finalizes), ==, 0);
+
+        const GumQuickFuncDef fns[] = {
+            GUM_QUICK_FUNC("jsValRaii",           host_test_js_val_raii,      0),
+            GUM_QUICK_FUNC("testCallOpts",        host_test_call_opts,        0),
+            GUM_QUICK_FUNC("resolveVaSync",       host_resolve_va_sync,       0),
+            GUM_QUICK_FUNC("resolveTakeBytesBg",  host_resolve_take_bytes_bg, 0),
+            GUM_QUICK_FUNC("rejectTakeErrorBg",   host_reject_take_error_bg,  0),
+            GUM_QUICK_FUNC("setCb",               host_set_cb_own,            1),
+            GUM_QUICK_FUNC_END,
+        };
+        gum_quick_vm_register_module(vm, "Own", fns, threads, NULL);
+        gum_quick_vm_register_func(vm, "setNativeRetCb", host_set_cb_own, 1,
+                                   &native_ret_cb, NULL);
+
+        /* JS_UNDEFINED / JS_NULL across eval, get_global, vm_call, callback_call */
+        {
+            g_autoptr(GVariant) v = NULL;
+            g_assert_true(gum_quick_vm_eval(vm, "undefined", "u1.js", &v, &err));
+            g_assert_no_error(err);
+            g_assert_null(v);
+
+            g_assert_true(gum_quick_vm_eval(vm, "null", "n1.js", &v, &err));
+            g_assert_no_error(err);
+            g_assert_null(v);
+
+            g_assert_true(gum_quick_vm_get_global(vm, "nonExistentGlobal", &v, &err));
+            g_assert_no_error(err);
+            g_assert_null(v);
+        }
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.retNull = () => null;\n"
+            "globalThis.retPromise = () => Promise.resolve(1);\n"
+            "globalThis.cbHits = 0;\n"
+            "setNativeRetCb(() => { globalThis.cbHits++; return Promise.resolve(42); });\n",
+            "undef_and_arrow.js", &err));
+        g_assert_no_error(err);
+
+        {
+            g_autoptr(GVariant) v = NULL;
+            g_assert_true(gum_quick_vm_call(vm, "retNull", NULL, &v, &err));
+            g_assert_no_error(err);
+            g_assert_null(v);
+
+            /* Arrow returning non-serializable Promise: NULL out_result skips js_to_variant! */
+            g_assert_true(gum_quick_vm_call(vm, "retPromise", NULL, NULL, &err));
+            g_assert_no_error(err);
+
+            g_assert_true(gum_quick_callback_call(native_ret_cb, NULL, NULL, &err));
+            g_assert_no_error(err);
+
+            /* Same callback WITH out_result != NULL must fail cleanly with GError */
+            g_assert_false(gum_quick_callback_call(native_ret_cb, NULL, &v, &err));
+            g_assert_null(v);
+            g_assert_nonnull(err);
+            g_clear_error(&err);
+
+            g_assert_true(gum_quick_vm_get_global(vm, "cbHits", &v, &err));
+            g_assert_no_error(err);
+            g_assert_cmpint(g_variant_get_int32(v), ==, 2);
+        }
+
+        /* GumQuickJsVal RAII + call_opt_* defaults/getter closure + resolve_va / take_bytes / reject_take_error */
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.ownOk = false;\n"
+            "(async () => {\n"
+            "  const items = Own.jsValRaii(false);\n"
+            "  if (items.join(',') !== 'item-0,item-1,item-2,item-3') throw new Error('raii items');\n"
+            "  let earlyMsg = '';\n"
+            "  try { Own.jsValRaii(true); } catch (e) { earlyMsg = e.message; }\n"
+            "  if (earlyMsg !== 'raii early abort') throw new Error('raii early');\n"
+            "  const defOpts = Own.testCallOpts({ flag: undefined, label: null });\n"
+            "  if (defOpts.flag !== true || defOpts.i !== -7 || defOpts.u !== 9 ||\n"
+            "      defOpts.i64 !== 1234567890123 || defOpts.hasI64 !== false ||\n"
+            "      defOpts.label !== 'default-label' || defOpts.payloadLen !== 0 || defOpts.fnOut !== 0)\n"
+            "    throw new Error('default opts mismatch: ' + JSON.stringify(defOpts));\n"
+            "  const customOpts = Own.testCallOpts({\n"
+            "    flag: false, i: 42, u: 100, i64: 9007199254740993n, label: 'custom',\n"
+            "    payload: new Uint8Array([1, 2, 3, 4, 5]),\n"
+            "    get fn() { return () => 321; },\n"
+            "  });\n"
+            "  if (customOpts.flag !== false || customOpts.i !== 42 || customOpts.u !== 100 ||\n"
+            "      customOpts.i64 !== 9007199254740993n || customOpts.hasI64 !== true ||\n"
+            "      customOpts.label !== 'custom' || customOpts.payloadLen !== 5 || customOpts.fnOut !== 321)\n"
+            "    throw new Error('custom opts mismatch');\n"
+            "  const va = await Own.resolveVaSync();\n"
+            "  if (va[0] !== 'va-ok' || va[1] !== 77) throw new Error('resolve_va');\n"
+            "  const tb = new TextDecoder().decode(await Own.resolveTakeBytesBg());\n"
+            "  if (tb !== 'TAKE_BYTES_OK') throw new Error('resolve_take_bytes: ' + tb);\n"
+            "  let bgErr = '';\n"
+            "  try { await Own.rejectTakeErrorBg(); } catch (e) { bgErr = `${e.code}|${e.message}`; }\n"
+            "  if (bgErr !== 'ETIMEDOUT|take-err-bg') throw new Error('reject_take_error: ' + bgErr);\n"
+            "  globalThis.ownOk = true;\n"
+            "})();\n",
+            "own_suite.js", &err));
+        g_assert_no_error(err);
+        gum_quick_vm_run(vm, TRUE);
+
+        for (guint i = 0; i < threads->len; i++)
+            g_thread_join(g_ptr_array_index(threads, i));
+        g_ptr_array_free(threads, TRUE);
+
+        g_autoptr(GVariant) ok = NULL;
+        g_assert_true(gum_quick_vm_get_global(vm, "ownOk", &ok, &err));
+        g_assert_no_error(err);
+        g_assert_true(g_variant_get_boolean(ok));
+
+        /* Strong GVariant borrowed by gum_quick_variant_to_js() stays valid (not freed) */
+        {
+            g_autoptr(GumQuickScope) scope = gum_quick_scope_enter(vm);
+            JSContext *ctx = gum_quick_scope_get_js_context(scope);
+            g_assert_nonnull(ctx);
+            g_autoptr(GVariant) strong = g_variant_ref_sink(g_variant_new_string("strong-keep"));
+            g_auto(GumQuickJsVal) jv = gum_quick_js_val_new(ctx, gum_quick_variant_to_js(ctx, strong));
+            g_assert_true(JS_IsString(jv.val));
+            g_assert_cmpstr(g_variant_get_string(strong, NULL), ==, "strong-keep");
+            /* Direct gum_quick_js_to_variant() gboolean contract */
+            g_autoptr(GVariant) round = NULL;
+            g_assert_true(gum_quick_js_to_variant(ctx, jv.val, &round, &err));
+            g_assert_no_error(err);
+            g_assert_cmpstr(g_variant_get_string(round, NULL), ==, "strong-keep");
+        }
+    }
+
+    /* 4. Carbon Round 3 regressions: throwing getter (sync/async), uncatchable exit in getter,
+     *    and pre-cancelled / already-settled gum_quick_promise_watch_source */
+    {
+        CaptureState cap = { 0 };
+        gint watch_destroys = 0;
+        GMainContext *ctx = g_main_context_new();
+        g_autoptr(GumQuickVm) vm = gum_quick_vm_new(ctx, &err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_error_handler(vm, on_capture_error, &cap, NULL);
+        gum_quick_vm_register_func(vm, "watchEdge", host_watch_precancel_and_settled,
+                                   1, &watch_destroys, NULL);
+
+        /* Sync throwing getter -> FALSE, v == NULL, err has message, 0 unhandled errors */
+        {
+            g_autoptr(GVariant) v = NULL;
+            g_assert_false(gum_quick_vm_eval(vm,
+                "({ get bad() { throw new TypeError('getter-boom'); } })",
+                "g.js", &v, &err));
+            g_assert_null(v);
+            g_assert_nonnull(err);
+            g_assert_nonnull(strstr(err->message, "getter-boom"));
+            g_clear_error(&err);
+            g_assert_cmpint(cap.error_count, ==, 0);
+        }
+
+        /* Async resolving object with throwing getter -> callback gets error, 0 unhandled errors */
+        {
+            g_assert_true(gum_quick_vm_exec(vm,
+                "globalThis.asyncBadGetter = async () => ({ get bad() { throw new TypeError('async-getter-boom'); } });\n",
+                "ag.js", &err));
+            g_assert_no_error(err);
+
+            GMainLoop *loop = g_main_loop_new(ctx, FALSE);
+            GetterAsyncBox box = { .loop = loop };
+            g_main_context_push_thread_default(ctx);
+            gum_quick_vm_call_async(vm, "asyncBadGetter", NULL,
+                                    on_getter_async_ready, &box, NULL);
+            g_main_loop_run(loop);
+            g_main_context_pop_thread_default(ctx);
+            g_main_loop_unref(loop);
+
+            g_assert_true(box.done);
+            g_assert_false(box.had_result);
+            g_assert_nonnull(box.err_msg);
+            g_assert_nonnull(strstr(box.err_msg, "async-getter-boom"));
+            g_free(box.err_msg);
+            g_assert_cmpint(cap.error_count, ==, 0);
+        }
+
+        /* Pre-cancelled and already-settled promise passed to watch_source: 0 leaks, destroy runs */
+        {
+            g_assert_true(gum_quick_vm_exec(vm,
+                "globalThis.watchEdgeOk = false;\n"
+                "(async () => {\n"
+                "  let cancelled = false;\n"
+                "  try { await watchEdge(false); } catch (e) { cancelled = (e.code === 'ECANCELED'); }\n"
+                "  const val = await watchEdge(true);\n"
+                "  if (!cancelled || val !== 99) throw new Error(`edge fail: ${cancelled}/${val}`);\n"
+                "  globalThis.watchEdgeOk = true;\n"
+                "})();\n",
+                "watch_edge.js", &err));
+            g_assert_no_error(err);
+            gum_quick_vm_run(vm, TRUE);
+            g_assert_cmpint(g_atomic_int_get(&watch_destroys), ==, 2);
+
+            g_autoptr(GVariant) ok = NULL;
+            g_assert_true(gum_quick_vm_get_global(vm, "watchEdgeOk", &ok, &err));
+            g_assert_no_error(err);
+            g_assert_true(g_variant_get_boolean(ok));
+            g_assert_cmpint(cap.error_count, ==, 0);
+        }
+
+        gum_quick_vm_close(vm);
+        g_main_context_unref(ctx);
+        capture_reset(&cap);
+    }
+
+    /* 5. Uncatchable Process.exit() inside nested getter in Variant.from() cannot be swallowed */
+    {
+        CaptureState cap = { 0 };
+        g_autoptr(GumQuickVm) vm = new_private_vm(&err);
+        g_assert_no_error(err);
+        gum_quick_vm_set_error_handler(vm, on_capture_error, &cap, NULL);
+
+        g_assert_true(gum_quick_vm_exec(vm,
+            "globalThis.swallowed = false;\n"
+            "try {\n"
+            "  Variant.from({ a: { get boom() { Process.exit(9); } } });\n"
+            "} catch (e) {\n"
+            "  globalThis.swallowed = true;\n"
+            "}\n",
+            "exit_getter.js", &err));
+        g_assert_no_error(err);
+
+        gboolean exited = FALSE;
+        g_assert_cmpint(gum_quick_vm_get_exit_code(vm, &exited), ==, 9);
+        g_assert_true(exited);
+        g_assert_cmpint(cap.error_count, ==, 0);
+        capture_reset(&cap);
+    }
+}
+
 int main(void) {
     test_explicit_constructors_and_dual_loops();
     test_eval_dofile_bytecode_and_globals();
@@ -5773,6 +6343,7 @@ int main(void) {
     test_phase1_memory_service_and_errors();
     test_phase3_declarative_abi_and_gio_bridge();
     test_pure_opaque_handles_loop_source_and_post();
-    printf("PASS [test_host_lifecycle] 22/22 unified GumQuickVm embedding, pure-opaque handles, loop source, post, resource, memory & GIO bridge suites\n");
+    test_unified_ownership_and_auto_lifecycle();
+    printf("PASS [test_host_lifecycle] 23/23 unified GumQuickVm embedding, ownership contract, pure-opaque handles, loop source, post, resource, memory & GIO bridge suites\n");
     return 0;
 }

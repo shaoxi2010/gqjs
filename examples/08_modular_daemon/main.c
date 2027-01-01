@@ -776,7 +776,7 @@ static JSValue host_ctl_get_metrics(GumQuickCall *call, gpointer ud) {
     while (g_hash_table_iter_next(&iter, &k, &v))
         g_variant_dict_insert_value(&dict, (const gchar *)k, (GVariant *)v);
 
-    return gum_quick_variant_take_to_js(call->ctx, g_variant_dict_end(&dict));
+    return gum_quick_variant_to_js(call->ctx, g_variant_dict_end(&dict));
 }
 
 static JSValue host_ctl_on(GumQuickCall *call, gpointer ud) {
@@ -835,9 +835,7 @@ static JSValue host_ctl_emit(GumQuickCall *call, gpointer ud) {
         if (!sub->active || !gum_quick_callback_is_valid(sub->cb))
             continue;
         GError *cb_err = NULL;
-        GVariant *res = gum_quick_callback_call(sub->cb, payload, &cb_err);
-        g_clear_pointer(&res, g_variant_unref);
-        if (cb_err != NULL) {
+        if (!gum_quick_callback_call(sub->cb, payload, NULL, &cb_err)) {
             record_service_fault(sub->svc, "event", cb_err->message);
             g_clear_error(&cb_err);
         }
